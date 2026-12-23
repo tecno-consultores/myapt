@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+# Local-only pre-commit, commit-msg, and pre-push hooks for myapt (Rule Zero, QA_MAX_CONCURRENT_CONTAINERS=1).
+
+pre-commit:
+  parallel: false
+  commands:
+    repo-bash-lint:
+      glob: "{*.sh,scripts/*.sh,debian/postinst}"
+      run: bash -c 'files=(); for f in "$@"; do [ -f "$f" ] && files+=("$f"); done; [ "${#files[@]}" -eq 0 ] && exit 0; docker run --rm --restart=no --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --tmpfs /tmp:size=32M,noexec,nosuid,nodev -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$(pwd):/repo:ro" -w /repo "${QA_BASH_IMAGE:-sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d}" bash -c '\''shellcheck -x "$@"; rc=$?; sh_files=(); for f in "$@"; do case "$f" in *.sh) sh_files+=("$f") ;; esac; done; [ "${#sh_files[@]}" -eq 0 ] || shfmt -i 2 -ci -d "${sh_files[@]}"; exit $((rc | $?))'\'' _ "${files[@]}"' _ {staged_files}
+
+    repo-python-lint:
+      glob: "{src/**/*.py,tests/**/*.py,mutmut_gates.py}"
+      run: bash -c 'files=(); for f in "$@"; do [ -f "$f" ] && files+=("$f"); done; [ "${#files[@]}" -eq 0 ] && exit 0; QA_UID="$(id -u)" QA_GID="$(id -g)" QA_OFFLINE=1 docker compose -f docker-compose.qa.yml run --rm -T -u "$(id -u):$(id -g)" qa-backend bash -c '\''ruff check "$@" && ruff format --check "$@" && mypy_targets=(); [ -d src ] && mypy_targets+=(src/); [ -f mutmut_gates.py ] && mypy_targets+=(mutmut_gates.py); [ "${#mypy_targets[@]}" -eq 0 ] || mypy --strict --cache-dir=/tmp/mypy-cache "${mypy_targets[@]}"'\'' _ "${files[@]}"' _ {staged_files}
+
+    secret-scan:
+      glob: "**/*"
+      run: ./scripts/verificar-secretos.sh {staged_files}
+
+commit-msg:
+  commands:
+    conventional-commits:
+      run: |-
+        bash -c 'first_line=$(head -n 1 "$1"); [ "${#first_line}" -le 100 ] && { printf "%s\n" "$first_line" | grep -Eq "^(Merge |Revert \")" || printf "%s\n" "$first_line" | grep -Eq "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|security)(\([a-z0-9._/-]+\))?!?: .{1,100}$"; } || { echo "❌ [Conventional Commits] Required format (<= 100 chars)." >&2; exit 1; }' _ {1}
+
+pre-push:
+  parallel: false
+  commands:
+    trivy-iac-scan:
+      run: ./scripts/auditar-infra.sh
+
+    qa-lint-gate:
+      run: make qa-lint

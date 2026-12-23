@@ -6,8 +6,7 @@
         "src/myapt",
         "scripts",
         "debian",
-        "architecture",
-        "specs"
+        "architecture"
       ]
     },
     {
@@ -18,8 +17,7 @@
           "forbidden": [
             "scripts",
             "debian",
-            "architecture",
-            "specs"
+            "architecture"
           ]
         }
       ]

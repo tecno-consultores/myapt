@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+# Official Trivy configuration for myapt (QA-11X Enterprise Standard)
+scan:
+  skip-dirs:
+    - "**/node_modules"
+    - "**/.git"
+    - "**/dist"
+    - "**/site"
+    - "**/target"
+    - "**/graphify-out"
+    - "**/vendor"
+    - "**/.venv"
+    - "**/.pybuild"
+    - "**/debian/myapt"
+    - "**/mutants"
+    - "**/mutants.out"
+    - "**/.nuxt"
+    - "**/.gocache"
+    - "**/.golangci-cache"
+    - "**/.dart_tool"
+    - "**/.pub-cache"
+    - "**/.gradle"
+    - "**/TestResults"
+    - "**/StrykerOutput"
+    - "**/obj"

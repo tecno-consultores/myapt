@@ -1,0 +1,6 @@
+myapt (0.1.0-1) unstable; urgency=low
+
+  * Initial Launchpad packaging skeleton for myapt (pure Python 3.11+ stdlib,
+    Architecture: all, zero debconf prompts, Ubuntu 24.04/26.04 compatible).
+
+ -- Jesus Palencia <sinfallas@gmail.com>  Wed, 23 Dec 2026 19:35:00 +0000

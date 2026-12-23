@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if [ -d /var/log/myapt ]; then
+            chmod 0750 /var/log/myapt
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+exit 0

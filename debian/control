@@ -1,0 +1,31 @@
+Source: myapt
+Section: admin
+Priority: optional
+Maintainer: Jesus Palencia <sinfallas@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-python,
+ pybuild-plugin-pyproject,
+ python3-all,
+ python3-setuptools,
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/tecno-consultores/myapt
+Vcs-Git: https://github.com/tecno-consultores/myapt.git
+Vcs-Browser: https://github.com/tecno-consultores/myapt
+
+Package: myapt
+Architecture: all
+Depends:
+ apt,
+ ca-certificates,
+ dpkg,
+ python3 (>= 3.11),
+ ${misc:Depends},
+ ${python3:Depends},
+Description: Token-efficient parallel APT CLI for AI agents and Ops-11X
+ Pure Python 3.11+ standard-library CLI wrapper for APT/dpkg featuring
+ parallel stdlib downloads with SHA-256 verification, native DEB822 PPA
+ management without software-properties-common or gnupg, LXC-safe
+ non-interactive execution, HostGrid Day-2 governance awareness, and
+ byte-capped minified JSON output for AI coding agents.

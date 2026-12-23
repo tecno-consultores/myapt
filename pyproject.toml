@@ -1,0 +1,124 @@
+[project]
+name = "myapt"
+version = "0.1.0"
+description = "Token-efficient parallel APT CLI (pure Python stdlib, zero external deps) for AI agents and Ops-11X LXC provisioning"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Jesus Palencia", email = "sinfallas@gmail.com" }]
+keywords = [
+    "apt",
+    "dpkg",
+    "debian",
+    "ubuntu",
+    "cli",
+    "ai-agent",
+    "ops-11x",
+]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/tecno-consultores/myapt"
+Repository = "https://github.com/tecno-consultores/myapt"
+Issues = "https://github.com/tecno-consultores/myapt/issues"
+
+[project.scripts]
+myapt = "myapt.cli:main"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.bandit]
+targets = ["src"]
+exclude_dirs = ["tests", ".venv", "venv"]
+
+[tool.pytest.ini_options]
+python_files = ["*.unit.py", "*.int.py", "test_*.py"]
+pythonpath = ["src", "tests"]
+addopts = "--import-mode=importlib --strict-markers --cov=src/myapt --cov-branch --cov-fail-under=95 --cov-report=term-missing"
+markers = [
+    "integration: Offline real APT/dpkg integration tests using local .deb repository and isolated rootfs",
+]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["src/myapt"]
+omit = ["src/myapt/__main__.py"]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+skip_covered = false
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S", "PT", "C901", "PLR0911", "PLR0913", "PIE", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 5
+
+[tool.ruff.lint.pylint]
+max-args = 4
+max-returns = 4
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["PLR0913", "S101", "S105", "S106", "S603", "S607"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+mypy_path = "src"
+
+[tool.mutmut]
+source_paths = ["src/myapt/"]
+only_mutate = [
+    "src/myapt/safety.py",
+    "src/myapt/openpgp.py",
+    "src/myapt/net_guard.py",
+    "src/myapt/downloader.py",
+    "src/myapt/planner.py",
+    "src/myapt/config.py",
+]
+also_copy = [
+    "config",
+    "debian",
+    "architecture",
+    ".agents",
+    ".github",
+    "scripts",
+    "specs",
+    ".qa-11x.json",
+    "README.md",
+    "Makefile",
+    "CHANGELOG.md",
+]
+mutate_only_covered_lines = true
+pytest_add_cli_args = ["-x", "--no-cov", "-p", "no:deepeval", "--import-mode=importlib", "-m", "not integration"]
+pytest_add_cli_args_test_selection = ["tests/unit/"]

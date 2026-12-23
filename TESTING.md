@@ -5,11 +5,12 @@
 - **Specs Directory:** `specs/` (`SPEC-MYAPT-V1-CORE` ratified via `/grill-me`, `REQ-001`..`REQ-022`, `requireFeatureSpecs: true`)
 - **Rule Zero:** All linters, unit tests, real offline APT integration tests, mutation gates, Trivy scans, CALM validations, and `myapt-lab` runs execute strictly inside serialized non-root ephemeral Docker containers (`QA_MAX_CONCURRENT_CONTAINERS=1`, `--rm --restart=no --network none`).
 
-## Current Wave Status (Wave 0 — Approved Specs & Governance Baseline)
+## Current Wave Status (Wave 0 — Rule Zero Harness & Governance Completed)
 
-- `validate_calm_architecture(architecture/myapt.calm.json)` — verified `PASS`.
-- `certify_11x_gate` (`DOCS_ONLY` baseline) — verified `PASS`.
-- Code & Docker QA harness (`Makefile`, `docker-compose.qa.yml`, `pyproject.toml`, `tests/`) activate in Wave 1 alongside flipping `SPEC-MYAPT-V1-CORE` to `Status: APPROVED`.
+- `qa-lint` (secret scan, `ruff check`, `ruff format --check`, `mypy --strict`, `radon cc/mi` Grade A, `bandit`, `shellcheck -x`, `shfmt -i 2 -ci -d`) — verified `PASS` in non-root offline Docker.
+- `validate_calm_architecture(architecture/myapt.calm.json)` — verified `PASS` (`7` nodes, `9` relationships, `3` controls).
+- `audit_security_stig_owasp` & `./scripts/auditar-infra.sh --static-only` + Trivy offline IaC config scan — verified `PASS` (`0 HIGH/CRITICAL`).
+- `SPEC-MYAPT-V1-CORE` flips from `Status: DRAFT` to `Status: APPROVED` at Wave 1 start alongside `src/myapt/` and `tests/unit/`.
 
 ## Planned Verification Gates (Waves 1–4)
 

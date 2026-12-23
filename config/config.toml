@@ -1,0 +1,49 @@
+# Default configuration for myapt (/etc/myapt/config.toml)
+
+[defaults]
+update_timeout_sec = 120
+apt_timeout_sec = 600
+lock_timeout_sec = 60
+max_bytes = 4096
+no_recommends = false
+
+[download]
+workers = 6
+max_connections_per_host = 4
+ppa_connections_per_host = 2
+range_min_bytes = 2097152
+range_chunks = 4
+http_timeout_sec = 30
+retries = 3
+require_https = false
+proxy = ""
+
+[ppa]
+non_ubuntu_suite_order = ["focal", "jammy", "noble"]
+
+[safety]
+read_only = false
+allow_removals = false
+protected_packages = [
+  "openssh-server",
+  "systemd",
+  "systemd-sysv",
+  "init",
+  "libc6",
+  "apt",
+  "dpkg",
+  "ca-certificates",
+  "sudo",
+  "ufw",
+  "nftables",
+  "hostgrid-agent",
+]
+
+[hostgrid]
+respect_governance = true
+agent_config_path = "/etc/hostgrid/agent.json"
+
+[logging]
+dir = "/var/log/myapt"
+max_log_files = 50
+max_file_bytes = 5242880
