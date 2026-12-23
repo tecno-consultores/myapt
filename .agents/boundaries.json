@@ -1,0 +1,28 @@
+{
+  "rules_sets": [
+    {
+      "kind": "independence",
+      "modules": [
+        "src/myapt",
+        "scripts",
+        "debian",
+        "architecture",
+        "specs"
+      ]
+    },
+    {
+      "kind": "forbidden",
+      "rules": [
+        {
+          "source": "src/myapt",
+          "forbidden": [
+            "scripts",
+            "debian",
+            "architecture",
+            "specs"
+          ]
+        }
+      ]
+    }
+  ]
+}

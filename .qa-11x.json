@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 3,
+  "tier": "enterprise",
+  "tierConfirmedByUser": true,
+  "lang": "en",
+  "stacks": [
+    "python"
+  ],
+  "specsDir": "specs",
+  "requireFeatureSpecs": true,
+  "governanceDocs": {
+    "CHANGELOG.md": "enabled",
+    "ROADMAP.md": "enabled",
+    "TESTING.md": "enabled",
+    "SECURITY.md": "enabled",
+    ".agents/boundaries.json": "enabled",
+    "architecture/myapt.calm.json": "enabled",
+    "docs/adr/0001-record-architecture-decisions.md": "enabled",
+    ".github/CODEOWNERS": "enabled"
+  },
+  "ruleZeroEphemeralDocker": true,
+  "roadmapPolicy": "living"
+}

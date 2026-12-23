@@ -1,0 +1,52 @@
+# Python & Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pybuild/
+debian/.debhelper/
+debian/files
+debian/myapt/
+debian/*.debhelper.log
+debian/*.substvars
+
+# Testing & QA Caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.mutmut-cache/
+mutants/
+
+# QA-11X Ephemeral State
+.agents/.cache/
+.agents/ACTIVE_TASK.md
+.11x-backup/
+graphify-out/
+*.log
+
+# Local Secrets & Environment
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# QA-11X Ephemeral & Governance Hygiene
+.agents/.qa-evidence.json
+.agents/.qa-11x-version
+.agents/backups/
+.agents/proposals/
+.agents/artifacts/
+.agents/tmp/
+.agents/mcp_config.json
+*.11x-backup
+*.11x-incoming
+.agents/**/*.bak

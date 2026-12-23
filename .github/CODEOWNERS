@@ -1,0 +1,4 @@
+# Default code owners for myapt
+* @tecno-consultores
+/.agents/ @tecno-consultores
+/.github/ @tecno-consultores

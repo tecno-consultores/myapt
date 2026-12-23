@@ -1,0 +1,200 @@
+{
+  "$schema": "https://calm.finos.org/release/1.2/meta/calm.json",
+  "metadata": [
+    {
+      "qa-11x": {
+        "standard": "QA-11X v3.24",
+        "version": "0.1.0",
+        "project": "myapt",
+        "tier": "enterprise",
+        "owner": "Tecno Consultores"
+      }
+    }
+  ],
+  "unique-id": "myapt-enterprise-architecture",
+  "name": "myapt CLI Enterprise Architecture (FINOS CALM)",
+  "description": "Zero-dependency Python 3.11+ stdlib parallel APT CLI, native DEB822/OpenPGP v4 PPA manager, and token-efficient AI agent guardrail layer for Ops-11X.",
+  "nodes": [
+    {
+      "unique-id": "myapt-cli",
+      "node-type": "service",
+      "name": "myapt CLI Dispatcher (src/myapt/cli.py)",
+      "description": "Stdlib CLI parser emitting minified byte-capped JSON envelopes (--json, --quiet-ok, --max-bytes) with semantic exit codes (0, 1, 2, 4, 5, 6)."
+    },
+    {
+      "unique-id": "myapt-safety-guard",
+      "node-type": "service",
+      "name": "Safety & HostGrid Governance Guard (safety.py / config.py)",
+      "description": "Enforces MYAPT_READ_ONLY=1, euid==0 fail-fast, strict Debian package regex, unexpected-removal and protected-package blocks, O_NOFOLLOW TOML loading, and OPS-DEPLOY-GATE-01 respect on HostGrid-enrolled hosts."
+    },
+    {
+      "unique-id": "myapt-downloader",
+      "node-type": "service",
+      "name": "Parallel Stdlib Downloader & SHA-256 Verifier (downloader.py)",
+      "description": "Concurrent pure-stdlib HTTP(S) fetcher with per-host connection caps, optional HTTP Range chunking, LAN APT proxy detection, isolated 0700 staging, and exact size+SHA-256 verification."
+    },
+    {
+      "unique-id": "myapt-openpgp-repos",
+      "node-type": "service",
+      "name": "Native DEB822 & OpenPGP v4 Verifier (repos.py / openpgp.py)",
+      "description": "Configures Launchpad PPAs and signed HTTPS repositories without software-properties-common or gnupg by verifying RFC 4880 CRC24 and OpenPGP v4 SHA-1 fingerprints in stdlib."
+    },
+    {
+      "unique-id": "myapt-apt-runner",
+      "node-type": "service",
+      "name": "Non-Interactive APT/dpkg Runner (apt_runner.py / planner.py)",
+      "description": "Executes apt-get/dpkg with shell=False, DEBIAN_FRONTEND=noninteractive, NEEDRESTART_MODE=l, bounded lock/exec timeouts, 0640 rotating logs, and Pass-Quiet/Fail-Verbose extraction."
+    },
+    {
+      "unique-id": "local-apt-system",
+      "node-type": "database",
+      "name": "Local Debian/Ubuntu APT & dpkg State",
+      "description": "Local /var/cache/apt/archives/, /etc/apt/sources.list.d/*.sources, /etc/apt/keyrings/*.asc, /var/log/myapt/, and read-only /etc/hostgrid/agent.json check."
+    },
+    {
+      "unique-id": "remote-apt-launchpad",
+      "node-type": "system",
+      "name": "Remote APT Mirrors, Launchpad API & Ubuntu Keyserver",
+      "description": "External Debian/Ubuntu mirrors, ppa.launchpadcontent.net, api.launchpad.net, keyserver.ubuntu.com, and optional LAN apt-cacher-ng proxies."
+    }
+  ],
+  "relationships": [
+    {
+      "unique-id": "rel-cli-to-safety",
+      "description": "CLI validates input arguments, permissions, read-only mode, removals, and HostGrid enrollment before mutating state.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-cli" },
+          "destination": { "node": "myapt-safety-guard" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-cli-to-downloader",
+      "description": "Install, upgrade, and bootstrap dispatch parallel verified .deb fetches after dry-run planning.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-cli" },
+          "destination": { "node": "myapt-downloader" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-cli-to-repos",
+      "description": "PPA and custom repo commands verify OpenPGP v4 fingerprints and write DEB822 sources.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-cli" },
+          "destination": { "node": "myapt-openpgp-repos" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-cli-to-apt-runner",
+      "description": "CLI executes read-only simulations and non-interactive apt-get/dpkg runs with log capture.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-cli" },
+          "destination": { "node": "myapt-apt-runner" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-downloader-to-remote",
+      "description": "Concurrent HTTP(S) requests to APT mirrors, PPAs, or LAN proxies with credential redaction.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-downloader" },
+          "destination": { "node": "remote-apt-launchpad" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-downloader-to-local",
+      "description": "Atomic move of SHA-256 verified .deb artifacts from 0700 staging into /var/cache/apt/archives/.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-downloader" },
+          "destination": { "node": "local-apt-system" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-repos-to-remote",
+      "description": "TLS-verified queries to api.launchpad.net and keyserver.ubuntu.com for PPA key discovery.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-openpgp-repos" },
+          "destination": { "node": "remote-apt-launchpad" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-repos-to-local",
+      "description": "Writes 0644 DEB822 .sources and isolated .asc keyrings compatible with HostGrid collectors.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-openpgp-repos" },
+          "destination": { "node": "local-apt-system" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-runner-to-local",
+      "description": "Executes local apt-get/dpkg operations and writes 0640 rotated logs under /var/log/myapt/.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-apt-runner" },
+          "destination": { "node": "local-apt-system" }
+        }
+      }
+    }
+  ],
+  "controls": {
+    "rule-zero-ephemeral-docker": {
+      "description": "All linters, unit tests (>=95% branch), offline APT integration tests, mutmut gates (>=85%), and Trivy scans execute in serialized non-root ephemeral offline Docker containers.",
+      "nodes": ["myapt-cli", "myapt-safety-guard", "myapt-downloader", "myapt-openpgp-repos", "myapt-apt-runner"],
+      "relationships": ["rel-cli-to-safety", "rel-cli-to-apt-runner"],
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "QA-11X-RULE-ZERO",
+            "name": "Rule Zero Non-Root Ephemeral Execution",
+            "description": "Serialized non-root Docker QA (--network none, --cap-drop=ALL, QA_MAX_CONCURRENT_CONTAINERS=1)."
+          }
+        }
+      ]
+    },
+    "cryptographic-artifact-and-openpgp-integrity": {
+      "description": "Every downloaded .deb is verified against exact byte size and SHA-256 before atomic move into APT cache; every Launchpad PPA key is verified via RFC 4880 CRC24 and OpenPGP v4 SHA-1 fingerprint before writing to /etc/apt/keyrings/.",
+      "nodes": ["myapt-downloader", "myapt-openpgp-repos", "local-apt-system", "remote-apt-launchpad"],
+      "relationships": ["rel-downloader-to-remote", "rel-downloader-to-local", "rel-repos-to-remote", "rel-repos-to-local"],
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "QA-11X-SEC-INTEGRITY",
+            "name": "Cryptographic Package & Keyring Verification",
+            "description": "Fail-closed SHA-256 .deb verification and stdlib OpenPGP v4 fingerprint pinning with zero Trusted: yes directives."
+          }
+        }
+      ]
+    },
+    "input-validation-guardrails-and-hostgrid-gate": {
+      "description": "Strict Debian package regex (shell=False), O_NOFOLLOW config validation, MYAPT_READ_ONLY=1, protected-package and unexpected-removal guards, secret/proxy redaction, and OPS-DEPLOY-GATE-01 enforcement on HostGrid-enrolled hosts.",
+      "nodes": ["myapt-cli", "myapt-safety-guard", "myapt-apt-runner", "local-apt-system"],
+      "relationships": ["rel-cli-to-safety", "rel-runner-to-local"],
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "OPS-DEPLOY-GATE-01",
+            "name": "AI Agent Safety Guardrails & Day-2 Governance Respect",
+            "description": "Prevent flag injection, accidental removals, credential leaks, and ungoverned patching on HostGrid-managed hosts."
+          }
+        }
+      ]
+    }
+  }
+}
