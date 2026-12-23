@@ -1,6 +1,7 @@
 myapt (0.1.0-1) unstable; urgency=low
 
-  * Initial Launchpad packaging skeleton for myapt (pure Python 3.11+ stdlib,
-    Architecture: all, zero debconf prompts, Ubuntu 24.04/26.04 compatible).
+  * Initial release of myapt v0.1.0 (pure Python 3.11+ stdlib, Architecture:
+    all, parallel SHA-256 downloader, native DEB822 PPA/repo manager with
+    OpenPGP v4 verification, HostGrid Day-2 guardrails, and Dual-UX JSON CLI).
 
- -- Jesus Palencia <sinfallas@gmail.com>  Wed, 23 Dec 2026 19:35:00 +0000
+ -- Jesus Palencia <sinfallas@gmail.com>  Wed, 23 Dec 2026 23:35:00 +0000

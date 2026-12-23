@@ -1,0 +1,39 @@
+.TH MYAPT 1 "December 2026" "myapt 0.1.0" "User Commands"
+.SH NAME
+myapt \- token-efficient parallel APT CLI for AI agents and Ops-11X
+.SH SYNOPSIS
+.B myapt
+[\fIGLOBAL OPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR]
+.SH DESCRIPTION
+.B myapt
+is a pure Python 3.11+ standard-library wrapper around APT and dpkg designed
+for AI coding agents, Debian/Ubuntu servers, and Proxmox LXC containers.
+It provides parallel stdlib package downloads with SHA-256 verification and
+same-filesystem atomic staging, native DEB822 Launchpad PPA and HTTPS
+repository management with pure-stdlib OpenPGP v4 fingerprint validation,
+HostGrid Day-2 governance awareness, and byte-capped minified JSON output.
+.SH COMMANDS
+.TP
+.B capabilities, context, doctor, plan, search, policy, list
+Read-only inspection and deterministic simulation commands.
+.TP
+.B update, install, upgrade, remove, autoremove, clean, fix
+Non-interactive APT/dpkg lifecycle commands with safety guardrails.
+.TP
+.B ppa, repo
+Native DEB822 repository management (\fBlist\fR, \fBadd\fR, \fBremove\fR).
+.TP
+.B init, agent-init
+Configuration bootstrap and AI agent snippet generator.
+.SH ENVIRONMENT
+.TP
+.B MYAPT_JSON=1
+Emit minified JSON envelopes on stdout by default.
+.TP
+.B MYAPT_READ_ONLY=1
+Block all mutating operations with exit code 6.
+.SH EXIT STATUS
+0=success, 1=APT/dpkg error, 2=usage/config error, 4=network/integrity error,
+5=lock timeout, 6=safety/HostGrid guardrail block.
+.SH AUTHOR
+Jesus Palencia <sinfallas@gmail.com> (Tecno Consultores).

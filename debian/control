@@ -19,7 +19,7 @@ Architecture: all
 Depends:
  apt,
  ca-certificates,
- dpkg,
+ dpkg (>= 1.21.0),
  python3 (>= 3.11),
  ${misc:Depends},
  ${python3:Depends},

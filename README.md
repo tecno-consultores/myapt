@@ -21,7 +21,7 @@ Distributed exclusively as an `Architecture: all` Debian `.deb` package via Laun
 
 ## Specifications (`specs/`)
 
-- [specs/myapt-v1-core.spec.md](specs/myapt-v1-core.spec.md) — Ratified SDD/EARS specification (`SPEC-MYAPT-V1-CORE`, `REQ-001`..`REQ-022`, `Status: DRAFT` until Wave 1 code starts, Conformance Matrix).
+- [specs/myapt-v1-core.spec.md](specs/myapt-v1-core.spec.md) — Ratified SDD/EARS specification (`SPEC-MYAPT-V1-CORE`, `REQ-001`..`REQ-022`, `Status: APPROVED`, `22/22` Conformance Matrix `PASS`).
 - [specs/02-architecture-and-modules.md](specs/02-architecture-and-modules.md) — Module architecture, pure-stdlib parallel/Range downloader, OpenPGP v4 verifier, `config.toml`, and layer boundaries.
 - [specs/03-cli-and-json-contracts.md](specs/03-cli-and-json-contracts.md) — Complete CLI catalog, Dual-UX/JSON envelopes, semantic exit codes, and AI Agent Playbook.
 - [specs/04-security-hostgrid-and-packaging.md](specs/04-security-hostgrid-and-packaging.md) — STIG/OWASP threat model, anti-SSRF policy, HostGrid Day-2 contract, and Launchpad PPA Guard `G5`.
