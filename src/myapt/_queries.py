@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+"""Read-only package query helpers (`search`, `policy`, `list`) for `myapt.views`."""
+
+from __future__ import annotations
+
+import subprocess  # nosec B404
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from myapt.errors import ExitCode, MyAptError
+from myapt.models import AptCommandSpec
+from myapt.planner import PlanRequest, build_noninteractive_env, parse_simulation_output
+from myapt.safety import validate_package_specs
+
+ProbeRunner = Callable[[AptCommandSpec], subprocess.CompletedProcess[str]]
+
+
+def run_probe_cmd(
+    runner: ProbeRunner,
+    args: Sequence[str],
+    timeout_sec: int = 30,
+) -> subprocess.CompletedProcess[str] | None:
+    """Execute a read-only probe command with non-interactive environment."""
+    spec = AptCommandSpec(
+        args=tuple(args),
+        timeout_sec=timeout_sec,
+        env=build_noninteractive_env(),
+    )
+    try:
+        return runner(spec)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _parse_dpkg_query_line(line: str) -> tuple[str, str] | None:
+    parts = line.split("\t")
+    if len(parts) == 3 and "installed" in parts[2]:
+        return parts[0], parts[1]
+    return None
+
+
+def _collect_installed_pairs(stdout: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for line in stdout.splitlines():
+        pair = _parse_dpkg_query_line(line)
+        if pair is not None:
+            result[pair[0]] = pair[1]
+    return result
+
+
+def installed_versions(runner: ProbeRunner) -> dict[str, str]:
+    """Return mapping of installed package names to installed versions."""
+    proc = run_probe_cmd(
+        runner,
+        ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Status}\n"],
+        timeout_sec=20,
+    )
+    if not proc or proc.returncode != 0:
+        return {}
+    return _collect_installed_pairs(proc.stdout)
+
+
+def _validate_search_query(query: str) -> str:
+    clean_query = query.strip()
+    if not clean_query or clean_query.startswith("-"):
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            f"Invalid search query: {query!r}",
+            hints=("Provide a non-empty search query not starting with '-'.",),
+        )
+    return clean_query
+
+
+def _parse_search_lines(
+    stdout: str,
+    installed: dict[str, str],
+    *,
+    installed_only: bool,
+) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        if " - " not in line:
+            continue
+        name, summary = line.split(" - ", 1)
+        pkg = name.strip()
+        is_inst = pkg in installed
+        if installed_only and not is_inst:
+            continue
+        hits.append(
+            {
+                "name": pkg,
+                "version": installed.get(pkg, ""),
+                "installed": is_inst,
+                "summary": summary.strip(),
+            }
+        )
+    return hits
+
+
+def paginate_items(
+    items: list[dict[str, Any]],
+    limit: int,
+    *,
+    extra: dict[str, Any],
+) -> dict[str, Any]:
+    """Slice list items to `limit` and attach count/total/truncated metadata."""
+    safe_limit = max(1, limit)
+    sliced = items[:safe_limit]
+    return {
+        **extra,
+        "count": len(sliced),
+        "total": len(items),
+        "truncated": len(items) > safe_limit,
+        "items": sliced,
+    }
+
+
+def run_search(
+    query: str,
+    runner: ProbeRunner,
+    *,
+    limit: int = 20,
+    installed_only: bool = False,
+) -> dict[str, Any]:
+    """Execute read-only `apt-cache search` and format bounded results."""
+    clean_query = _validate_search_query(query)
+    installed = installed_versions(runner)
+    proc = run_probe_cmd(runner, ["apt-cache", "search", "--", clean_query], 30)
+    if proc is None or proc.returncode != 0:
+        raise MyAptError(ExitCode.GENERIC_ERROR, "apt-cache search failed.")
+    hits = _parse_search_lines(proc.stdout, installed, installed_only=installed_only)
+    return paginate_items(hits, limit, extra={"query": clean_query})
+
+
+def _normalize_policy_val(line: str) -> str | None:
+    raw = line.split(":", 1)[1].strip()
+    return None if raw == "(none)" else raw
+
+
+def _apply_policy_line(state: dict[str, Any], stripped: str) -> None:
+    if stripped.startswith("Installed:"):
+        state["installed"] = _normalize_policy_val(stripped)
+    elif stripped.startswith("Candidate:"):
+        state["candidate"] = _normalize_policy_val(stripped)
+    elif state["origin"] is None and stripped.startswith(("500 ", "100 ", "990 ")):
+        state["origin"] = stripped
+
+
+def _parse_policy_block(lines: Sequence[str]) -> dict[str, Any] | None:
+    if not lines:
+        return None
+    state: dict[str, Any] = {
+        "package": lines[0].rstrip(":").strip(),
+        "installed": None,
+        "candidate": None,
+        "origin": None,
+    }
+    for line in lines[1:]:
+        _apply_policy_line(state, line.strip())
+    return state
+
+
+def _is_policy_header(line: str) -> bool:
+    return bool(line) and not line[0].isspace() and line.endswith(":")
+
+
+def _append_policy_line(blocks: list[list[str]], line: str) -> None:
+    if _is_policy_header(line):
+        blocks.append([line])
+    elif blocks:
+        blocks[-1].append(line)
+
+
+def _split_policy_blocks(stdout: str) -> list[list[str]]:
+    blocks: list[list[str]] = []
+    for line in stdout.splitlines():
+        _append_policy_line(blocks, line)
+    return blocks
+
+
+def _parse_policy_stdout(stdout: str) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for block in _split_policy_blocks(stdout):
+        entry = _parse_policy_block(block)
+        if entry is not None:
+            items.append(entry)
+    return items
+
+
+def run_policy(
+    packages: Sequence[str],
+    runner: ProbeRunner,
+) -> dict[str, Any]:
+    """Execute read-only `apt-cache policy` for validated package names."""
+    if not packages:
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            "Command 'policy' requires at least one package name.",
+        )
+    validated = validate_package_specs(packages)
+    proc = run_probe_cmd(runner, ["apt-cache", "policy", "--", *validated], 20)
+    if proc is None or proc.returncode != 0:
+        raise MyAptError(ExitCode.GENERIC_ERROR, "apt-cache policy failed.")
+    items = _parse_policy_stdout(proc.stdout)
+    return {"count": len(items), "items": items}
+
+
+def _list_manual(runner: ProbeRunner) -> list[dict[str, Any]]:
+    proc = run_probe_cmd(runner, ["apt-mark", "showmanual"], 20)
+    if proc is None or proc.returncode != 0:
+        return []
+    installed = installed_versions(runner)
+    return [
+        {"name": pkg, "version": installed.get(pkg, "")}
+        for raw in proc.stdout.splitlines()
+        if (pkg := raw.strip())
+    ]
+
+
+def _list_upgradable(
+    runner: ProbeRunner,
+    *,
+    security_only: bool,
+) -> list[dict[str, Any]]:
+    proc = run_probe_cmd(runner, ["apt-get", "-s", "upgrade"], 30)
+    if proc is None or proc.returncode != 0:
+        return []
+    plan = parse_simulation_output(
+        PlanRequest("upgrade", security_only=security_only),
+        proc.stdout,
+        proc.stderr,
+        frozenset(),
+    )
+    return [{"name": pkg} for pkg in plan.to_upgrade]
+
+
+def _list_installed(runner: ProbeRunner) -> list[dict[str, Any]]:
+    return [
+        {"name": name, "version": ver}
+        for name, ver in sorted(installed_versions(runner).items())
+    ]
+
+
+def run_list(
+    mode: str,
+    runner: ProbeRunner,
+    *,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List packages filtered by installed, manual, upgradable, or security."""
+    dispatch: dict[str, Callable[[], list[dict[str, Any]]]] = {
+        "manual": lambda: _list_manual(runner),
+        "upgradable": lambda: _list_upgradable(runner, security_only=False),
+        "security": lambda: _list_upgradable(runner, security_only=True),
+        "installed": lambda: _list_installed(runner),
+    }
+    items = dispatch.get(mode, dispatch["installed"])()
+    return paginate_items(items, limit, extra={"filter": mode})

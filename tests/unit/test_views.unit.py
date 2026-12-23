@@ -1,0 +1,352 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+"""Unit tests for read-only views (REQ-015, REQ-018)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from myapt.errors import ExitCode, MyAptError
+from myapt.models import AptCommandSpec, DownloadConfig, HostGridConfig, MyAptConfig
+from myapt.views import (
+    SystemProbe,
+    detect_dpkg_zstd_support,
+    view_capabilities,
+    view_context,
+    view_doctor,
+    view_list,
+    view_policy,
+    view_ppa_list,
+    view_repo_list,
+    view_search,
+)
+
+
+def _make_fake_probe(
+    tmp_path: Path,
+    responses: dict[tuple[str, ...], subprocess.CompletedProcess[str]],
+    *,
+    free_bytes: int = 512 * 1024 * 1024,
+    has_apt: bool = True,
+) -> SystemProbe:
+    os_rel = tmp_path / "os-release"
+    os_rel.write_text('ID=debian\nVERSION_CODENAME="bookworm"\n', encoding="utf-8")
+    sources_dir = tmp_path / "sources.list.d"
+    sources_dir.mkdir(exist_ok=True)
+    keyrings_dir = tmp_path / "keyrings"
+    keyrings_dir.mkdir(exist_ok=True)
+
+    def runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        key = spec.args[:2]
+        if spec.args in responses:
+            return responses[spec.args]
+        if key in responses:
+            return responses[key]
+        return subprocess.CompletedProcess(list(spec.args), 0, "", "")
+
+    return SystemProbe(
+        os_release_path=os_rel,
+        sources_list_path=tmp_path / "sources.list",
+        sources_dir=sources_dir,
+        keyrings_dir=keyrings_dir,
+        reboot_required_path=tmp_path / "reboot-required",
+        apt_cache_dir=tmp_path,
+        root_dir=tmp_path,
+        proc_root=tmp_path / "no-proc",
+        lock_paths=(),
+        runner=runner,
+        which=(lambda cmd: f"/usr/bin/{cmd}" if has_apt else None),
+        disk_free_bytes=(lambda _p: free_bytes),
+    )
+
+
+def test_req015_capabilities_and_prefix_filter() -> None:
+    """REQ-015: capabilities returns version, flags, exit codes, and prefix filtering."""
+    cfg = MyAptConfig()
+    full = view_capabilities(cfg)
+    assert full["schema_version"] == "1.0"
+    assert len(full["subcommands"]) >= 20
+    assert full["policies"]["ppa"]["non_ubuntu_suite_order"] == [
+        "focal",
+        "jammy",
+        "noble",
+    ]
+    ppa_only = view_capabilities(cfg, command_prefix="ppa")
+    names = [item["name"] for item in ppa_only["subcommands"]]
+    assert names == ["ppa list", "ppa add", "ppa remove"]
+
+
+def test_req015_context_under_4kb_and_zstd_detection(tmp_path: Path) -> None:
+    """REQ-015 / REQ-018: context stays <= 4096 B and reports distro, zstd, upgrades, HostGrid."""
+    agent_json = tmp_path / "agent.json"
+    agent_json.write_text("{}", encoding="utf-8")
+    cfg = MyAptConfig(hostgrid=HostGridConfig(agent_config_path=str(agent_json)))
+
+    responses = {
+        ("dpkg", "--print-architecture"): subprocess.CompletedProcess(
+            [], 0, "amd64\n", ""
+        ),
+        ("dpkg", "--version"): subprocess.CompletedProcess(
+            [],
+            0,
+            "Debian 'dpkg' package management program version 1.22.6 (amd64).\n",
+            "",
+        ),
+        ("dpkg", "--audit"): subprocess.CompletedProcess([], 0, "", ""),
+        ("apt-get", "-s", "upgrade"): subprocess.CompletedProcess(
+            [],
+            0,
+            "Inst openssl [1.0] (1.1 Debian:12/bookworm-security [amd64])\n"
+            "Inst curl [8.0] (8.1 Debian:12/bookworm [amd64])\n",
+            "",
+        ),
+    }
+    probe = _make_fake_probe(tmp_path, responses)
+    (tmp_path / "reboot-required").write_text("*** System restart required ***\n")
+    (probe.sources_dir / "myapt-ppa-ondrej-php.sources").write_text(
+        "Types: deb\nURIs: https://ppa.launchpadcontent.net/ondrej/php/ubuntu\n"
+        "Suites: focal\nComponents: main\n"
+        "Signed-By: /etc/apt/keyrings/myapt-ppa-ondrej-php.asc\n",
+        encoding="utf-8",
+    )
+
+    ctx = view_context(cfg, probe)
+    assert len(json.dumps(ctx, separators=(",", ":")).encode("utf-8")) <= 4096
+    assert ctx["distro"] == "debian"
+    assert ctx["codename"] == "bookworm"
+    assert ctx["arch"] == "amd64"
+    assert ctx["dpkg_healthy"] is True
+    assert ctx["dpkg_zstd_supported"] is True
+    assert ctx["repos_count"] == 1
+    assert ctx["upgradable_count"] == 2
+    assert ctx["security_upgradable_count"] == 1
+    assert ctx["reboot_required"] is True
+    assert ctx["hostgrid_enrolled"] is True
+    assert ctx["disk_free_mb"]["root"] == 512
+
+    # Fallback zstd detection via dpkg-deb --help and negative case
+    old_probe = _make_fake_probe(
+        tmp_path,
+        {
+            ("dpkg", "--version"): subprocess.CompletedProcess(
+                [], 0, "version 1.20.9", ""
+            ),
+            ("dpkg-deb", "--help"): subprocess.CompletedProcess(
+                [], 0, "gzip, xz, zstd", ""
+            ),
+        },
+    )
+    assert detect_dpkg_zstd_support(old_probe) is True
+
+    no_zstd_probe = _make_fake_probe(
+        tmp_path,
+        {
+            ("dpkg", "--version"): subprocess.CompletedProcess([], 0, "no ver", ""),
+            ("dpkg-deb", "--help"): subprocess.CompletedProcess([], 0, "gzip, xz", ""),
+        },
+    )
+    assert detect_dpkg_zstd_support(no_zstd_probe) is False
+
+
+def test_req015_doctor_statuses_pass_warn_fail_skipped(tmp_path: Path) -> None:
+    """REQ-015: doctor emits PASS/WARN/FAIL/SKIPPED and redacts proxy credentials."""
+    cfg_ok = MyAptConfig(
+        download=DownloadConfig(proxy="http://u:dummy-secret-99999@10.0.0.5:3142")
+    )
+    probe_ok = _make_fake_probe(
+        tmp_path,
+        {
+            ("dpkg", "--version"): subprocess.CompletedProcess(
+                [], 0, "version 1.22.6", ""
+            ),
+            ("dpkg", "--audit"): subprocess.CompletedProcess([], 0, "", ""),
+        },
+    )
+    data_ok, code_ok = view_doctor(cfg_ok, probe_ok)
+    assert code_ok == ExitCode.OK
+    assert data_ok["healthy"] is True
+    by_name = {c["name"]: c for c in data_ok["checks"]}
+    assert by_name["proxy"]["status"] == "PASS"
+    assert "dummy-secret-99999" not in by_name["proxy"]["detail"]
+
+    # Degraded probe: missing apt-get, broken dpkg, low disk, Trusted: yes, no proxy
+    (probe_ok.sources_dir / "bad.sources").write_text(
+        "Types: deb\nURIs: https://repo.example.com\nSuites: noble\nTrusted: yes\n",
+        encoding="utf-8",
+    )
+    probe_bad = _make_fake_probe(
+        tmp_path,
+        {
+            ("dpkg", "--version"): subprocess.CompletedProcess(
+                [], 0, "version 1.19.0", ""
+            ),
+            ("dpkg-deb", "--help"): subprocess.CompletedProcess([], 0, "gzip", ""),
+            ("dpkg", "--audit"): subprocess.CompletedProcess([], 0, "broken pkg", ""),
+        },
+        free_bytes=32 * 1024 * 1024,
+        has_apt=False,
+    )
+    data_bad, code_bad = view_doctor(MyAptConfig(), probe_bad)
+    assert code_bad == ExitCode.PARTIAL_OR_MISSING
+    bad_map = {c["name"]: c["status"] for c in data_bad["checks"]}
+    assert bad_map["apt_get"] == "FAIL"
+    assert bad_map["dpkg_audit"] == "FAIL"
+    assert bad_map["dpkg_zstd"] == "WARN"
+    assert bad_map["unsigned_repos"] == "WARN"
+    assert bad_map["disk_free"] == "FAIL"
+    assert bad_map["proxy"] == "SKIPPED"
+
+    # Disk WARN branch (128 MiB) + SKIPPED dpkg when runner raises OSError
+    def raise_missing(_spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("dpkg")
+
+    probe_warn = SystemProbe(
+        os_release_path=tmp_path / "missing-os-release",
+        sources_list_path=tmp_path / "missing.list",
+        sources_dir=tmp_path / "missing-dir",
+        keyrings_dir=tmp_path / "missing-keyrings",
+        reboot_required_path=tmp_path / "missing-reboot",
+        apt_cache_dir=tmp_path,
+        root_dir=tmp_path,
+        proc_root=tmp_path / "missing-proc",
+        lock_paths=(),
+        runner=raise_missing,
+        which=lambda _c: "/usr/bin/apt-get",
+        disk_free_bytes=lambda _p: 128 * 1024 * 1024,
+    )
+    data_warn, code_warn = view_doctor(MyAptConfig(), probe_warn)
+    assert code_warn == ExitCode.OK
+    warn_map = {c["name"]: c["status"] for c in data_warn["checks"]}
+    assert warn_map["dpkg_audit"] == "SKIPPED"
+    assert warn_map["disk_free"] == "WARN"
+    assert warn_map["keyrings"] == "WARN"
+    assert view_context(MyAptConfig(), probe_warn)["distro"] == "unknown"
+
+
+def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
+    """REQ-015: search, policy, list, repo list, and ppa list parse and bound results."""
+    responses = {
+        ("dpkg-query", "-W"): subprocess.CompletedProcess(
+            [],
+            0,
+            "curl\t8.5.0\tinstall ok installed\n"
+            "nginx\t1.24.0\tdeinstall ok config-files\n",
+            "",
+        ),
+        ("apt-cache", "search"): subprocess.CompletedProcess(
+            [],
+            0,
+            "curl - command line tool for transferring data\n"
+            "libcurl4 - easy-to-use client-side URL transfer library\n"
+            "ignored-malformed-line\n",
+            "",
+        ),
+        ("apt-cache", "policy"): subprocess.CompletedProcess(
+            [],
+            0,
+            "curl:\n"
+            "  Installed: 8.5.0\n"
+            "  Candidate: 8.5.0\n"
+            "  Version table:\n"
+            "     8.5.0 500\n"
+            "        500 https://deb.debian.org/debian bookworm/main amd64 Packages\n"
+            "nginx:\n"
+            "  Installed: (none)\n"
+            "  Candidate: 1.24.0\n",
+            "",
+        ),
+        ("apt-mark", "showmanual"): subprocess.CompletedProcess(
+            [], 0, "curl\nopenssh-server\n", ""
+        ),
+        ("apt-get", "-s", "upgrade"): subprocess.CompletedProcess(
+            [],
+            0,
+            "Inst curl [8.4] (8.5 Debian:12/bookworm-security [amd64])\n"
+            "Inst vim [9.0] (9.1 Debian:12/bookworm [amd64])\n",
+            "",
+        ),
+    }
+    probe = _make_fake_probe(tmp_path, responses)
+
+    s_all = view_search("curl", limit=1, probe=probe)
+    assert s_all["count"] == 1
+    assert s_all["total"] == 2
+    assert s_all["truncated"] is True
+    assert s_all["items"][0]["installed"] is True
+
+    s_inst = view_search("curl", installed_only=True, probe=probe)
+    assert [i["name"] for i in s_inst["items"]] == ["curl"]
+
+    with pytest.raises(MyAptError) as exc_q:
+        view_search("-bad", probe=probe)
+    assert exc_q.value.exit_code == ExitCode.USAGE_ERROR
+
+    pol = view_policy(["curl", "nginx"], probe=probe)
+    assert pol["count"] == 2
+    assert pol["items"][0]["installed"] == "8.5.0"
+    assert pol["items"][1]["installed"] is None
+
+    with pytest.raises(MyAptError) as exc_p:
+        view_policy([], probe=probe)
+    assert exc_p.value.exit_code == ExitCode.USAGE_ERROR
+
+    assert view_list("installed", probe=probe)["count"] == 1
+    assert view_list("manual", limit=1, probe=probe)["truncated"] is True
+    assert view_list("upgradable", probe=probe)["count"] == 2
+    assert view_list("security", probe=probe)["count"] == 1
+
+    # Repo and PPA list across legacy sources.list + DEB822 .sources
+    probe.sources_list_path.write_text(
+        "# comment\n"
+        "deb [signed-by=/etc/apt/keyrings/deb.gpg trusted=yes] https://deb.debian.org/debian bookworm main\n"
+        "deb onlyonearg\n",
+        encoding="utf-8",
+    )
+    (probe.sources_dir / "myapt-ppa-sinfallas-stuff.sources").write_text(
+        "Types: deb\n"
+        "URIs: https://ppa.launchpadcontent.net/sinfallas/stuff/ubuntu\n"
+        "Suites: noble\n"
+        "Components: main\n"
+        "Signed-By: /etc/apt/keyrings/myapt-ppa-sinfallas-stuff.asc\n"
+        "Enabled: yes\n\n"
+        "# blank stanza without URIs\n"
+        "Types: deb\n",
+        encoding="utf-8",
+    )
+    (probe.sources_dir / "extra.list").write_text(
+        "deb https://mirror.example.com/debian bookworm main\n",
+        encoding="utf-8",
+    )
+    (probe.sources_dir / "notes.txt").write_text("ignored\n", encoding="utf-8")
+
+    repos = view_repo_list(probe)
+    assert repos["count"] == 3
+    ppas = view_ppa_list(probe)
+    assert ppas["count"] == 1
+    assert ppas["ppas"][0]["ppa"] == "sinfallas/stuff"
+    assert ppas["ppas"][0]["managed_by_myapt"] is True
+
+    # Failure branches for search/policy/manual/upgradable/installed_versions
+    fail_probe = _make_fake_probe(
+        tmp_path,
+        {
+            ("dpkg-query", "-W"): subprocess.CompletedProcess([], 1, "", "err"),
+            ("apt-cache", "search"): subprocess.CompletedProcess([], 1, "", "err"),
+            ("apt-cache", "policy"): subprocess.CompletedProcess([], 1, "", "err"),
+            ("apt-mark", "showmanual"): subprocess.CompletedProcess([], 1, "", "err"),
+            ("apt-get", "-s", "upgrade"): subprocess.CompletedProcess([], 1, "", "err"),
+        },
+    )
+    with pytest.raises(MyAptError) as exc_sf:
+        view_search("curl", probe=fail_probe)
+    assert exc_sf.value.exit_code == ExitCode.GENERIC_ERROR
+    with pytest.raises(MyAptError) as exc_pf:
+        view_policy(["curl"], probe=fail_probe)
+    assert exc_pf.value.exit_code == ExitCode.GENERIC_ERROR
+    assert view_list("manual", probe=fail_probe)["count"] == 0
+    assert view_list("upgradable", probe=fail_probe)["count"] == 0
+    assert view_list("installed", probe=fail_probe)["count"] == 0

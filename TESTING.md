@@ -5,12 +5,12 @@
 - **Specs Directory:** `specs/` (`SPEC-MYAPT-V1-CORE` ratified via `/grill-me`, `REQ-001`..`REQ-022`, `requireFeatureSpecs: true`)
 - **Rule Zero:** All linters, unit tests, real offline APT integration tests, mutation gates, Trivy scans, CALM validations, and `myapt-lab` runs execute strictly inside serialized non-root ephemeral Docker containers (`QA_MAX_CONCURRENT_CONTAINERS=1`, `--rm --restart=no --network none`).
 
-## Current Wave Status (Wave 0 — Rule Zero Harness & Governance Completed)
+## Current Wave Status (Wave 1 — Core CLI, Guardrails & Read-Only Views Certified)
 
-- `qa-lint` (secret scan, `ruff check`, `ruff format --check`, `mypy --strict`, `radon cc/mi` Grade A, `bandit`, `shellcheck -x`, `shfmt -i 2 -ci -d`) — verified `PASS` in non-root offline Docker.
-- `validate_calm_architecture(architecture/myapt.calm.json)` — verified `PASS` (`7` nodes, `9` relationships, `3` controls).
-- `audit_security_stig_owasp` & `./scripts/auditar-infra.sh --static-only` + Trivy offline IaC config scan — verified `PASS` (`0 HIGH/CRITICAL`).
-- `SPEC-MYAPT-V1-CORE` flips from `Status: DRAFT` to `Status: APPROVED` at Wave 1 start alongside `src/myapt/` and `tests/unit/`.
+- `SPEC-MYAPT-V1-CORE` promoted to `Status: APPROVED` (`11/22` requirements `PASS`: `REQ-001`..`REQ-005`, `REQ-013`, `REQ-015`..`REQ-019`; `REQ-022` credential redaction active).
+- `qa-lint` (`verificar-secretos.sh`, `ruff check`, `ruff format --check`, `mypy --strict`, `radon cc/mi` Grade A, `bandit`, `shellcheck -x`, `shfmt -i 2 -ci -d`) — verified `PASS` in non-root offline Docker.
+- `qa-unit` (`pytest --cov=src/myapt --cov-branch --cov-fail-under=95`) — verified `PASS` (`58` passed, `>= 98%` branch coverage, `0` warnings).
+- `validate_calm_architecture(architecture/myapt.calm.json)` & `audit_security_stig_owasp` & Graphify AST refresh — verified `PASS` (`0 HIGH/CRITICAL`, `0` boundary violations).
 
 ## Planned Verification Gates (Waves 1–4)
 

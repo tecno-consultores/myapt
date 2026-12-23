@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+"""Read-only inspection views: capabilities, context, doctor, search, policy, list, repos."""
+
+from __future__ import annotations
+
+import platform
+import re
+import shutil
+import subprocess  # nosec B404
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from myapt import __version__
+from myapt._catalog import EXIT_CODE_DESCRIPTIONS, GLOBAL_FLAGS, SUBCOMMANDS
+from myapt._queries import run_list, run_policy, run_probe_cmd, run_search
+from myapt._sources import collect_apt_sources, repo_to_ppa
+from myapt.errors import ExitCode, redact_secrets
+from myapt.locks import DEFAULT_LOCK_PATHS, DEFAULT_PROC_ROOT, inspect_active_locks
+from myapt.models import AptCommandSpec, DoctorCheck, MyAptConfig, RepoEntry
+from myapt.planner import PlanRequest, parse_simulation_output
+from myapt.safety import is_hostgrid_enrolled
+
+_DPKG_VER_RE = re.compile(r"version\s+(\d+)\.(\d+)\.(\d+)")
+_MIN_ZSTD_DPKG = (1, 21, 18)
+_MIN_DISK_RECOMMENDED_MB = 256
+_MIN_DISK_CRITICAL_MB = 64
+
+
+def _default_run(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603  # nosec B603
+        list(spec.args),
+        capture_output=True,
+        text=True,
+        timeout=spec.timeout_sec,
+        env=spec.env,
+        check=False,
+    )
+
+
+def _default_disk_free(path: Path) -> int:
+    target = path if path.exists() else Path("/")
+    return shutil.disk_usage(target).free
+
+
+@dataclass(frozen=True)
+class SystemProbe:
+    """Injectable read-only system probes for hermetic testing."""
+
+    os_release_path: Path = Path("/etc/os-release")
+    sources_list_path: Path = Path("/etc/apt/sources.list")
+    sources_dir: Path = Path("/etc/apt/sources.list.d")
+    keyrings_dir: Path = Path("/etc/apt/keyrings")
+    reboot_required_path: Path = Path("/var/run/reboot-required")
+    apt_cache_dir: Path = Path("/var/cache/apt/archives")
+    root_dir: Path = Path("/")
+    proc_root: Path = DEFAULT_PROC_ROOT
+    lock_paths: tuple[Path, ...] = DEFAULT_LOCK_PATHS
+    runner: Callable[[AptCommandSpec], subprocess.CompletedProcess[str]] = _default_run
+    which: Callable[[str], str | None] = shutil.which
+    disk_free_bytes: Callable[[Path], int] = _default_disk_free
+
+
+def view_capabilities(
+    config: MyAptConfig,
+    command_prefix: str | None = None,
+) -> dict[str, Any]:
+    """Return machine-readable CLI capabilities, flags, exit codes, and active policies."""
+    prefix = (command_prefix or "").strip().lower()
+    matched = [
+        item for item in SUBCOMMANDS if not prefix or item["name"].startswith(prefix)
+    ]
+    return {
+        "version": __version__,
+        "schema_version": "1.0",
+        "subcommands": matched,
+        "global_flags": list(GLOBAL_FLAGS),
+        "exit_codes": dict(EXIT_CODE_DESCRIPTIONS),
+        "policies": {
+            "safety": {
+                "read_only": config.safety.read_only,
+                "allow_removals": config.safety.allow_removals,
+                "protected_packages_count": len(config.safety.protected_packages),
+            },
+            "ppa": {"non_ubuntu_suite_order": list(config.ppa.non_ubuntu_suite_order)},
+            "hostgrid": {
+                "respect_governance": config.hostgrid.respect_governance,
+                "agent_config_path": config.hostgrid.agent_config_path,
+            },
+        },
+    }
+
+
+def _read_os_release(path: Path) -> tuple[str, str]:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "unknown", "unknown"
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line and not line.startswith("#"):
+            key, val = line.split("=", 1)
+            values[key.strip()] = val.strip().strip('"').strip("'")
+    return values.get("ID", "unknown"), values.get("VERSION_CODENAME", "unknown")
+
+
+def _detect_arch(probe: SystemProbe) -> str:
+    proc = run_probe_cmd(probe.runner, ["dpkg", "--print-architecture"], 10)
+    if proc and proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return platform.machine()
+
+
+def _dpkg_version_supports_zstd(stdout: str) -> bool:
+    match = _DPKG_VER_RE.search(stdout)
+    if not match:
+        return False
+    ver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    return ver >= _MIN_ZSTD_DPKG
+
+
+def detect_dpkg_zstd_support(probe: SystemProbe) -> bool:
+    """Return True if local dpkg supports zstd compression (>= 1.21.18 or help flag)."""
+    ver_proc = run_probe_cmd(probe.runner, ["dpkg", "--version"], 10)
+    if ver_proc and ver_proc.returncode == 0:
+        if _dpkg_version_supports_zstd(ver_proc.stdout):
+            return True
+    help_proc = run_probe_cmd(probe.runner, ["dpkg-deb", "--help"], 10)
+    return bool(help_proc and "zstd" in help_proc.stdout.lower())
+
+
+def _check_dpkg_healthy(probe: SystemProbe) -> bool | None:
+    proc = run_probe_cmd(probe.runner, ["dpkg", "--audit"], 15)
+    if proc is None:
+        return None
+    return proc.returncode == 0 and not proc.stdout.strip()
+
+
+def _count_upgradable(probe: SystemProbe) -> tuple[int, int]:
+    proc = run_probe_cmd(probe.runner, ["apt-get", "-s", "upgrade"], 30)
+    if not proc or proc.returncode != 0:
+        return 0, 0
+    full = parse_simulation_output(
+        PlanRequest("upgrade"), proc.stdout, proc.stderr, frozenset()
+    )
+    sec = parse_simulation_output(
+        PlanRequest("upgrade", security_only=True),
+        proc.stdout,
+        proc.stderr,
+        frozenset(),
+    )
+    return len(full.to_upgrade), len(sec.to_upgrade)
+
+
+def view_context(
+    config: MyAptConfig,
+    probe: SystemProbe | None = None,
+) -> dict[str, Any]:
+    """Build single-call bounded node context snapshot (`<= 4096 B`)."""
+    p = SystemProbe() if probe is None else probe
+    distro, codename = _read_os_release(p.os_release_path)
+    repos = collect_apt_sources(p.sources_list_path, p.sources_dir)
+    upgradable, sec_upgradable = _count_upgradable(p)
+    locks = inspect_active_locks(p.lock_paths, proc_root=p.proc_root)
+    return {
+        "distro": distro,
+        "codename": codename,
+        "arch": _detect_arch(p),
+        "dpkg_healthy": bool(_check_dpkg_healthy(p)),
+        "dpkg_zstd_supported": detect_dpkg_zstd_support(p),
+        "active_locks": [item.to_dict() for item in locks],
+        "repos_count": sum(1 for r in repos if r.enabled),
+        "upgradable_count": upgradable,
+        "security_upgradable_count": sec_upgradable,
+        "reboot_required": p.reboot_required_path.exists(),
+        "hostgrid_enrolled": is_hostgrid_enrolled(config),
+        "disk_free_mb": {
+            "root": p.disk_free_bytes(p.root_dir) // (1024 * 1024),
+            "apt_cache": p.disk_free_bytes(p.apt_cache_dir) // (1024 * 1024),
+        },
+    }
+
+
+def _disk_check(free_mb: int) -> DoctorCheck:
+    if free_mb >= _MIN_DISK_RECOMMENDED_MB:
+        return DoctorCheck("disk_free", "PASS", f"{free_mb} MiB available")
+    if free_mb >= _MIN_DISK_CRITICAL_MB:
+        return DoctorCheck(
+            "disk_free", "WARN", f"{free_mb} MiB available (< 256 MiB recommended)"
+        )
+    return DoctorCheck("disk_free", "FAIL", f"{free_mb} MiB available (< 64 MiB)")
+
+
+def _dpkg_audit_check(probe: SystemProbe) -> DoctorCheck:
+    healthy = _check_dpkg_healthy(probe)
+    if healthy is None:
+        return DoctorCheck("dpkg_audit", "SKIPPED", "dpkg binary unavailable")
+    if healthy:
+        return DoctorCheck("dpkg_audit", "PASS", "dpkg database is consistent")
+    return DoctorCheck(
+        "dpkg_audit", "FAIL", "dpkg --audit reported broken/unconfigured packages"
+    )
+
+
+def _unsigned_repos_check(repos: Sequence[RepoEntry]) -> DoctorCheck:
+    unsigned = sorted({r.file for r in repos if r.enabled and r.trusted_yes})
+    if not unsigned:
+        return DoctorCheck("unsigned_repos", "PASS", "0 Trusted: yes directives found")
+    return DoctorCheck(
+        "unsigned_repos",
+        "WARN",
+        f"Unsigned Trusted: yes directive(s) in: {', '.join(unsigned)}",
+    )
+
+
+def _proxy_check(config: MyAptConfig) -> DoctorCheck:
+    if not config.download.proxy:
+        return DoctorCheck("proxy", "SKIPPED", "No custom download proxy configured")
+    safe_proxy = redact_secrets(config.download.proxy)
+    return DoctorCheck("proxy", "PASS", f"Configured LAN/HTTP proxy: {safe_proxy}")
+
+
+def _apt_binary_check(probe: SystemProbe) -> DoctorCheck:
+    apt_path = probe.which("apt-get")
+    if apt_path:
+        return DoctorCheck("apt_get", "PASS", apt_path)
+    return DoctorCheck("apt_get", "FAIL", "apt-get not found in PATH")
+
+
+def _zstd_check(probe: SystemProbe) -> DoctorCheck:
+    if detect_dpkg_zstd_support(probe):
+        return DoctorCheck("dpkg_zstd", "PASS", "zstd supported")
+    return DoctorCheck("dpkg_zstd", "WARN", "zstd not supported (only focal PPA safe)")
+
+
+def _locks_check(probe: SystemProbe) -> DoctorCheck:
+    locks = inspect_active_locks(probe.lock_paths, proc_root=probe.proc_root)
+    if not locks:
+        return DoctorCheck("active_locks", "PASS", "0 active locks")
+    return DoctorCheck("active_locks", "WARN", f"{len(locks)} active lock(s) detected")
+
+
+def _keyrings_check(probe: SystemProbe) -> DoctorCheck:
+    status = "PASS" if probe.keyrings_dir.is_dir() else "WARN"
+    return DoctorCheck("keyrings", status, str(probe.keyrings_dir))
+
+
+def _hostgrid_check(enrolled: bool) -> DoctorCheck:
+    state = "true" if enrolled else "false"
+    return DoctorCheck("hostgrid", "PASS", f"enrolled={state}")
+
+
+def _has_doctor_failure(checks: Sequence[DoctorCheck]) -> bool:
+    return any(c.status == "FAIL" for c in checks)
+
+
+def view_doctor(
+    config: MyAptConfig,
+    probe: SystemProbe | None = None,
+) -> tuple[dict[str, Any], ExitCode]:
+    """Run read-only diagnostic checks returning PASS/WARN/FAIL/SKIPPED per component."""
+    p = SystemProbe() if probe is None else probe
+    repos = collect_apt_sources(p.sources_list_path, p.sources_dir)
+    free_mb = p.disk_free_bytes(p.apt_cache_dir) // (1024 * 1024)
+    enrolled = is_hostgrid_enrolled(config)
+    checks = [
+        _apt_binary_check(p),
+        _dpkg_audit_check(p),
+        _zstd_check(p),
+        _locks_check(p),
+        _keyrings_check(p),
+        _unsigned_repos_check(repos),
+        _disk_check(free_mb),
+        _hostgrid_check(enrolled),
+        _proxy_check(config),
+    ]
+    failed = _has_doctor_failure(checks)
+    data = {
+        "healthy": not failed,
+        "hostgrid_enrolled": enrolled,
+        "checks": [c.to_dict() for c in checks],
+    }
+    return data, (ExitCode.PARTIAL_OR_MISSING if failed else ExitCode.OK)
+
+
+def view_search(
+    query: str,
+    *,
+    limit: int = 20,
+    installed_only: bool = False,
+    probe: SystemProbe | None = None,
+) -> dict[str, Any]:
+    """Search APT package cache and return bounded compact items."""
+    p = SystemProbe() if probe is None else probe
+    return run_search(query, p.runner, limit=limit, installed_only=installed_only)
+
+
+def view_policy(
+    packages: Sequence[str],
+    *,
+    probe: SystemProbe | None = None,
+) -> dict[str, Any]:
+    """Inspect installed vs candidate versions and origins via `apt-cache policy`."""
+    p = SystemProbe() if probe is None else probe
+    return run_policy(packages, p.runner)
+
+
+def view_list(
+    mode: str,
+    *,
+    limit: int = 50,
+    probe: SystemProbe | None = None,
+) -> dict[str, Any]:
+    """List packages filtered by installed, manual, upgradable, or security."""
+    p = SystemProbe() if probe is None else probe
+    return run_list(mode, p.runner, limit=limit)
+
+
+def view_repo_list(probe: SystemProbe | None = None) -> dict[str, Any]:
+    """List all configured APT repositories across `.sources` and `.list`."""
+    p = SystemProbe() if probe is None else probe
+    entries = collect_apt_sources(p.sources_list_path, p.sources_dir)
+    return {"count": len(entries), "sources": [item.to_dict() for item in entries]}
+
+
+def view_ppa_list(probe: SystemProbe | None = None) -> dict[str, Any]:
+    """List Launchpad PPAs configured on this host."""
+    p = SystemProbe() if probe is None else probe
+    entries = collect_apt_sources(p.sources_list_path, p.sources_dir)
+    ppas = [ppa for entry in entries if (ppa := repo_to_ppa(entry))]
+    return {"count": len(ppas), "ppas": [item.to_dict() for item in ppas]}

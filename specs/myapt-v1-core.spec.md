@@ -4,8 +4,8 @@
 # Feature Spec: `myapt` v1 — CLI APT Agent-First, Paralelo y Zero-Deps para Ops-11X
 
 - **Spec-ID:** `SPEC-MYAPT-V1-CORE`
-- **Status:** `DRAFT`
-- **Design-Review:** `RATIFIED_VIA_GRILL_ME` (`2026-12-23` — promover `Status: DRAFT` → `APPROVED` al iniciar la implementación de código en Ola 1)
+- **Status:** `APPROVED`
+- **Design-Review:** `RATIFIED_VIA_GRILL_ME` (`2026-12-23` — promoted `Status: DRAFT` → `APPROVED` at Wave 1 start)
 - **Origin:** `FORWARD`
 - **Scope:** `src/myapt/`, `pyproject.toml`, `debian/`
 - **Updated:** `2026-12-23`
@@ -99,11 +99,11 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-001 | MUST | PENDING | `TBD` | `TBD` | Pure stdlib Python 3.11+, zero external deps, English CLI, help `<= 2s` |
-| REQ-002 | MUST | PENDING | `TBD` | `TBD` | Config TOML, `O_NOFOLLOW`, permissions check, exit `2` |
-| REQ-003 | MUST | PENDING | `TBD` | `TBD` | Ultra-compact human default, `--json`/`MYAPT_JSON=1`, `--quiet-ok <= 512B`, exit codes |
-| REQ-004 | MUST | PENDING | `TBD` | `TBD` | Non-interactive LXC-safe env + `dpkg` options + `shell=False` |
-| REQ-005 | MUST | PENDING | `TBD` | `TBD` | Strict Debian package specifier regex (anti flag-injection) |
+| REQ-001 | MUST | PASS | `src/myapt/cli.py:L268` | `tests/unit/test_cli.unit.py` | Pure stdlib Python 3.11+, zero external deps, English CLI, help `<= 2s` |
+| REQ-002 | MUST | PASS | `src/myapt/config.py:L342` | `tests/unit/test_config.unit.py` | Config TOML, `O_NOFOLLOW`, permissions check, exit `2` |
+| REQ-003 | MUST | PASS | `src/myapt/reporting.py:L183` | `tests/unit/test_errors_reporting.unit.py` | Ultra-compact human default, `--json`/`MYAPT_JSON=1`, `--quiet-ok <= 512B`, exit codes |
+| REQ-004 | MUST | PASS | `src/myapt/planner.py:L64` | `tests/unit/test_planner.unit.py` | Non-interactive LXC-safe env + `dpkg` options + `shell=False` |
+| REQ-005 | MUST | PASS | `src/myapt/safety.py:L60` | `tests/unit/test_safety_locks.unit.py` | Strict Debian package specifier regex (anti flag-injection) |
 | REQ-006 | MUST | PENDING | `TBD` | `TBD` | Parallel stdlib downloader (`--print-uris`, per-host caps, retries, `apt-native` fallback) |
 | REQ-007 | SHOULD | PENDING | `TBD` | `TBD` | Pure stdlib HTTP `Range` chunking `>= 2 MiB` with fallback |
 | REQ-008 | MUST | PENDING | `TBD` | `TBD` | Same-FS staging `.myapt-staging-<pid>` (`0700`->`0644`), SHA-256/size, atomic move |
@@ -111,13 +111,13 @@
 | REQ-010 | MUST | PENDING | `TBD` | `TBD` | Native `ppa add` + Release probe + Debian `focal->jammy->noble` + `zstd` check + OpenPGP v4 |
 | REQ-011 | MUST | PENDING | `TBD` | `TBD` | Fail-closed PPA validation (`0` files written on mismatch/404/zstd incompatibility) |
 | REQ-012 | MUST | PENDING | `TBD` | `TBD` | Custom signed DEB822 `repo add/remove` (`myapt-` scoped, global anti-SSRF) |
-| REQ-013 | MUST | PENDING | `TBD` | `TBD` | Read-only `plan` simulation (`0` writes, bounded JSON) |
+| REQ-013 | MUST | PASS | `src/myapt/planner.py:L295` | `tests/unit/test_planner.unit.py` | Read-only `plan` simulation (`0` writes, bounded JSON) |
 | REQ-014 | MUST | PENDING | `TBD` | `TBD` | Lifecycle ops, `install --update --clean`, log capture, `needrestart`-optional, Fail-Verbose |
-| REQ-015 | MUST | PENDING | `TBD` | `TBD` | Read-only views (`context <= 4KB`, `capabilities`, `doctor`, `search`, `policy`, `list`) |
-| REQ-016 | MUST | PENDING | `TBD` | `TBD` | `MYAPT_READ_ONLY=1` (`exit 6`) & non-root fail-fast (`exit 6`) |
-| REQ-017 | MUST | PENDING | `TBD` | `TBD` | Unexpected removals, protected packages & non-TTY `--yes` guards |
-| REQ-018 | MUST | PENDING | `TBD` | `TBD` | HostGrid enrollment detection & `OPS-DEPLOY-GATE-01` Day-2 guard (allows `install`) |
-| REQ-019 | MUST | PENDING | `TBD` | `TBD` | Read-only `/proc` lock holder diagnostics without killing processes |
+| REQ-015 | MUST | PASS | `src/myapt/views.py:L157` | `tests/unit/test_views.unit.py` | Read-only views (`context <= 4KB`, `capabilities`, `doctor`, `search`, `policy`, `list`) |
+| REQ-016 | MUST | PASS | `src/myapt/safety.py:L165` | `tests/unit/test_safety_locks.unit.py` | `MYAPT_READ_ONLY=1` (`exit 6`) & non-root fail-fast (`exit 6`) |
+| REQ-017 | MUST | PASS | `src/myapt/safety.py:L232` | `tests/unit/test_safety_locks.unit.py` | Unexpected removals, protected packages & non-TTY `--yes` guards |
+| REQ-018 | MUST | PASS | `src/myapt/safety.py:L119` | `tests/unit/test_safety_locks.unit.py` | HostGrid enrollment detection & `OPS-DEPLOY-GATE-01` Day-2 guard (allows `install`) |
+| REQ-019 | MUST | PASS | `src/myapt/locks.py:L69` | `tests/unit/test_safety_locks.unit.py` | Read-only `/proc` lock holder diagnostics without killing processes |
 | REQ-020 | SHOULD | PENDING | `TBD` | `TBD` | `agent-init` (`agents-md`/`claude`/`cursor`), `--check`, `--write` |
 | REQ-021 | MUST | PENDING | `TBD` | `TBD` | `.deb`-only Launchpad PPA `Architecture: all` (`G5`), `0` debconf prompts, `0` aria2/gnupg |
-| REQ-022 | MUST | PENDING | `TBD` | `TBD` | Proxy credential redaction + `0640` log rotation (`<= 50` files, `<= 5 MiB`) |
+| REQ-022 | MUST | PENDING | `src/myapt/errors.py:L49` | `tests/unit/test_errors_reporting.unit.py` | Proxy credential redaction done in Wave 1; `0640` log rotation completes in Wave 3 |

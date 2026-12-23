@@ -51,7 +51,7 @@ exclude_dirs = ["tests", ".venv", "venv"]
 [tool.pytest.ini_options]
 python_files = ["*.unit.py", "*.int.py", "test_*.py"]
 pythonpath = ["src", "tests"]
-addopts = "--import-mode=importlib --strict-markers --cov=src/myapt --cov-branch --cov-fail-under=95 --cov-report=term-missing"
+addopts = "-p no:deepeval -p no:asyncio --import-mode=importlib --strict-markers --cov=src/myapt --cov-branch --cov-fail-under=95 --cov-report=term-missing"
 markers = [
     "integration: Offline real APT/dpkg integration tests using local .deb repository and isolated rootfs",
 ]

@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+"""Read-only parsers for DEB822 `.sources` and legacy `.list` APT definitions."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from myapt.models import PpaEntry, RepoEntry
+
+_PPA_URI_RE = re.compile(
+    r"https?://ppa\.launchpadcontent\.net/([^/\s]+)/([^/\s]+)/ubuntu",
+    re.IGNORECASE,
+)
+_LEGACY_OPTS_RE = re.compile(r"^\[([^\]]+)\]\s+(.*)$")
+
+
+def _parse_stanza_fields(stanza: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for raw in stanza.splitlines():
+        line = raw.strip()
+        if ":" in line and not line.startswith("#"):
+            key, val = line.split(":", 1)
+            fields[key.strip().lower()] = val.strip()
+    return fields
+
+
+def parse_deb822_stanza(stanza: str, file_path: Path) -> RepoEntry | None:
+    """Parse a single DEB822 stanza into a `RepoEntry`."""
+    fields = _parse_stanza_fields(stanza)
+    if not fields.get("uris"):
+        return None
+    return RepoEntry(
+        file=str(file_path),
+        format="deb822",
+        uris=tuple(fields.get("uris", "").split()),
+        suites=tuple(fields.get("suites", "").split()),
+        components=tuple(fields.get("components", "").split()),
+        signed_by=fields.get("signed-by") or None,
+        trusted_yes=fields.get("trusted", "").lower() == "yes",
+        enabled=fields.get("enabled", "yes").lower() != "no",
+        managed_by_myapt=file_path.name.startswith("myapt-"),
+    )
+
+
+def parse_deb822_file(file_path: Path) -> list[RepoEntry]:
+    """Read and parse all stanzas in a `.sources` file."""
+    try:
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    blocks = re.split(r"\n\s*\n", text.strip())
+    parsed = [parse_deb822_stanza(block, file_path) for block in blocks]
+    return [entry for entry in parsed if entry is not None]
+
+
+def _extract_legacy_option(opts_str: str, name: str) -> str | None:
+    prefix = f"{name}="
+    for token in opts_str.split():
+        if token.lower().startswith(prefix):
+            return token.split("=", 1)[1]
+    return None
+
+
+def _split_legacy_options(rest: str) -> tuple[str, str]:
+    match = _LEGACY_OPTS_RE.match(rest)
+    if match:
+        return match.group(1), match.group(2)
+    return "", rest
+
+
+def parse_legacy_line(line: str, file_path: Path) -> RepoEntry | None:
+    """Parse a single legacy `deb`/`deb-src` line into a `RepoEntry`."""
+    stripped = line.strip()
+    if not stripped.startswith(("deb ", "deb-src ")):
+        return None
+    opts_str, body = _split_legacy_options(stripped.split(None, 1)[1].strip())
+    tokens = body.split()
+    if len(tokens) < 2:
+        return None
+    return RepoEntry(
+        file=str(file_path),
+        format="legacy",
+        uris=(tokens[0],),
+        suites=(tokens[1],),
+        components=tuple(tokens[2:]),
+        signed_by=_extract_legacy_option(opts_str, "signed-by"),
+        trusted_yes=_extract_legacy_option(opts_str, "trusted") == "yes",
+        enabled=True,
+        managed_by_myapt=file_path.name.startswith("myapt-"),
+    )
+
+
+def parse_legacy_file(file_path: Path) -> list[RepoEntry]:
+    """Read and parse all entries in a legacy `.list` file."""
+    try:
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    parsed = [parse_legacy_line(line, file_path) for line in text.splitlines()]
+    return [entry for entry in parsed if entry is not None]
+
+
+def _parse_sources_child(child: Path) -> list[RepoEntry]:
+    if not child.is_file():
+        return []
+    if child.suffix == ".sources":
+        return parse_deb822_file(child)
+    if child.suffix == ".list":
+        return parse_legacy_file(child)
+    return []
+
+
+def collect_apt_sources(sources_list: Path, sources_dir: Path) -> list[RepoEntry]:
+    """Collect parsed APT entries from `sources.list` and `sources.list.d/`."""
+    entries: list[RepoEntry] = []
+    if sources_list.is_file():
+        entries.extend(parse_legacy_file(sources_list))
+    if sources_dir.is_dir():
+        for child in sorted(sources_dir.iterdir()):
+            entries.extend(_parse_sources_child(child))
+    return entries
+
+
+def repo_to_ppa(entry: RepoEntry) -> PpaEntry | None:
+    """Convert a `RepoEntry` pointing at Launchpad into a `PpaEntry`."""
+    for uri in entry.uris:
+        match = _PPA_URI_RE.search(uri)
+        if match:
+            suite = entry.suites[0] if entry.suites else ""
+            return PpaEntry(
+                ppa=f"{match.group(1)}/{match.group(2)}",
+                suite=suite,
+                key_file=entry.signed_by,
+                sources_file=entry.file,
+                managed_by_myapt=entry.managed_by_myapt,
+                enabled=entry.enabled,
+            )
+    return None
