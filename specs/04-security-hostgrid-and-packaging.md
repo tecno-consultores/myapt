@@ -12,13 +12,15 @@
 | Amenaza | Vector típico con agentes IA / wrappers APT | Mitigación obligatoria en `myapt` |
 | :--- | :--- | :--- |
 | **Inyección de comandos / flags** | Un agente pasa `-o APT::Update::Pre-Invoke::=...` o `; rm -rf /` como nombre de paquete. | `subprocess.run(..., shell=False)` + regex Debian estricta que prohíbe `-` inicial y metacaracteres (`REQ-005`). |
-| **Sustitución de clave GPG (MITM en keyserver)** | Descargar `.asc` desde keyserver sin verificar huella permite firmar repos falsos. | Consulta de `signing_key_fingerprint` sobre TLS a `api.launchpad.net` + validación CRC24 y huella OpenPGP v4 SHA-1 en stdlib antes de escribir en `/etc/apt/keyrings/` (`REQ-010`, `REQ-011`). |
-| **`.deb` manipulado o truncado en descarga paralela** | Escritura directa a `/var/cache/apt/archives/` corrompe caché o deja artefactos parciales. | Descarga en staging temporal `0700` + verificación exacta de tamaño y `SHA-256` contra `--print-uris` + `os.replace()` atómico + validación final nativa de `apt-get` contra `InRelease` (`REQ-008`). |
-| **Path traversal en nombres de archivo / config** | Mirror malicioso devuelve filename `../../etc/cron.d/pwn` o symlink en `/etc/myapt/config.toml`. | Validación `os.path.basename(fn) == fn` sin `/` ni `..`; apertura de `config.toml` con `O_NOFOLLOW` y rechazo si `mode & 0o002 != 0` (`REQ-002`, `REQ-008`). |
-| **Remoción accidental de servicios críticos** | Resolver dependencias elimina `openssh-server`, `systemd`, `hostgrid-agent` o `gitlab-runner`. | Simulación previa obligatoria + bloqueo `exit 6` ante `len(to_remove) > 0` o coincidencia con `protected_packages` (`REQ-018`). |
-| **Bypass de gobernanza Día 2 (`OPS-DEPLOY-GATE-01`)** | Un agente entra por SSH a un servidor ya enrolado en HostGrid y corre `upgrade` saltándose Maker-Checker + MFA. | Detección de `/etc/hostgrid/agent.json` bloqueando `upgrade`/`remove`/`autoremove` con `exit 6` y hint hacia `propose_patch_plan` (`REQ-019`). |
-| **Fuga de credenciales de proxy** | `http://user:pass@proxy:3142` aparece en logs o salida JSON enviada al LLM. | Redacción de credenciales en URLs y cabeceras en `stdout`, `stderr`, JSON y logs `0640` (`REQ-023`). |
-| **Bloqueo / Hang en sesión no interactiva** | Prompts de `debconf`, `tzdata`, `needrestart`, `ucf`, `sudo` o locks de `unattended-upgrades`. | `DEBIAN_FRONTEND=noninteractive`, `NEEDRESTART_MODE=l`, `DPkg::Lock::Timeout=60`, chequeo `euid == 0` fail-fast (`REQ-004`, `REQ-017`, `REQ-020`). |
+| **SSRF / Metadata exfiltration** | Key URL o redirect malicioso apunta a `169.254.169.254` o servicios internos. | Bloqueo absoluto de `169.254.0.0/16` y `fe80::/10`; solo IPs globales en `ppa add`/`repo add`; RFC1918 permitido únicamente en `downloader.py` para mirrors/proxies LAN (`REQ-009`). |
+| **Sustitución de clave GPG (MITM en keyserver)** | Descargar `.asc` desde keyserver sin verificar huella permite firmar repos falsos. | Consulta de `signing_key_fingerprint` sobre TLS a `api.launchpad.net` + validación CRC24 y huella OpenPGP v4 (primer Tag 6) en stdlib antes de escribir en `/etc/apt/keyrings/` (`REQ-010`, `REQ-011`). |
+| **Error `zstd` / `404` en PPA sobre Debian/Proxmox** | Añadir suite inexistente (`bookworm`) o `noble` (`zstd`) en un `dpkg` antiguo rompe `apt`/`dpkg`. | Sonda previa `HEAD dists/<suite>/Release` (`200 OK`) + orden configurable `["focal", "jammy", "noble"]` + chequeo de soporte `zstd` en `dpkg` (`REQ-010`, `REQ-011`). |
+| **`.deb` manipulado o `EXDEV` en descarga paralela** | Staging en `/tmp` (`tmpfs`) falla al mover a `/var/cache/apt/archives/`; escritura en `partial/` choca con `_apt`. | Staging `0700` en `/var/cache/apt/archives/.myapt-staging-<pid>/` (mismo filesystem) + verificación tamaño y `SHA-256` + `chmod 0644` + `os.replace()` atómico (`REQ-008`). |
+| **Path traversal en nombres de archivo / config** | Mirror malicioso devuelve `../../etc/cron.d/pwn` o symlink en `/etc/myapt/config.toml`. | Validación `os.path.basename(fn) == fn` sin `/` ni `..`; apertura de `config.toml` con `O_NOFOLLOW` y rechazo si `mode & 0o002 != 0` (`REQ-002`, `REQ-008`). |
+| **Remoción accidental de servicios críticos** | Resolver dependencias elimina `openssh-server`, `systemd`, `hostgrid-agent` o `gitlab-runner`. | Simulación previa obligatoria + bloqueo `exit 6` ante `len(to_remove) > 0` o coincidencia con `protected_packages` (`REQ-017`). |
+| **Bypass de gobernanza Día 2 (`OPS-DEPLOY-GATE-01`)** | Un agente corre `upgrade`/`remove` en un servidor enrolado en HostGrid saltándose Maker-Checker + MFA. | Detección de `/etc/hostgrid/agent.json` bloqueando `upgrade`/`remove`/`autoremove` con `exit 6` y hint hacia `propose_patch_plan`, manteniendo permitido `install` (`REQ-018`). |
+| **Fuga de credenciales de proxy** | `http://user:pass@proxy:3142` aparece en logs o JSON enviado al LLM. | Redacción de credenciales en URLs y cabeceras en `stdout`, `stderr`, JSON y logs `0640` (`REQ-022`). |
+| **Bloqueo / Hang en sesión no interactiva** | Prompts de `debconf`, `tzdata`, `needrestart`, `ucf`, `sudo` o locks de `unattended-upgrades`. | `DEBIAN_FRONTEND=noninteractive`, `NEEDRESTART_MODE=l`, `DPkg::Lock::Timeout=60`, chequeo `euid == 0` fail-fast (`REQ-004`, `REQ-016`, `REQ-019`). |
 
 ---
 
@@ -29,17 +31,16 @@ Cumpliendo la frontera de licencias de `ops-11x-ecosystem/CONTRACTS.md` (`MIT` �
 | Punto de contacto | Qué hace `myapt` (`MIT`, Día 0/1) | Qué hace `HostGrid` (`GPL-3.0-only`, Día 2) |
 | :--- | :--- | :--- |
 | **Repositorios DEB822** | Escribe `/etc/apt/sources.list.d/myapt-*.sources` con `Signed-By: /etc/apt/keyrings/myapt-*.asc` (`0644`), nunca `Trusted: yes`. | `hostgrid-agent` recolecta `.sources` y valida `deb822SignedByRe` (`HasTrustedKeyring == true`, `HasUnsignedRepoDirective == false`). |
-| **Enrolamiento del host** | Puede instalar `hostgrid-agent` durante `myapt bootstrap` antes de existir `/etc/hostgrid/agent.json`. | Al enrolarse crea `/etc/hostgrid/agent.json` (`0600`) y asume gobierno de parches. |
-| **Operación post-enrolamiento** | Detecta `/etc/hostgrid/agent.json` → reporta `"hostgrid_enrolled": true` y bloquea `upgrade`/`remove`/`autoremove` salvo `--allow-managed-host`. | Ejecuta `REPO_PRECHECK` → `DRY_RUN` + prefetch rollback → aprobación `Maker-Checker` + MFA → canary waves → `Safe Mode` rollback. |
-| **Operaciones de solo lectura** | `myapt context`, `doctor`, `plan`, `search`, `policy`, `list` siguen funcionando libremente en nodos HostGrid (`0` mutaciones). | Sin interferencia alguna. |
+| **Enrolamiento del host** | Puede instalar `hostgrid-agent` con `myapt install --update` antes de existir `/etc/hostgrid/agent.json`. | Al enrolarse crea `/etc/hostgrid/agent.json` (`0600`) y asume gobierno de parches. |
+| **Operación post-enrolamiento** | Detecta `/etc/hostgrid/agent.json` → reporta `"hostgrid_enrolled": true`, bloquea `upgrade`/`remove`/`autoremove` salvo `--allow-managed-host`, y permite `install` de paquetes nuevos + lecturas. | Ejecuta `REPO_PRECHECK` → `DRY_RUN` + prefetch rollback → aprobación `Maker-Checker` + MFA → canary waves → `Safe Mode` rollback. |
 
 ---
 
 ## 3. Empaquetado Debian / Launchpad PPA (`ppa:sinfallas/stuff`) — Guard `G5`
 
-Alineado 100% con el flujo soberano de `mygit` (`bzr/mygit` + `debian/`) y `ops-11x/packaging/deb-payloads/`:
+Distribución **exclusivamente `.deb`** vía Launchpad (`bzr/myapt` → `git+ssh://sinfallas@git.launchpad.net/~sinfallas/+git/myapt`):
 
-### `debian/control` (referencia)
+### `debian/control` (canónico)
 ```debcontrol
 Source: myapt
 Section: admin
@@ -53,7 +54,7 @@ Build-Depends:
  python3-setuptools,
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
-Homepage: https://docs-11x.tecnoconsultores.net/myapt/
+Homepage: https://github.com/tecno-consultores/myapt
 Vcs-Git: https://github.com/tecno-consultores/myapt.git
 Vcs-Browser: https://github.com/tecno-consultores/myapt
 
@@ -66,9 +67,7 @@ Depends:
  python3 (>= 3.11),
  ${misc:Depends},
  ${python3:Depends},
-Suggests:
- aria2,
-Description: Token-efficient parallel APT CLI for AI agents and Ops-11X provisioning
+Description: Token-efficient parallel APT CLI for AI agents and Ops-11X
  Pure Python 3.11+ standard-library CLI wrapper for APT/dpkg featuring
  parallel stdlib downloads with SHA-256 verification, native DEB822 PPA
  management without software-properties-common or gnupg, LXC-safe
@@ -77,30 +76,15 @@ Description: Token-efficient parallel APT CLI for AI agents and Ops-11X provisio
 ```
 
 ### Reglas de Compatibilidad Launchpad (`G5`)
-1. **`pyproject.toml`:** `requires = ["setuptools>=61.0"]` para compilar limpio tanto en **Ubuntu 24.04 (`noble`)** como en **Ubuntu 26.04 (`resolute`)** y **Debian 12/13**.
-2. **`debian/rules`:** `export PYBUILD_DISABLE=test` (los tests completos corren en Docker Rule Zero antes del release; el buildd de Launchpad no tiene pytest/red).
-3. **Configuración por defecto:** instala `/etc/myapt/config.toml` como conffile (`0644`), crea `/var/log/myapt` (`0750`) y **0 templates `debconf`** (instalación silenciosa garantizada).
-4. **Canales de distribución:**
-   - **Launchpad PPA (`ppa:sinfallas/stuff`):** `myapt` (`Architecture: all`, subida manual GPG vía `bzr/myapt`).
-   - **PyPI:** `myapt-cli` (permite también `uvx --from myapt-cli myapt ...` o `pipx`).
+1. **`pyproject.toml`:** `requires = ["setuptools>=61.0"]` y `license = { text = "MIT" }` para compilar limpio en **Ubuntu 24.04 (`noble`)** y **Ubuntu 26.04 (`resolute`)** (y ejecutable en Debian 12+/Proxmox 8+ con Python `>= 3.11`).
+2. **`debian/rules`:** `export PYBUILD_NAME=myapt` y `export PYBUILD_DISABLE=test`.
+3. **Configuración por defecto:** instala `/etc/myapt/config.toml` como conffile (`0644`), crea `/var/log/myapt` (`0750` en `debian/postinst`), **0 templates `debconf`** y **0 dependencias** sobre `aria2`, `software-properties-common` o `gnupg`.
 
 ---
 
-## 4. Patrones de Bootstrap Día 0 en Proxmox LXC (Resolviendo el "Huevo y la Gallina")
+## 4. Arranque Día 0 en Proxmox LXC (Sin Huevo y Gallina)
 
-Cuando el agente crea un LXC nuevo desde un template estándar de Ubuntu 24.04/26.04 en Proxmox (`mcp-proxmox-rest`), dispone de **3 opciones ordenadas de menor a mayor automatización**:
+Dado que `myapt` se instala como `.deb` desde `ppa:sinfallas/stuff`:
 
-### Patrón A (Recomendado): Template LXC "Golden Base" en Proxmox
-- Preparas 1 sola vez un template LXC con `ppa:sinfallas/stuff` + `myapt` + `mygit` preinstalados.
-- Cada LXC clonado por el agente arranca en `< 3s` con `myapt` listo desde el **comando #1** (`myapt bootstrap --packages ... --quiet-ok --json`).
-
-### Patrón B (LXC virgen sin template previo): Empaquetado *Single-File* Zipapp vía `pct push`
-- El build de `myapt` también produce un artefacto `myapt.pyz` (zipapp Python stdlib de `~40 KB`, `0` deps).
-- En un LXC recién creado, el flujo empuja `myapt.pyz` a `/tmp/myapt.pyz` y corre en **1 sola llamada**:
-  ```bash
-  python3 /tmp/myapt.pyz bootstrap --ppa sinfallas/stuff --packages myapt,mygit,ops-11x-target-host --clean --quiet-ok --json
-  ```
-- Así `myapt` configura el PPA en DEB822 sin `software-properties-common` y **se autoinstala como paquete `.deb` oficial gestionado por APT** en un único JSON de `~280 bytes`.
-
-### Patrón C (Manual / Cloud-Init sin `pct push`): Snippet Cloud-Init mínimo
-- Cloud-Init añade el archivo DEB822 `ppa:sinfallas/stuff` + `.asc` e instala `myapt` en el primer arranque; el agente solo interactúa con `myapt --json`.
+1. **Template LXC "Golden Base" en Proxmox (Recomendado):** un template base con `ppa:sinfallas/stuff` + `myapt` + `mygit` ya preinstalados; cada LXC clonado por el agente arranca en `< 3s` operando 100% con `myapt install --update --clean ... --quiet-ok --json`.
+2. **LXC virgen sin template:** el aprovisionamiento inicial añade el `.sources` + clave de `ppa:sinfallas/stuff` e instala `myapt` con un único `DEBIAN_FRONTEND=noninteractive apt-get -qq update && apt-get -qq install -y myapt`; a partir de ahí, todo el resto de paquetes y repos terceros (Docker, Postgres, PHP, etc.) se gestiona exclusivamente con `myapt`.

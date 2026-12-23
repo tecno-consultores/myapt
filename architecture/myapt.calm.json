@@ -13,49 +13,49 @@
   ],
   "unique-id": "myapt-enterprise-architecture",
   "name": "myapt CLI Enterprise Architecture (FINOS CALM)",
-  "description": "Zero-dependency Python 3.11+ stdlib parallel APT CLI, native DEB822/OpenPGP v4 PPA manager, and token-efficient AI agent guardrail layer for Ops-11X.",
+  "description": "Zero-dependency Python 3.11+ stdlib parallel APT CLI, native DEB822/OpenPGP v4 PPA manager, and token-efficient AI agent guardrail layer for Ops-11X (.deb on ppa:sinfallas/stuff).",
   "nodes": [
     {
       "unique-id": "myapt-cli",
       "node-type": "service",
       "name": "myapt CLI Dispatcher (src/myapt/cli.py)",
-      "description": "Stdlib CLI parser emitting minified byte-capped JSON envelopes (--json, --quiet-ok, --max-bytes) with semantic exit codes (0, 1, 2, 4, 5, 6)."
+      "description": "Stdlib CLI parser with ultra-compact human output by default, minified byte-capped JSON (--json / MYAPT_JSON=1, --quiet-ok, --max-bytes), and semantic exit codes (0, 1, 2, 4, 5, 6)."
     },
     {
       "unique-id": "myapt-safety-guard",
       "node-type": "service",
-      "name": "Safety & HostGrid Governance Guard (safety.py / config.py)",
-      "description": "Enforces MYAPT_READ_ONLY=1, euid==0 fail-fast, strict Debian package regex, unexpected-removal and protected-package blocks, O_NOFOLLOW TOML loading, and OPS-DEPLOY-GATE-01 respect on HostGrid-enrolled hosts."
+      "name": "Safety, Anti-SSRF & HostGrid Guard (safety.py / net_guard.py / config.py)",
+      "description": "Enforces MYAPT_READ_ONLY=1, euid==0 fail-fast, strict Debian package regex, unexpected-removal and protected-package blocks, O_NOFOLLOW TOML loading, metadata anti-SSRF, and OPS-DEPLOY-GATE-01 respect on HostGrid-enrolled hosts."
     },
     {
       "unique-id": "myapt-downloader",
       "node-type": "service",
       "name": "Parallel Stdlib Downloader & SHA-256 Verifier (downloader.py)",
-      "description": "Concurrent pure-stdlib HTTP(S) fetcher with per-host connection caps, optional HTTP Range chunking, LAN APT proxy detection, isolated 0700 staging, and exact size+SHA-256 verification."
+      "description": "Concurrent pure-stdlib HTTP(S) fetcher with per-host caps, optional HTTP Range chunking (>=2 MiB), RFC1918 LAN mirror/proxy support (split=1), same-FS 0700 staging, exact size+SHA-256 verification, and apt-native fallback."
     },
     {
       "unique-id": "myapt-openpgp-repos",
       "node-type": "service",
-      "name": "Native DEB822 & OpenPGP v4 Verifier (repos.py / openpgp.py)",
-      "description": "Configures Launchpad PPAs and signed HTTPS repositories without software-properties-common or gnupg by verifying RFC 4880 CRC24 and OpenPGP v4 SHA-1 fingerprints in stdlib."
+      "name": "Native DEB822, Release Probe & OpenPGP v4 Verifier (repos.py / openpgp.py)",
+      "description": "Configures third-party Launchpad PPAs and signed HTTPS repos without software-properties-common or gnupg via Release HEAD probe, Debian focal->jammy->noble order, dpkg zstd check, and RFC 4880 CRC24 + OpenPGP v4 Tag 6 SHA-1 verification."
     },
     {
       "unique-id": "myapt-apt-runner",
       "node-type": "service",
       "name": "Non-Interactive APT/dpkg Runner (apt_runner.py / planner.py)",
-      "description": "Executes apt-get/dpkg with shell=False, DEBIAN_FRONTEND=noninteractive, NEEDRESTART_MODE=l, bounded lock/exec timeouts, 0640 rotating logs, and Pass-Quiet/Fail-Verbose extraction."
+      "description": "Executes apt-get/dpkg with shell=False, DEBIAN_FRONTEND=noninteractive, NEEDRESTART_MODE=l (optional needrestart), bounded lock/exec timeouts, 0640 rotating logs, and Pass-Quiet/Fail-Verbose extraction."
     },
     {
       "unique-id": "local-apt-system",
       "node-type": "database",
       "name": "Local Debian/Ubuntu APT & dpkg State",
-      "description": "Local /var/cache/apt/archives/, /etc/apt/sources.list.d/*.sources, /etc/apt/keyrings/*.asc, /var/log/myapt/, and read-only /etc/hostgrid/agent.json check."
+      "description": "Local /var/cache/apt/archives/ (with .myapt-staging-<pid>), /etc/apt/sources.list.d/*.sources, /etc/apt/keyrings/*.asc, /var/log/myapt/, and read-only /etc/hostgrid/agent.json check."
     },
     {
       "unique-id": "remote-apt-launchpad",
       "node-type": "system",
-      "name": "Remote APT Mirrors, Launchpad API & Ubuntu Keyserver",
-      "description": "External Debian/Ubuntu mirrors, ppa.launchpadcontent.net, api.launchpad.net, keyserver.ubuntu.com, and optional LAN apt-cacher-ng proxies."
+      "name": "Remote APT Mirrors, LAN Proxies, Launchpad API & Ubuntu Keyserver",
+      "description": "External Debian/Ubuntu mirrors, ppa.launchpadcontent.net, api.launchpad.net, keyserver.ubuntu.com, and optional RFC1918 LAN apt-cacher-ng proxies."
     }
   ],
   "relationships": [
@@ -71,7 +71,7 @@
     },
     {
       "unique-id": "rel-cli-to-downloader",
-      "description": "Install, upgrade, and bootstrap dispatch parallel verified .deb fetches after dry-run planning.",
+      "description": "Install and upgrade dispatch parallel verified .deb fetches after dry-run planning.",
       "relationship-type": {
         "connects": {
           "source": { "node": "myapt-cli" },
@@ -81,7 +81,7 @@
     },
     {
       "unique-id": "rel-cli-to-repos",
-      "description": "PPA and custom repo commands verify OpenPGP v4 fingerprints and write DEB822 sources.",
+      "description": "PPA and custom repo commands probe Release/zstd, verify OpenPGP v4 fingerprints, and write DEB822 sources.",
       "relationship-type": {
         "connects": {
           "source": { "node": "myapt-cli" },
@@ -101,7 +101,7 @@
     },
     {
       "unique-id": "rel-downloader-to-remote",
-      "description": "Concurrent HTTP(S) requests to APT mirrors, PPAs, or LAN proxies with credential redaction.",
+      "description": "Concurrent HTTP(S) requests to APT mirrors, PPAs, or RFC1918 LAN proxies with metadata blocking and credential redaction.",
       "relationship-type": {
         "connects": {
           "source": { "node": "myapt-downloader" },
@@ -111,7 +111,7 @@
     },
     {
       "unique-id": "rel-downloader-to-local",
-      "description": "Atomic move of SHA-256 verified .deb artifacts from 0700 staging into /var/cache/apt/archives/.",
+      "description": "Same-FS atomic move (0700 -> 0644) of SHA-256 verified .deb artifacts into /var/cache/apt/archives/.",
       "relationship-type": {
         "connects": {
           "source": { "node": "myapt-downloader" },
@@ -121,7 +121,7 @@
     },
     {
       "unique-id": "rel-repos-to-remote",
-      "description": "TLS-verified queries to api.launchpad.net and keyserver.ubuntu.com for PPA key discovery.",
+      "description": "Global-IP anti-SSRF TLS queries to api.launchpad.net, ppa.launchpadcontent.net, and keyserver.ubuntu.com.",
       "relationship-type": {
         "connects": {
           "source": { "node": "myapt-openpgp-repos" },
@@ -167,7 +167,7 @@
       ]
     },
     "cryptographic-artifact-and-openpgp-integrity": {
-      "description": "Every downloaded .deb is verified against exact byte size and SHA-256 before atomic move into APT cache; every Launchpad PPA key is verified via RFC 4880 CRC24 and OpenPGP v4 SHA-1 fingerprint before writing to /etc/apt/keyrings/.",
+      "description": "Every downloaded .deb is verified in same-FS staging against exact byte size and SHA-256 before atomic move into APT cache; every Launchpad PPA key is verified via RFC 4880 CRC24 and OpenPGP v4 Tag 6 SHA-1 fingerprint plus Release/zstd probe before writing to /etc/apt/keyrings/.",
       "nodes": ["myapt-downloader", "myapt-openpgp-repos", "local-apt-system", "remote-apt-launchpad"],
       "relationships": ["rel-downloader-to-remote", "rel-downloader-to-local", "rel-repos-to-remote", "rel-repos-to-local"],
       "requirements": [
@@ -176,7 +176,7 @@
           "config": {
             "control-id": "QA-11X-SEC-INTEGRITY",
             "name": "Cryptographic Package & Keyring Verification",
-            "description": "Fail-closed SHA-256 .deb verification and stdlib OpenPGP v4 fingerprint pinning with zero Trusted: yes directives."
+            "description": "Fail-closed SHA-256 .deb verification, differentiated anti-SSRF, and stdlib OpenPGP v4 fingerprint pinning with zero Trusted: yes directives."
           }
         }
       ]
