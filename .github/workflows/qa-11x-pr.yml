@@ -14,6 +14,7 @@ permissions:
 jobs:
   qa-11x-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -26,8 +27,11 @@ jobs:
       - name: Lint, typecheck, complexity, Bandit SAST & ShellCheck (Rule Zero)
         run: make qa-lint
 
-      - name: Unit & offline APT integration suites (Rule Zero)
-        run: make qa-unit && make qa-integration
+      - name: Unit tests & >=95% branch coverage (Rule Zero)
+        run: make qa-unit
+
+      - name: Offline real APT/dpkg integration tests (Rule Zero)
+        run: make qa-integration
 
       - name: Mutation testing gate (mutmut MSI >= 85%)
         run: make qa-mutation

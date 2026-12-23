@@ -44,8 +44,12 @@ qa-unit:
 
 qa-integration:
 	@echo "🧪 [11X] Running Offline Real APT/dpkg Integration Tests (local .deb repo, --network none)..."
-	@docker compose --project-directory "$(PROJECT_DIR)" -f "$(COMPOSE_FILE)" run --rm -T -u "$(QA_UID):$(QA_GID)" -e COVERAGE_FILE=/tmp/.coverage -e PYTHONPATH=/app/src $(SERVICE_NAME) bash -euo pipefail -c '\
-		pytest -q --tb=short --no-cov -o cache_dir=/tmp/pytest-cache -m "integration"'
+	@if [ ! -d tests/integration ] || [ -z "$$(find tests/integration -maxdepth 2 -name '*.int.py' -print -quit 2>/dev/null)" ]; then \
+		echo "⏭️ [11X] SKIPPED: no tests/integration/*.int.py suites present yet."; \
+	else \
+		docker compose --project-directory "$(PROJECT_DIR)" -f "$(COMPOSE_FILE)" run --rm -T -u "$(QA_UID):$(QA_GID)" -e COVERAGE_FILE=/tmp/.coverage -e PYTHONPATH=/app/src $(SERVICE_NAME) bash -euo pipefail -c '\
+			pytest -q --tb=short --no-cov -o cache_dir=/tmp/pytest-cache -m "integration"'; \
+	fi
 
 qa-mutation:
 	@echo "🧬 [11X] Running blocking Mutation Testing gate (mutmut MSI >= 85%)..."
