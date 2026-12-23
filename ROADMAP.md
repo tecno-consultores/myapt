@@ -4,11 +4,7 @@
 
 | Milestone | Scope | Priority | Status | Progress |
 | :--- | :--- | :---: | :---: | :---: |
-| **Wave 3** | Non-Interactive APT/dpkg Runner, Lifecycle Ops (`install --update --clean`) & `agent-init` | High | ⏳ Pending | `0%` |
 | **Wave 4** | Launchpad PPA Release (`bzr/myapt`, `G5`), `myapt-lab` (`32/32`) & `docs-11x` Proposal | Medium | ⏳ Pending | `0%` |
-
-## ⏳ Wave 3: Non-Interactive Lifecycle (`install --update --clean`) & `agent-init`
-- [ ] Implement `apt_runner`, `ops`, `agent_init` (`REQ-014`, `REQ-020`) and offline real-APT integration suite.
 
 ## ⏳ Wave 4: Packaging (`ppa:sinfallas/stuff`), `myapt-lab` & Ecosystem Closure
 - [ ] Sync `bzr/myapt` (`Architecture: all`, `G5`), certify `myapt-lab` (`32/32`), register in `ops-11x-ecosystem`, and submit proposal to `docs-11x/propuestas/`.

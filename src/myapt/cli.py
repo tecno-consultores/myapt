@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from myapt import __version__
+from myapt.agent_init import run_agent_init
 from myapt.config import (
     DEFAULT_SYSTEM_CONFIG,
     default_config,
@@ -20,12 +21,26 @@ from myapt.config import (
 )
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import (
+    AutoremoveRequest,
     CommandEnvelope,
     GlobalOptions,
+    InstallRequest,
     MyAptConfig,
     PpaAddRequest,
+    RemoveRequest,
     RepoAddRequest,
     SafetyContext,
+    UpgradeRequest,
+)
+from myapt.ops import (
+    OpsEnv,
+    op_autoremove,
+    op_clean,
+    op_fix,
+    op_install,
+    op_remove,
+    op_update,
+    op_upgrade,
 )
 from myapt.planner import PlanRequest, simulate_plan
 from myapt.reporting import format_output, is_json_mode
@@ -416,6 +431,27 @@ def _build_repo_add_request(
     )
 
 
+def _dispatch_repo_add_with_update(
+    ns: argparse.Namespace,
+    config: MyAptConfig,
+    options: GlobalOptions,
+    repo_env: RepoEnv,
+) -> dict[str, Any]:
+    cmd = _canonical_command(ns)
+    if cmd == "ppa add":
+        data = add_ppa(
+            PpaAddRequest(slug=str(ns.slug), suite=ns.suite, dry_run=options.dry_run),
+            config,
+            env=repo_env,
+        )
+    else:
+        data = add_repo(_build_repo_add_request(ns, options), env=repo_env)
+    if not getattr(ns, "no_update", False) and not options.dry_run:
+        op_update(config, env=OpsEnv())
+        data["updated"] = True
+    return data
+
+
 def _dispatch_repo_mutations(
     ns: argparse.Namespace,
     config: MyAptConfig,
@@ -424,10 +460,8 @@ def _dispatch_repo_mutations(
 ) -> CommandEnvelope | None:
     cmd = _canonical_command(ns)
     handlers = {
-        "ppa add": lambda: add_ppa(
-            PpaAddRequest(slug=str(ns.slug), suite=ns.suite, dry_run=options.dry_run),
-            config,
-            env=repo_env,
+        "ppa add": lambda: _dispatch_repo_add_with_update(
+            ns, config, options, repo_env
         ),
         "ppa remove": lambda: remove_ppa(
             str(ns.slug),
@@ -435,8 +469,8 @@ def _dispatch_repo_mutations(
             dry_run=options.dry_run,
             env=repo_env,
         ),
-        "repo add": lambda: add_repo(
-            _build_repo_add_request(ns, options), env=repo_env
+        "repo add": lambda: _dispatch_repo_add_with_update(
+            ns, config, options, repo_env
         ),
         "repo remove": lambda: remove_repo(
             str(ns.name),
@@ -461,6 +495,104 @@ def _dispatch_init(ns: argparse.Namespace, options: GlobalOptions) -> CommandEnv
     )
 
 
+def _dispatch_lifecycle(
+    ns: argparse.Namespace,
+    config: MyAptConfig,
+    options: GlobalOptions,
+    ops_env: OpsEnv,
+) -> CommandEnvelope | None:
+    cmd = _canonical_command(ns)
+    handlers = {
+        "update": lambda: op_update(config, dry_run=options.dry_run, env=ops_env),
+        "install": lambda: op_install(
+            InstallRequest(
+                packages=tuple(ns.packages),
+                update=bool(ns.update),
+                clean=bool(ns.clean),
+                no_recommends=bool(ns.no_recommends),
+                download_only=bool(ns.download_only),
+                allow_removals=bool(ns.allow_removals),
+                allow_protected=bool(ns.allow_protected),
+                dry_run=options.dry_run,
+            ),
+            config,
+            env=ops_env,
+        ),
+        "upgrade": lambda: op_upgrade(
+            UpgradeRequest(
+                full=bool(ns.full),
+                security_only=bool(ns.security_only),
+                allow_removals=bool(ns.allow_removals),
+                allow_protected=bool(ns.allow_protected),
+                dry_run=options.dry_run,
+            ),
+            config,
+            env=ops_env,
+        ),
+        "remove": lambda: op_remove(
+            RemoveRequest(
+                packages=tuple(ns.packages),
+                purge=bool(ns.purge),
+                autoremove=bool(ns.autoremove),
+                allow_protected=bool(ns.allow_protected),
+                dry_run=options.dry_run,
+            ),
+            config,
+            env=ops_env,
+        ),
+        "autoremove": lambda: op_autoremove(
+            AutoremoveRequest(
+                purge=bool(ns.purge),
+                allow_protected=bool(ns.allow_protected),
+                dry_run=options.dry_run,
+            ),
+            config,
+            env=ops_env,
+        ),
+        "clean": lambda: op_clean(
+            config,
+            autoclean=bool(ns.autoclean),
+            dry_run=options.dry_run,
+            env=ops_env,
+        ),
+        "fix": lambda: op_fix(config, dry_run=options.dry_run, env=ops_env),
+    }
+    handler = handlers.get(cmd)
+    return CommandEnvelope(cmd, True, ExitCode.OK, handler()) if handler else None
+
+
+def _dispatch_agent_init(
+    ns: argparse.Namespace,
+    options: GlobalOptions,
+) -> CommandEnvelope:
+    data, code = run_agent_init(
+        str(ns.agent_format),
+        check=bool(ns.check),
+        write_path=ns.write_path,
+        dry_run=options.dry_run,
+    )
+    return CommandEnvelope("agent-init", code == ExitCode.OK, code, data)
+
+
+def _route_mutating_command(
+    ns: argparse.Namespace,
+    config: MyAptConfig,
+    options: GlobalOptions,
+) -> CommandEnvelope:
+    cmd = _canonical_command(ns)
+    if cmd == "init":
+        return _dispatch_init(ns, options)
+    if cmd in {"agent-init", "agent-init --write"}:
+        return _dispatch_agent_init(ns, options)
+    res = _dispatch_repo_mutations(ns, config, options, RepoEnv())
+    if res is not None:
+        return res
+    life = _dispatch_lifecycle(ns, config, options, OpsEnv())
+    if life is not None:
+        return life
+    raise MyAptError(ExitCode.USAGE_ERROR, f"Unknown command: {cmd!r}")
+
+
 def _dispatch_mutating(
     ns: argparse.Namespace,
     config: MyAptConfig,
@@ -480,16 +612,7 @@ def _dispatch_mutating(
         is_tty=sys.stdin.isatty(),
     )
     enforce_pre_mutation_guards(config, ctx, env)
-    if cmd == "init":
-        return _dispatch_init(ns, options)
-    repo_result = _dispatch_repo_mutations(ns, config, options, RepoEnv())
-    if repo_result is not None:
-        return repo_result
-    raise MyAptError(
-        ExitCode.GENERIC_ERROR,
-        f"Command '{cmd}' backend activates in Wave 3.",
-        hints=("Wave 3 implements non-interactive APT lifecycle ops and agent-init.",),
-    )
+    return _route_mutating_command(ns, config, options)
 
 
 def _early_json_options(

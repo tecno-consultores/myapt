@@ -102,7 +102,7 @@
 | REQ-001 | MUST | PASS | `src/myapt/cli.py:L268` | `tests/unit/test_cli.unit.py` | Pure stdlib Python 3.11+, zero external deps, English CLI, help `<= 2s` |
 | REQ-002 | MUST | PASS | `src/myapt/config.py:L342` | `tests/unit/test_config.unit.py` | Config TOML, `O_NOFOLLOW`, permissions check, exit `2` |
 | REQ-003 | MUST | PASS | `src/myapt/reporting.py:L183` | `tests/unit/test_errors_reporting.unit.py` | Ultra-compact human default, `--json`/`MYAPT_JSON=1`, `--quiet-ok <= 512B`, exit codes |
-| REQ-004 | MUST | PASS | `src/myapt/planner.py:L64` | `tests/unit/test_planner.unit.py` | Non-interactive LXC-safe env + `dpkg` options + `shell=False` |
+| REQ-004 | MUST | PASS | `src/myapt/apt_runner.py:L77` | `tests/unit/test_planner.unit.py` | Non-interactive LXC-safe env + `dpkg` options + `shell=False` |
 | REQ-005 | MUST | PASS | `src/myapt/safety.py:L60` | `tests/unit/test_safety_locks.unit.py` | Strict Debian package specifier regex (anti flag-injection) |
 | REQ-006 | MUST | PASS | `src/myapt/downloader.py:L400` | `tests/unit/test_downloader.unit.py` | Parallel stdlib downloader (`--print-uris`, per-host caps, retries, `apt-native` fallback) |
 | REQ-007 | SHOULD | PASS | `src/myapt/downloader.py:L265` | `tests/unit/test_downloader.unit.py` | Pure stdlib HTTP `Range` chunking `>= 2 MiB` with fallback |
@@ -111,13 +111,13 @@
 | REQ-010 | MUST | PASS | `src/myapt/repos.py:L254` | `tests/unit/test_repos.unit.py` | Native `ppa add` + Release probe + Debian `focal->jammy->noble` + `zstd` check + OpenPGP v4 |
 | REQ-011 | MUST | PASS | `src/myapt/openpgp.py:L227` | `tests/unit/test_openpgp.unit.py` | Fail-closed PPA validation (`0` files written on mismatch/404/zstd incompatibility) |
 | REQ-012 | MUST | PASS | `src/myapt/repos.py:L356` | `tests/unit/test_repos.unit.py` | Custom signed DEB822 `repo add/remove` (`myapt-` scoped, global anti-SSRF) |
-| REQ-013 | MUST | PASS | `src/myapt/planner.py:L295` | `tests/unit/test_planner.unit.py` | Read-only `plan` simulation (`0` writes, bounded JSON) |
-| REQ-014 | MUST | PENDING | `TBD` | `TBD` | Lifecycle ops, `install --update --clean`, log capture, `needrestart`-optional, Fail-Verbose |
+| REQ-013 | MUST | PASS | `src/myapt/planner.py:L278` | `tests/unit/test_planner.unit.py` | Read-only `plan` simulation (`0` writes, bounded JSON) |
+| REQ-014 | MUST | PASS | `src/myapt/ops.py:L241` | `tests/unit/test_ops.unit.py` | Lifecycle ops, `install --update --clean`, log capture, `needrestart`-optional, Fail-Verbose + offline APT integration |
 | REQ-015 | MUST | PASS | `src/myapt/views.py:L157` | `tests/unit/test_views.unit.py` | Read-only views (`context <= 4KB`, `capabilities`, `doctor`, `search`, `policy`, `list`) |
 | REQ-016 | MUST | PASS | `src/myapt/safety.py:L165` | `tests/unit/test_safety_locks.unit.py` | `MYAPT_READ_ONLY=1` (`exit 6`) & non-root fail-fast (`exit 6`) |
 | REQ-017 | MUST | PASS | `src/myapt/safety.py:L232` | `tests/unit/test_safety_locks.unit.py` | Unexpected removals, protected packages & non-TTY `--yes` guards |
 | REQ-018 | MUST | PASS | `src/myapt/safety.py:L119` | `tests/unit/test_safety_locks.unit.py` | HostGrid enrollment detection & `OPS-DEPLOY-GATE-01` Day-2 guard (allows `install`) |
 | REQ-019 | MUST | PASS | `src/myapt/locks.py:L69` | `tests/unit/test_safety_locks.unit.py` | Read-only `/proc` lock holder diagnostics without killing processes |
-| REQ-020 | SHOULD | PENDING | `TBD` | `TBD` | `agent-init` (`agents-md`/`claude`/`cursor`), `--check`, `--write` |
-| REQ-021 | MUST | PENDING | `TBD` | `TBD` | `.deb`-only Launchpad PPA `Architecture: all` (`G5`), `0` debconf prompts, `0` aria2/gnupg |
-| REQ-022 | MUST | PENDING | `src/myapt/errors.py:L49` | `tests/unit/test_errors_reporting.unit.py` | Proxy credential redaction done in Wave 1; `0640` log rotation completes in Wave 3 |
+| REQ-020 | SHOULD | PASS | `src/myapt/agent_init.py:L122` | `tests/unit/test_agent_init.unit.py` | `agent-init` (`agents-md`/`claude`/`cursor`), `--check`, `--write` |
+| REQ-021 | MUST | PASS | `debian/control:L18` | `tests/unit/test_ops.unit.py` | `.deb`-only Launchpad PPA `Architecture: all` (`G5`), `0` debconf prompts, `0` aria2/gnupg |
+| REQ-022 | MUST | PASS | `src/myapt/apt_runner.py:L127` | `tests/unit/test_apt_runner.unit.py` | Proxy credential redaction + `0640` log rotation (`<= 50` files, `<= 5 MiB`) |

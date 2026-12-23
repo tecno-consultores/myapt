@@ -1,0 +1,462 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
+"""APT/dpkg lifecycle orchestration: update, install --update --clean, upgrade, remove, autoremove, clean, fix."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from myapt.apt_runner import (
+    AptExecCall,
+    RunnerEnv,
+    build_apt_base_args,
+    detect_reboot_required,
+    detect_services_to_restart,
+    execute_apt,
+    raise_on_apt_failure,
+)
+from myapt.downloader import DownloadEnv, fetch_all
+from myapt.models import (
+    AptRunOutcome,
+    AutoremoveRequest,
+    DownloadReport,
+    InstallRequest,
+    MyAptConfig,
+    PlanResult,
+    RemoveRequest,
+    SafetyContext,
+    UpgradeRequest,
+)
+from myapt.planner import PlanRequest, parse_print_uris, parse_simulation_output
+from myapt.safety import enforce_plan_guards, validate_package_specs
+
+
+@dataclass(frozen=True)
+class OpsEnv:
+    """Injectable boundaries for unit tests and isolated offline APT integration."""
+
+    runner_env: RunnerEnv = field(default_factory=RunnerEnv)
+    download_env: DownloadEnv = field(default_factory=DownloadEnv)
+    extra_apt_args: tuple[str, ...] = ()
+    extra_dpkg_args: tuple[str, ...] = ()
+
+
+def _apt_args(config: MyAptConfig, env: OpsEnv, tail: Sequence[str]) -> tuple[str, ...]:
+    base = build_apt_base_args(config)
+    return (base[0], *env.extra_apt_args, *base[1:], *tail)
+
+
+def _dpkg_args(env: OpsEnv, tail: Sequence[str]) -> tuple[str, ...]:
+    return ("dpkg", *env.extra_dpkg_args, *tail)
+
+
+def _measure_cache_bytes(cache_dir: Path) -> int:
+    if not cache_dir.is_dir():
+        return 0
+    return sum(
+        p.stat().st_size
+        for p in cache_dir.iterdir()
+        if p.is_file() and p.suffix == ".deb"
+    )
+
+
+def _simulate_ops_plan(
+    req: PlanRequest,
+    config: MyAptConfig,
+    env: OpsEnv,
+    tail: Sequence[str],
+) -> PlanResult:
+    timeout = min(config.defaults.update_timeout_sec, 120)
+    call = AptExecCall(
+        _apt_args(config, env, ["-s", *tail]), f"plan-{req.operation}", timeout
+    )
+    outcome = execute_apt(call, config, env=env.runner_env)
+    raise_on_apt_failure(outcome, config, stage="plan", env=env.runner_env)
+    return parse_simulation_output(
+        req,
+        outcome.stdout,
+        outcome.stderr,
+        frozenset(config.safety.protected_packages),
+    )
+
+
+def _resolve_and_fetch(
+    tail: Sequence[str],
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> DownloadReport:
+    timeout = min(config.defaults.update_timeout_sec, 120)
+    call = AptExecCall(
+        _apt_args(
+            config,
+            env,
+            ["-o", "Acquire::ForceHash=sha256", "-y", "--print-uris", "-qq", *tail],
+        ),
+        "print-uris",
+        timeout,
+    )
+    uri_out = execute_apt(call, config, env=env.runner_env)
+    raise_on_apt_failure(uri_out, config, stage="print-uris", env=env.runner_env)
+    items = parse_print_uris(uri_out.stdout)
+    if not items:
+        return DownloadReport(download_engine="stdlib")
+    return fetch_all(items, config, env=env.download_env)
+
+
+def _count_upgradable_after_update(
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> tuple[int, int]:
+    timeout = min(config.defaults.update_timeout_sec, 120)
+    call = AptExecCall(
+        _apt_args(config, env, ["-s", "upgrade"]), "update-check", timeout
+    )
+    out = execute_apt(call, config, env=env.runner_env)
+    if out.returncode != 0:
+        return 0, 0
+    full = parse_simulation_output(
+        PlanRequest("upgrade"), out.stdout, out.stderr, frozenset()
+    )
+    sec = parse_simulation_output(
+        PlanRequest("upgrade", security_only=True), out.stdout, out.stderr, frozenset()
+    )
+    return len(full.to_upgrade), len(sec.to_upgrade)
+
+
+def op_update(
+    config: MyAptConfig,
+    *,
+    dry_run: bool = False,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Refresh APT indices non-interactively and report upgradable counts."""
+    active = OpsEnv() if env is None else env
+    if dry_run:
+        return {"updated": False, "dry_run": True}
+    timeout = min(config.defaults.update_timeout_sec, 120)
+    call = AptExecCall(_apt_args(config, active, ["-qq", "update"]), "update", timeout)
+    outcome = execute_apt(call, config, env=active.runner_env)
+    raise_on_apt_failure(outcome, config, stage="update", env=active.runner_env)
+    upgradable, sec_upgradable = _count_upgradable_after_update(config, active)
+    return {
+        "updated": True,
+        "upgradable": upgradable,
+        "security_upgradable": sec_upgradable,
+        "duration_ms": outcome.duration_ms,
+        "log_path": outcome.log_path,
+    }
+
+
+def _clean_cache_bytes(
+    config: MyAptConfig,
+    env: OpsEnv,
+    *,
+    autoclean: bool = False,
+) -> tuple[int, str, int]:
+    before = _measure_cache_bytes(env.download_env.cache_dir)
+    sub = "autoclean" if autoclean else "clean"
+    timeout = min(config.defaults.update_timeout_sec, 120)
+    call = AptExecCall(_apt_args(config, env, [sub]), sub, timeout)
+    outcome = execute_apt(call, config, env=env.runner_env)
+    raise_on_apt_failure(outcome, config, stage=sub, env=env.runner_env)
+    after = _measure_cache_bytes(env.download_env.cache_dir)
+    return max(0, before - after), outcome.log_path, outcome.duration_ms
+
+
+def _install_tail(req: InstallRequest, config: MyAptConfig) -> list[str]:
+    pkgs = validate_package_specs(req.packages)
+    tail = ["install"]
+    if req.no_recommends or config.defaults.no_recommends:
+        tail.append("--no-install-recommends")
+    tail.extend(["--", *pkgs])
+    return tail
+
+
+def _build_install_metrics(
+    plan: PlanResult,
+    dl_report: DownloadReport,
+    started: float,
+    env: OpsEnv,
+) -> dict[str, Any]:
+    return {
+        "installed": len(plan.to_install),
+        "upgraded": len(plan.to_upgrade),
+        "removed": len(plan.to_remove),
+        "download_bytes": dl_report.download_bytes,
+        "cached_bytes": dl_report.cached_bytes,
+        "download_engine": dl_report.download_engine,
+        "proxy_used": dl_report.proxy_used,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "reboot_required": detect_reboot_required(env.runner_env.reboot_required_path),
+        "services_to_restart": detect_services_to_restart(env.runner_env),
+    }
+
+
+def _execute_downloaded_apt(
+    tail: Sequence[str],
+    dl_report: DownloadReport,
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> AptRunOutcome:
+    flags = ["-y", "--no-download"] if dl_report.download_engine == "stdlib" else ["-y"]
+    call = AptExecCall(
+        _apt_args(config, env, [*flags, *tail]),
+        tail[0],
+        config.defaults.apt_timeout_sec,
+    )
+    outcome = execute_apt(call, config, env=env.runner_env)
+    raise_on_apt_failure(outcome, config, stage="dpkg", env=env.runner_env)
+    return outcome
+
+
+def _maybe_pre_update(req: InstallRequest, config: MyAptConfig, env: OpsEnv) -> None:
+    if req.update and not req.dry_run:
+        op_update(config, env=env)
+
+
+def _finalize_install(
+    req: InstallRequest,
+    plan: PlanResult,
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    tail = _install_tail(req, config)
+    dl_report = _resolve_and_fetch(tail, config, env)
+    if req.download_only:
+        return {"download_only": True, **dl_report.to_dict()}
+    outcome = _execute_downloaded_apt(tail, dl_report, config, env)
+    metrics = _build_install_metrics(plan, dl_report, started, env)
+    metrics["log_path"] = outcome.log_path
+    if req.clean:
+        freed, _, _ = _clean_cache_bytes(config, env)
+        metrics["freed_bytes"] = freed
+    return metrics
+
+
+def op_install(
+    req: InstallRequest,
+    config: MyAptConfig,
+    *,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Simulate, guard, parallel-download, install, and optionally update/clean."""
+    active = OpsEnv() if env is None else env
+    tail = _install_tail(req, config)
+    _maybe_pre_update(req, config, active)
+    plan = _simulate_ops_plan(
+        PlanRequest("install", req.packages), config, active, tail
+    )
+    enforce_plan_guards(
+        plan,
+        config,
+        SafetyContext(
+            command="install",
+            allow_removals=req.allow_removals,
+            allow_protected=req.allow_protected,
+        ),
+    )
+    if req.dry_run:
+        return {"dry_run": True, **plan.to_dict()}
+    return _finalize_install(req, plan, config, active)
+
+
+def _upgrade_tail(req: UpgradeRequest, plan: PlanResult) -> list[str]:
+    if req.security_only:
+        return ["install", "--only-upgrade", "--", *plan.to_upgrade]
+    return ["full-upgrade"] if req.full else ["upgrade"]
+
+
+def _plan_has_changes(plan: PlanResult) -> bool:
+    return bool(plan.to_upgrade or plan.to_install or plan.to_remove)
+
+
+def _apply_upgrade(
+    req: UpgradeRequest,
+    plan: PlanResult,
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    if not _plan_has_changes(plan):
+        return _build_install_metrics(
+            plan, DownloadReport(download_engine="stdlib"), started, env
+        )
+    tail = _upgrade_tail(req, plan)
+    dl_report = _resolve_and_fetch(tail, config, env)
+    outcome = _execute_downloaded_apt(tail, dl_report, config, env)
+    metrics = _build_install_metrics(plan, dl_report, started, env)
+    metrics["log_path"] = outcome.log_path
+    return metrics
+
+
+def op_upgrade(
+    req: UpgradeRequest,
+    config: MyAptConfig,
+    *,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Simulate, guard, parallel-download, and execute package upgrades."""
+    active = OpsEnv() if env is None else env
+    sim_tail = ["full-upgrade"] if req.full else ["upgrade"]
+    plan = _simulate_ops_plan(
+        PlanRequest("upgrade", security_only=req.security_only),
+        config,
+        active,
+        sim_tail,
+    )
+    enforce_plan_guards(
+        plan,
+        config,
+        SafetyContext(
+            command="upgrade",
+            allow_removals=req.allow_removals,
+            allow_protected=req.allow_protected,
+        ),
+    )
+    if req.dry_run:
+        return {"dry_run": True, **plan.to_dict()}
+    return _apply_upgrade(req, plan, config, active)
+
+
+def op_remove(
+    req: RemoveRequest,
+    config: MyAptConfig,
+    *,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Simulate, guard against protected packages, and remove/purge packages."""
+    started = time.monotonic()
+    active = OpsEnv() if env is None else env
+    pkgs = validate_package_specs(req.packages)
+    verb = "purge" if req.purge else "remove"
+    tail = (
+        [verb, "--auto-remove", "--", *pkgs] if req.autoremove else [verb, "--", *pkgs]
+    )
+    plan = _simulate_ops_plan(PlanRequest(verb, pkgs), config, active, tail)
+    enforce_plan_guards(
+        plan,
+        config,
+        SafetyContext(command="remove", allow_protected=req.allow_protected),
+    )
+    if req.dry_run:
+        return {"dry_run": True, **plan.to_dict()}
+    call = AptExecCall(
+        _apt_args(config, active, ["-y", *tail]), verb, config.defaults.apt_timeout_sec
+    )
+    outcome = execute_apt(call, config, env=active.runner_env)
+    raise_on_apt_failure(outcome, config, stage="dpkg", env=active.runner_env)
+    return {
+        "removed": len(plan.to_remove),
+        "purged": req.purge,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "reboot_required": detect_reboot_required(
+            active.runner_env.reboot_required_path
+        ),
+        "services_to_restart": detect_services_to_restart(active.runner_env),
+        "log_path": outcome.log_path,
+    }
+
+
+def op_autoremove(
+    req: AutoremoveRequest,
+    config: MyAptConfig,
+    *,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Simulate, guard protected packages, and autoremove orphaned dependencies."""
+    started = time.monotonic()
+    active = OpsEnv() if env is None else env
+    tail = ["autoremove", "--purge"] if req.purge else ["autoremove"]
+    plan = _simulate_ops_plan(PlanRequest("remove"), config, active, tail)
+    enforce_plan_guards(
+        plan,
+        config,
+        SafetyContext(command="autoremove", allow_protected=req.allow_protected),
+    )
+    if req.dry_run:
+        return {"dry_run": True, **plan.to_dict()}
+    call = AptExecCall(
+        _apt_args(config, active, ["-y", *tail]),
+        "autoremove",
+        config.defaults.apt_timeout_sec,
+    )
+    outcome = execute_apt(call, config, env=active.runner_env)
+    raise_on_apt_failure(outcome, config, stage="dpkg", env=active.runner_env)
+    return {
+        "removed": len(plan.to_remove),
+        "purged": req.purge,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "reboot_required": detect_reboot_required(
+            active.runner_env.reboot_required_path
+        ),
+        "services_to_restart": detect_services_to_restart(active.runner_env),
+        "log_path": outcome.log_path,
+    }
+
+
+def op_clean(
+    config: MyAptConfig,
+    *,
+    autoclean: bool = False,
+    dry_run: bool = False,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Clean `/var/cache/apt/archives/` and report exact freed bytes."""
+    active = OpsEnv() if env is None else env
+    if dry_run:
+        reclaimable = _measure_cache_bytes(active.download_env.cache_dir)
+        return {"dry_run": True, "reclaimable_bytes": reclaimable, "freed_bytes": 0}
+    freed, log_path, duration_ms = _clean_cache_bytes(
+        config, active, autoclean=autoclean
+    )
+    return {
+        "cleaned": True,
+        "autoclean": autoclean,
+        "freed_bytes": freed,
+        "duration_ms": duration_ms,
+        "log_path": log_path,
+    }
+
+
+def op_fix(
+    config: MyAptConfig,
+    *,
+    dry_run: bool = False,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Recover interrupted dpkg/APT state (`dpkg --configure -a` + `apt-get -f install`)."""
+    started = time.monotonic()
+    active = OpsEnv() if env is None else env
+    if dry_run:
+        plan = _simulate_ops_plan(
+            PlanRequest("install"), config, active, ["-f", "install"]
+        )
+        return {"dry_run": True, **plan.to_dict()}
+    dpkg_call = AptExecCall(
+        _dpkg_args(active, ["--configure", "-a"]),
+        "fix-dpkg",
+        config.defaults.apt_timeout_sec,
+    )
+    dpkg_out = execute_apt(dpkg_call, config, env=active.runner_env)
+    raise_on_apt_failure(dpkg_out, config, stage="dpkg", env=active.runner_env)
+    apt_call = AptExecCall(
+        _apt_args(config, active, ["-y", "-f", "install"]),
+        "fix-apt",
+        config.defaults.apt_timeout_sec,
+    )
+    apt_out = execute_apt(apt_call, config, env=active.runner_env)
+    raise_on_apt_failure(apt_out, config, stage="apt", env=active.runner_env)
+    return {
+        "fixed": True,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "reboot_required": detect_reboot_required(
+            active.runner_env.reboot_required_path
+        ),
+        "services_to_restart": detect_services_to_restart(active.runner_env),
+        "log_path": apt_out.log_path,
+    }

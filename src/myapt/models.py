@@ -317,3 +317,60 @@ class PpaAddRequest:
     slug: str
     suite: str | None = None
     dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class AptRunOutcome:
+    """Captured result of a non-interactive APT/dpkg subprocess run."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    log_path: str
+    duration_ms: int
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class InstallRequest:
+    """Parameters for `myapt install`."""
+
+    packages: tuple[str, ...]
+    update: bool = False
+    clean: bool = False
+    no_recommends: bool = False
+    download_only: bool = False
+    allow_removals: bool = False
+    allow_protected: bool = False
+    dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class UpgradeRequest:
+    """Parameters for `myapt upgrade`."""
+
+    full: bool = False
+    security_only: bool = False
+    allow_removals: bool = False
+    allow_protected: bool = False
+    dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class RemoveRequest:
+    """Parameters for `myapt remove`."""
+
+    packages: tuple[str, ...]
+    purge: bool = False
+    autoremove: bool = False
+    allow_protected: bool = False
+    dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class AutoremoveRequest:
+    """Parameters for `myapt autoremove`."""
+
+    purge: bool = False
+    allow_protected: bool = False
+    dry_run: bool = False

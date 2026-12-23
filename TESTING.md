@@ -5,13 +5,14 @@
 - **Specs Directory:** `specs/` (`SPEC-MYAPT-V1-CORE` ratified via `/grill-me`, `REQ-001`..`REQ-022`, `requireFeatureSpecs: true`)
 - **Rule Zero:** All linters, unit tests, real offline APT integration tests, mutation gates, Trivy scans, CALM validations, and `myapt-lab` runs execute strictly inside serialized non-root ephemeral Docker containers (`QA_MAX_CONCURRENT_CONTAINERS=1`, `--rm --restart=no --network none`).
 
-## Current Wave Status (Wave 2 — Pure-Stdlib Transport, OpenPGP v4 & DEB822 Engines Certified)
+## Current Wave Status (Wave 3 — Full Lifecycle, Real Offline APT Integration & 22/22 Certified)
 
-- `SPEC-MYAPT-V1-CORE` (`Status: APPROVED`): `18/22` requirements `PASS` (`REQ-001`..`REQ-013`, `REQ-015`..`REQ-019`; remaining `4` belong to Waves 3–4: `REQ-014`, `REQ-020`, `REQ-021`, `REQ-022` log rotation).
+- `SPEC-MYAPT-V1-CORE` (`Status: APPROVED`): **`22/22` requirements `PASS`** (`REQ-001`..`REQ-022` traced to exact `file:L<line>` and verified tests; `0` pending).
 - `qa-lint` (`verificar-secretos.sh`, `ruff check`, `ruff format --check`, `mypy --strict`, `radon cc/mi` Grade A, `bandit`) — verified `PASS` in non-root offline Docker.
-- `qa-unit` (`pytest --cov=src/myapt --cov-branch --cov-fail-under=95`) — verified `PASS` (`115` passed in `2.32s`, **`97.09%` branch coverage**, `0` warnings).
-- `qa-mutation` (`mutmut_gates.py` across `safety.py`, `openpgp.py`, `net_guard.py`, `downloader.py`, `planner.py`, `config.py`) — verified `PASS` (**`MSI = 86.36%`**, `2033/2354` killed, `0` timeouts, threshold `>= 85.0%`).
-- `validate_calm_architecture`, `audit_security_stig_owasp` & Graphify AST refresh — verified `PASS` (`0 HIGH/CRITICAL`, `0` boundary violations).
+- `qa-unit` (`pytest --cov=src/myapt --cov-branch --cov-fail-under=95`) — verified `PASS` (`126` passed, **`97.00%` branch coverage**, `0` warnings).
+- `qa-integration` (`tests/integration/test_offline_apt.int.py`) — verified `PASS` (`2/2` real unmocked offline `.deb` repo + `apt-get -o Acquire::ForceHash=sha256 --print-uris` + parallel stdlib staging + `dpkg` install/purge + SHA-256 tamper abort under `--network none`).
+- `qa-mutation` (`mutmut_gates.py`) — verified `PASS` (`MSI = 86.36%`, `0` timeouts, threshold `>= 85.0%`).
+- `certify_11x_gate` (`gate_passed: true`), `validate_calm_architecture`, `audit_security_stig_owasp`, and Graphify AST refresh — verified `PASS`.
 
 ## Planned Verification Gates (Waves 1–4)
 

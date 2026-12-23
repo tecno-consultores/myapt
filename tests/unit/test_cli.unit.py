@@ -205,18 +205,13 @@ def test_req016_req017_req018_mutating_guardrails_via_cli(
     assert json.loads(capsys.readouterr().out)["data"]["written"] is True
     assert init_target.exists()
 
-    # Wave 2-3 backend placeholder returns structured exit 1 after guardrails pass
-    rc_wave = main(
-        [
-            "--config",
-            str(cfg),
-            "agent-init",
-            "--write",
-            str(tmp_path / "AGENTS.md"),
-            "--json",
-        ],
+    # agent-init --write creates delimited snippet idempotently when guardrails pass
+    agents_file = tmp_path / "AGENTS.md"
+    rc_agent = main(
+        ["--config", str(cfg), "agent-init", "--write", str(agents_file), "--json"],
         env={},
         probe=probe,
     )
-    assert rc_wave == ExitCode.GENERIC_ERROR
-    assert json.loads(capsys.readouterr().out)["exit_code"] == 1
+    assert rc_agent == 0
+    assert json.loads(capsys.readouterr().out)["data"]["updated"] is True
+    assert agents_file.exists()

@@ -4,12 +4,12 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess  # nosec B404
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from myapt.apt_runner import build_apt_base_args, build_noninteractive_env
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import AptCommandSpec, DownloadItem, MyAptConfig, PlanResult
 from myapt.safety import validate_package_specs
@@ -61,34 +61,17 @@ class PlanRequest:
     security_only: bool = False
 
 
-def build_noninteractive_env(
-    base_env: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Build deterministic LXC-safe non-interactive environment for APT/dpkg."""
-    env = dict(os.environ if base_env is None else base_env)
-    env["DEBIAN_FRONTEND"] = "noninteractive"
-    env["APT_LISTCHANGES_FRONTEND"] = "none"
-    env["NEEDRESTART_MODE"] = "l"
-    env["UCF_FORCE_CONFFOLD"] = "1"
-    env["LC_ALL"] = "C"
-    return env
-
-
-def build_apt_base_args(config: MyAptConfig) -> list[str]:
-    """Build mandatory non-interactive `apt-get` CLI flags (shell=False)."""
-    return [
-        "apt-get",
-        "-o",
-        "Dpkg::Options::=--force-confdef",
-        "-o",
-        "Dpkg::Options::=--force-confold",
-        "-o",
-        f"DPkg::Lock::Timeout={config.defaults.lock_timeout_sec}",
-        "-o",
-        "Dpkg::Progress-Fancy=0",
-        "-o",
-        "Acquire::Retries=3",
-    ]
+__all__ = [
+    "VALID_PLAN_OPERATIONS",
+    "PlanRequest",
+    "build_apt_base_args",
+    "build_noninteractive_env",
+    "build_simulation_cmd",
+    "parse_print_uris",
+    "parse_simulation_output",
+    "parse_size_to_bytes",
+    "simulate_plan",
+]
 
 
 def build_simulation_cmd(
