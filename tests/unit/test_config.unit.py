@@ -131,8 +131,31 @@ def test_req002_reject_symlink_world_writable_dir_and_bad_utf8(tmp_path: Path) -
         "[unknown_section]\nfoo = 1\n",
         "defaults = 'not-a-table'\n",
         "[defaults]\nunknown_key = 1\n",
+        "[defaults]\nupdate_timeout_sec = 0\n",
+        "[defaults]\nupdate_timeout_sec = 3601\n",
+        "[defaults]\napt_timeout_sec = 0\n",
+        "[defaults]\napt_timeout_sec = 7201\n",
+        "[defaults]\nlock_timeout_sec = -1\n",
+        "[defaults]\nlock_timeout_sec = 3601\n",
+        "[defaults]\nmax_bytes = 255\n",
+        "[defaults]\nmax_bytes = 1048577\n",
         "[download]\nworkers = true\n",
-        "[download]\nworkers = 99\n",
+        "[download]\nworkers = 0\n",
+        "[download]\nworkers = 17\n",
+        "[download]\nmax_connections_per_host = 0\n",
+        "[download]\nmax_connections_per_host = 17\n",
+        "[download]\nppa_connections_per_host = 0\n",
+        "[download]\nppa_connections_per_host = 9\n",
+        "[download]\nrange_min_bytes = 65535\n",
+        "[download]\nrange_chunks = 0\n",
+        "[download]\nrange_chunks = 9\n",
+        "[download]\nhttp_timeout_sec = 0\n",
+        "[download]\nhttp_timeout_sec = 301\n",
+        "[download]\nretries = -1\n",
+        "[download]\nretries = 11\n",
+        "[logging]\nmax_log_files = 0\n",
+        "[logging]\nmax_log_files = 1001\n",
+        "[logging]\nmax_file_bytes = 1023\n",
         "[defaults]\nno_recommends = 'yes'\n",
         "[hostgrid]\nagent_config_path = 123\n",
         "[hostgrid]\nagent_config_path = '   '\n",
@@ -147,6 +170,32 @@ def test_req002_strict_toml_validation_errors(toml_text: str) -> None:
     with pytest.raises(MyAptError) as exc_info:
         parse_config_toml(toml_text)
     assert exc_info.value.exit_code == ExitCode.USAGE_ERROR
+
+
+def test_req002_exact_valid_bounds() -> None:
+    """REQ-002: Exact inclusive min/max bounds parse cleanly."""
+    low = parse_config_toml(
+        "[defaults]\nupdate_timeout_sec=1\napt_timeout_sec=1\nlock_timeout_sec=0\nmax_bytes=256\n"
+        "[download]\nworkers=1\nmax_connections_per_host=1\nppa_connections_per_host=1\n"
+        "range_min_bytes=65536\nrange_chunks=1\nhttp_timeout_sec=1\nretries=0\n"
+        "[logging]\nmax_log_files=1\nmax_file_bytes=1024\n"
+    )
+    assert low.defaults.lock_timeout_sec == 0
+    assert low.defaults.max_bytes == 256
+    assert low.download.workers == 1
+    assert low.download.retries == 0
+    assert low.logging.max_file_bytes == 1024
+
+    high = parse_config_toml(
+        "[defaults]\nupdate_timeout_sec=3600\napt_timeout_sec=7200\nlock_timeout_sec=3600\nmax_bytes=1048576\n"
+        "[download]\nworkers=16\nmax_connections_per_host=16\nppa_connections_per_host=8\n"
+        "range_min_bytes=1073741824\nrange_chunks=8\nhttp_timeout_sec=300\nretries=10\n"
+        "[logging]\nmax_log_files=1000\nmax_file_bytes=104857600\n"
+    )
+    assert high.defaults.apt_timeout_sec == 7200
+    assert high.download.workers == 16
+    assert high.download.range_chunks == 8
+    assert high.logging.max_log_files == 1000
 
 
 def test_req002_write_default_config_atomic_and_guards(tmp_path: Path) -> None:

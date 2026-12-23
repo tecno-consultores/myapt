@@ -120,5 +120,5 @@ also_copy = [
     "CHANGELOG.md",
 ]
 mutate_only_covered_lines = true
-pytest_add_cli_args = ["-x", "--no-cov", "-p", "no:deepeval", "--import-mode=importlib", "-m", "not integration"]
+pytest_add_cli_args = ["-x", "--no-cov", "-p", "no:deepeval", "-p", "no:asyncio", "--import-mode=importlib", "-m", "not integration"]
 pytest_add_cli_args_test_selection = ["tests/unit/"]

@@ -19,9 +19,17 @@ from myapt.config import (
     write_default_config,
 )
 from myapt.errors import ExitCode, MyAptError
-from myapt.models import CommandEnvelope, GlobalOptions, MyAptConfig, SafetyContext
+from myapt.models import (
+    CommandEnvelope,
+    GlobalOptions,
+    MyAptConfig,
+    PpaAddRequest,
+    RepoAddRequest,
+    SafetyContext,
+)
 from myapt.planner import PlanRequest, simulate_plan
 from myapt.reporting import format_output, is_json_mode
+from myapt.repos import RepoEnv, add_ppa, add_repo, remove_ppa, remove_repo
 from myapt.safety import enforce_pre_mutation_guards, validate_package_specs
 from myapt.views import (
     SystemProbe,
@@ -390,6 +398,69 @@ def _dispatch_readonly_lists(
     return None
 
 
+def _build_repo_add_request(
+    ns: argparse.Namespace,
+    options: GlobalOptions,
+) -> RepoAddRequest:
+    comps = tuple(c.strip() for c in str(ns.components).split(",") if c.strip())
+    return RepoAddRequest(
+        name=str(ns.name),
+        uri=str(ns.uri),
+        suite=str(ns.suite),
+        components=comps,
+        key_url=ns.key_url,
+        key_fingerprint=ns.key_fingerprint,
+        key_file=ns.key_file,
+        arch=ns.arch,
+        dry_run=options.dry_run,
+    )
+
+
+def _dispatch_repo_mutations(
+    ns: argparse.Namespace,
+    config: MyAptConfig,
+    options: GlobalOptions,
+    repo_env: RepoEnv,
+) -> CommandEnvelope | None:
+    cmd = _canonical_command(ns)
+    handlers = {
+        "ppa add": lambda: add_ppa(
+            PpaAddRequest(slug=str(ns.slug), suite=ns.suite, dry_run=options.dry_run),
+            config,
+            env=repo_env,
+        ),
+        "ppa remove": lambda: remove_ppa(
+            str(ns.slug),
+            keep_key=bool(ns.keep_key),
+            dry_run=options.dry_run,
+            env=repo_env,
+        ),
+        "repo add": lambda: add_repo(
+            _build_repo_add_request(ns, options), env=repo_env
+        ),
+        "repo remove": lambda: remove_repo(
+            str(ns.name),
+            keep_key=bool(ns.keep_key),
+            dry_run=options.dry_run,
+            env=repo_env,
+        ),
+    }
+    handler = handlers.get(cmd)
+    return CommandEnvelope(cmd, True, ExitCode.OK, handler()) if handler else None
+
+
+def _dispatch_init(ns: argparse.Namespace, options: GlobalOptions) -> CommandEnvelope:
+    target = Path(options.config_path or str(DEFAULT_SYSTEM_CONFIG))
+    if options.dry_run:
+        return CommandEnvelope(
+            "init", True, ExitCode.OK, {"path": str(target), "dry_run": True}
+        )
+    written = write_default_config(target, force=bool(getattr(ns, "force", False)))
+    return CommandEnvelope(
+        "init", True, ExitCode.OK, {"path": str(written), "written": True}
+    )
+
+
 def _dispatch_mutating(
     ns: argparse.Namespace,
     config: MyAptConfig,
@@ -410,21 +481,14 @@ def _dispatch_mutating(
     )
     enforce_pre_mutation_guards(config, ctx, env)
     if cmd == "init":
-        target = Path(options.config_path or str(DEFAULT_SYSTEM_CONFIG))
-        if options.dry_run:
-            return CommandEnvelope(
-                cmd, True, ExitCode.OK, {"path": str(target), "dry_run": True}
-            )
-        written = write_default_config(target, force=bool(getattr(ns, "force", False)))
-        return CommandEnvelope(
-            cmd, True, ExitCode.OK, {"path": str(written), "written": True}
-        )
+        return _dispatch_init(ns, options)
+    repo_result = _dispatch_repo_mutations(ns, config, options, RepoEnv())
+    if repo_result is not None:
+        return repo_result
     raise MyAptError(
         ExitCode.GENERIC_ERROR,
-        f"Command '{cmd}' backend activates in Waves 2-3.",
-        hints=(
-            "Wave 1 implements read-only commands, config, planner, and guardrails.",
-        ),
+        f"Command '{cmd}' backend activates in Wave 3.",
+        hints=("Wave 3 implements non-interactive APT lifecycle ops and agent-init.",),
     )
 
 

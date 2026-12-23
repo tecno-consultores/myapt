@@ -82,7 +82,11 @@ def test_req016_read_only_and_root_fail_fast() -> None:
             {"MYAPT_READ_ONLY": "1"},
         )
     assert exc_ro.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
-    assert exc_ro.value.data["guardrail"] == "read_only"
+    assert exc_ro.value.data == {"guardrail": "read_only", "command": "install"}
+    assert exc_ro.value.message == "Command 'install' is blocked by read-only mode."
+    assert exc_ro.value.hints == (
+        "Unset MYAPT_READ_ONLY or set [safety].read_only = false.",
+    )
 
     with pytest.raises(MyAptError) as exc_root:
         enforce_pre_mutation_guards(
@@ -91,8 +95,12 @@ def test_req016_read_only_and_root_fail_fast() -> None:
             {},
         )
     assert exc_root.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
-    assert exc_root.value.data["guardrail"] == "root_required"
-    assert "Run as root or via sudo" in exc_root.value.hints[0]
+    assert exc_root.value.data == {"guardrail": "root_required", "euid": 1000}
+    assert (
+        exc_root.value.message
+        == "Command 'install' requires root privileges (euid=1000)."
+    )
+    assert exc_root.value.hints == ("Run as root or via sudo.",)
 
     # Dry-run bypasses root requirement while still respecting read-only
     enforce_pre_mutation_guards(
@@ -122,8 +130,17 @@ def test_req018_hostgrid_day2_governance_guard(tmp_path: Path) -> None:
                 {},
             )
         assert exc_hg.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
-        assert exc_hg.value.data["guardrail"] == "hostgrid_managed_host"
-        assert "propose_patch_plan" in exc_hg.value.hints[0]
+        assert exc_hg.value.data == {
+            "guardrail": "hostgrid_managed_host",
+            "agent_config": str(agent_json),
+        }
+        assert (
+            exc_hg.value.message
+            == "Host is enrolled in HostGrid Day-2 governance; direct live upgrades and removals are blocked by OPS-DEPLOY-GATE-01."
+        )
+        assert exc_hg.value.hints == (
+            "Create a governed PatchPlan via hostgrid-mcp (propose_patch_plan), or re-run with --allow-managed-host after explicit human authorization.",
+        )
 
     # Explicit override permits managed-host mutation
     enforce_pre_mutation_guards(
@@ -149,7 +166,17 @@ def test_req017_non_tty_removals_and_protected_packages() -> None:
             {},
         )
     assert exc_tty.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
-    assert exc_tty.value.data["guardrail"] == "non_tty_confirmation"
+    assert exc_tty.value.data == {
+        "guardrail": "non_tty_confirmation",
+        "command": "remove",
+    }
+    assert (
+        exc_tty.value.message
+        == "Non-interactive 'remove' requires explicit --yes confirmation."
+    )
+    assert exc_tty.value.hints == (
+        "Re-run 'myapt remove --yes' only after explicit user authorization.",
+    )
 
     enforce_pre_mutation_guards(
         cfg,
@@ -168,11 +195,31 @@ def test_req017_non_tty_removals_and_protected_packages() -> None:
     assert exc_unexp.value.data["guardrail"] == "unexpected_removals"
     assert exc_unexp.value.data["to_remove"] == ["gitlab-runner"]
 
+    # Test TTY bypass, config allow_removals, upgrade unexpected removals, and HostGrid respect_governance=False
+    enforce_pre_mutation_guards(
+        cfg,
+        SafetyContext(command="autoremove", is_tty=True, assume_yes=False, euid=0),
+        {},
+    )
+    enforce_pre_mutation_guards(
+        MyAptConfig(
+            hostgrid=HostGridConfig(
+                respect_governance=False, agent_config_path="/nonexistent"
+            )
+        ),
+        SafetyContext(command="upgrade", euid=0),
+        {},
+    )
     enforce_plan_guards(
         plan_unexpected,
-        cfg,
-        SafetyContext(command="install", allow_removals=True),
+        MyAptConfig(safety=SafetyConfig(allow_removals=True)),
+        SafetyContext(command="upgrade"),
     )
+    with pytest.raises(MyAptError) as exc_upg_rm:
+        enforce_plan_guards(plan_unexpected, cfg, SafetyContext(command="upgrade"))
+    assert exc_upg_rm.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_upg_rm.value.data["guardrail"] == "unexpected_removals"
+    assert "gitlab-runner" in exc_upg_rm.value.message
 
     plan_protected = PlanResult(
         operation="remove",
@@ -181,11 +228,18 @@ def test_req017_non_tty_removals_and_protected_packages() -> None:
     with pytest.raises(MyAptError) as exc_prot:
         enforce_plan_guards(plan_protected, cfg, SafetyContext(command="remove"))
     assert exc_prot.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
-    assert exc_prot.value.data["guardrail"] == "protected_packages"
-    assert exc_prot.value.data["protected_packages"] == [
-        "hostgrid-agent",
-        "openssh-server",
-    ]
+    assert exc_prot.value.data == {
+        "guardrail": "protected_packages",
+        "protected_packages": ["hostgrid-agent", "openssh-server"],
+        "to_remove": ["openssh-server", "hostgrid-agent"],
+    }
+    assert (
+        exc_prot.value.message
+        == "Operation would remove protected package(s): hostgrid-agent, openssh-server"
+    )
+    assert exc_prot.value.hints == (
+        "Inspect impact with 'myapt plan ... --json', or pass --allow-protected only after explicit human authorization.",
+    )
 
     enforce_plan_guards(
         plan_protected,

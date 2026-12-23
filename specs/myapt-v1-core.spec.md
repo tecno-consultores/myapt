@@ -104,13 +104,13 @@
 | REQ-003 | MUST | PASS | `src/myapt/reporting.py:L183` | `tests/unit/test_errors_reporting.unit.py` | Ultra-compact human default, `--json`/`MYAPT_JSON=1`, `--quiet-ok <= 512B`, exit codes |
 | REQ-004 | MUST | PASS | `src/myapt/planner.py:L64` | `tests/unit/test_planner.unit.py` | Non-interactive LXC-safe env + `dpkg` options + `shell=False` |
 | REQ-005 | MUST | PASS | `src/myapt/safety.py:L60` | `tests/unit/test_safety_locks.unit.py` | Strict Debian package specifier regex (anti flag-injection) |
-| REQ-006 | MUST | PENDING | `TBD` | `TBD` | Parallel stdlib downloader (`--print-uris`, per-host caps, retries, `apt-native` fallback) |
-| REQ-007 | SHOULD | PENDING | `TBD` | `TBD` | Pure stdlib HTTP `Range` chunking `>= 2 MiB` with fallback |
-| REQ-008 | MUST | PENDING | `TBD` | `TBD` | Same-FS staging `.myapt-staging-<pid>` (`0700`->`0644`), SHA-256/size, atomic move |
-| REQ-009 | MUST | PENDING | `TBD` | `TBD` | Anti-SSRF (block metadata; global on ppa/repo; RFC1918 LAN mirrors/proxy `split=1`) |
-| REQ-010 | MUST | PENDING | `TBD` | `TBD` | Native `ppa add` + Release probe + Debian `focal->jammy->noble` + `zstd` check + OpenPGP v4 |
-| REQ-011 | MUST | PENDING | `TBD` | `TBD` | Fail-closed PPA validation (`0` files written on mismatch/404/zstd incompatibility) |
-| REQ-012 | MUST | PENDING | `TBD` | `TBD` | Custom signed DEB822 `repo add/remove` (`myapt-` scoped, global anti-SSRF) |
+| REQ-006 | MUST | PASS | `src/myapt/downloader.py:L400` | `tests/unit/test_downloader.unit.py` | Parallel stdlib downloader (`--print-uris`, per-host caps, retries, `apt-native` fallback) |
+| REQ-007 | SHOULD | PASS | `src/myapt/downloader.py:L265` | `tests/unit/test_downloader.unit.py` | Pure stdlib HTTP `Range` chunking `>= 2 MiB` with fallback |
+| REQ-008 | MUST | PASS | `src/myapt/downloader.py:L326` | `tests/unit/test_downloader.unit.py` | Same-FS staging `.myapt-staging-<pid>` (`0700`->`0644`), SHA-256/size, atomic move |
+| REQ-009 | MUST | PASS | `src/myapt/net_guard.py:L169` | `tests/unit/test_net_guard.unit.py` | Anti-SSRF (block metadata; global on ppa/repo; RFC1918 LAN mirrors/proxy `split=1`) |
+| REQ-010 | MUST | PASS | `src/myapt/repos.py:L254` | `tests/unit/test_repos.unit.py` | Native `ppa add` + Release probe + Debian `focal->jammy->noble` + `zstd` check + OpenPGP v4 |
+| REQ-011 | MUST | PASS | `src/myapt/openpgp.py:L227` | `tests/unit/test_openpgp.unit.py` | Fail-closed PPA validation (`0` files written on mismatch/404/zstd incompatibility) |
+| REQ-012 | MUST | PASS | `src/myapt/repos.py:L356` | `tests/unit/test_repos.unit.py` | Custom signed DEB822 `repo add/remove` (`myapt-` scoped, global anti-SSRF) |
 | REQ-013 | MUST | PASS | `src/myapt/planner.py:L295` | `tests/unit/test_planner.unit.py` | Read-only `plan` simulation (`0` writes, bounded JSON) |
 | REQ-014 | MUST | PENDING | `TBD` | `TBD` | Lifecycle ops, `install --update --clean`, log capture, `needrestart`-optional, Fail-Verbose |
 | REQ-015 | MUST | PASS | `src/myapt/views.py:L157` | `tests/unit/test_views.unit.py` | Read-only views (`context <= 4KB`, `capabilities`, `doctor`, `search`, `policy`, `list`) |

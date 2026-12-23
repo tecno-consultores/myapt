@@ -119,6 +119,25 @@ def test_req013_parse_simulation_output_and_security_filter() -> None:
     assert freed.disk_delta_bytes == -4_000_000
     assert freed.conflicts == ("E: Unable to locate package missing-pkg",)
     assert parse_size_to_bytes("bad", "kB") == 0
+    assert parse_size_to_bytes("10", "B") == 10
+    assert parse_size_to_bytes("2", "kB") == 2000
+    assert parse_size_to_bytes("1", "MB") == 1_000_000
+    assert parse_size_to_bytes("1", "GB") == 1_000_000_000
+    assert parse_size_to_bytes("1", "KiB") == 1024
+    assert parse_size_to_bytes("1", "MiB") == 1024**2
+    assert parse_size_to_bytes("1", "GiB") == 1024**3
+
+    # Verify timeout clamp <= 120 and exact lower timeout
+    fast_cfg = MyAptConfig(defaults=DefaultsConfig(update_timeout_sec=45))
+    slow_cfg = MyAptConfig(defaults=DefaultsConfig(update_timeout_sec=300))
+    assert build_simulation_cmd(PlanRequest("upgrade"), fast_cfg).timeout_sec == 45
+    assert build_simulation_cmd(PlanRequest("upgrade"), slow_cfg).timeout_sec == 120
+    rm_spec = build_simulation_cmd(PlanRequest("remove", ("curl",)), fast_cfg)
+    assert rm_spec.args[-3:] == ("remove", "--", "curl")
+    # Conflict list capped at 12
+    many_err = "\n".join(f"E: err {i}" for i in range(20))
+    capped = parse_simulation_output(PlanRequest("upgrade"), "", many_err, protected)
+    assert len(capped.conflicts) == 12
 
 
 def test_req013_parse_print_uris() -> None:

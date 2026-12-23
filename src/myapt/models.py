@@ -262,3 +262,58 @@ class AptCommandSpec:
     args: tuple[str, ...]
     timeout_sec: int
     env: dict[str, str]
+
+
+@dataclass(frozen=True)
+class DownloadReport:
+    """Structured metrics returned by the pure-stdlib parallel downloader."""
+
+    download_engine: str
+    downloaded_count: int = 0
+    cached_count: int = 0
+    download_bytes: int = 0
+    cached_bytes: int = 0
+    range_used_count: int = 0
+    proxy_used: bool = False
+    duration_ms: int = 0
+    fallback_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize download report to a JSON-compatible dictionary."""
+        result: dict[str, Any] = {
+            "download_engine": self.download_engine,
+            "downloaded_count": self.downloaded_count,
+            "cached_count": self.cached_count,
+            "download_bytes": self.download_bytes,
+            "cached_bytes": self.cached_bytes,
+            "range_used_count": self.range_used_count,
+            "proxy_used": self.proxy_used,
+            "duration_ms": self.duration_ms,
+        }
+        if self.fallback_reason:
+            result["fallback_reason"] = self.fallback_reason
+        return result
+
+
+@dataclass(frozen=True)
+class RepoAddRequest:
+    """Parameters for adding a custom signed DEB822 repository."""
+
+    name: str
+    uri: str
+    suite: str
+    components: tuple[str, ...]
+    key_url: str | None = None
+    key_fingerprint: str | None = None
+    key_file: str | None = None
+    arch: str | None = None
+    dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class PpaAddRequest:
+    """Parameters for adding a Launchpad PPA natively."""
+
+    slug: str
+    suite: str | None = None
+    dry_run: bool = False

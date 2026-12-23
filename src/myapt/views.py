@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import platform
-import re
 import shutil
 import subprocess  # nosec B404
 from collections.abc import Callable, Sequence
@@ -17,14 +16,13 @@ from myapt import __version__
 from myapt._catalog import EXIT_CODE_DESCRIPTIONS, GLOBAL_FLAGS, SUBCOMMANDS
 from myapt._queries import run_list, run_policy, run_probe_cmd, run_search
 from myapt._sources import collect_apt_sources, repo_to_ppa
+from myapt._sysinfo import probe_dpkg_zstd, read_os_release
 from myapt.errors import ExitCode, redact_secrets
 from myapt.locks import DEFAULT_LOCK_PATHS, DEFAULT_PROC_ROOT, inspect_active_locks
 from myapt.models import AptCommandSpec, DoctorCheck, MyAptConfig, RepoEntry
-from myapt.planner import PlanRequest, parse_simulation_output
+from myapt.planner import PlanRequest, build_noninteractive_env, parse_simulation_output
 from myapt.safety import is_hostgrid_enrolled
 
-_DPKG_VER_RE = re.compile(r"version\s+(\d+)\.(\d+)\.(\d+)")
-_MIN_ZSTD_DPKG = (1, 21, 18)
 _MIN_DISK_RECOMMENDED_MB = 256
 _MIN_DISK_CRITICAL_MB = 64
 
@@ -93,19 +91,6 @@ def view_capabilities(
     }
 
 
-def _read_os_release(path: Path) -> tuple[str, str]:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return "unknown", "unknown"
-    values: dict[str, str] = {}
-    for line in text.splitlines():
-        if "=" in line and not line.startswith("#"):
-            key, val = line.split("=", 1)
-            values[key.strip()] = val.strip().strip('"').strip("'")
-    return values.get("ID", "unknown"), values.get("VERSION_CODENAME", "unknown")
-
-
 def _detect_arch(probe: SystemProbe) -> str:
     proc = run_probe_cmd(probe.runner, ["dpkg", "--print-architecture"], 10)
     if proc and proc.returncode == 0 and proc.stdout.strip():
@@ -113,22 +98,9 @@ def _detect_arch(probe: SystemProbe) -> str:
     return platform.machine()
 
 
-def _dpkg_version_supports_zstd(stdout: str) -> bool:
-    match = _DPKG_VER_RE.search(stdout)
-    if not match:
-        return False
-    ver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    return ver >= _MIN_ZSTD_DPKG
-
-
 def detect_dpkg_zstd_support(probe: SystemProbe) -> bool:
     """Return True if local dpkg supports zstd compression (>= 1.21.18 or help flag)."""
-    ver_proc = run_probe_cmd(probe.runner, ["dpkg", "--version"], 10)
-    if ver_proc and ver_proc.returncode == 0:
-        if _dpkg_version_supports_zstd(ver_proc.stdout):
-            return True
-    help_proc = run_probe_cmd(probe.runner, ["dpkg-deb", "--help"], 10)
-    return bool(help_proc and "zstd" in help_proc.stdout.lower())
+    return probe_dpkg_zstd(probe.runner, build_noninteractive_env())
 
 
 def _check_dpkg_healthy(probe: SystemProbe) -> bool | None:
@@ -160,7 +132,7 @@ def view_context(
 ) -> dict[str, Any]:
     """Build single-call bounded node context snapshot (`<= 4096 B`)."""
     p = SystemProbe() if probe is None else probe
-    distro, codename = _read_os_release(p.os_release_path)
+    distro, codename = read_os_release(p.os_release_path)
     repos = collect_apt_sources(p.sources_list_path, p.sources_dir)
     upgradable, sec_upgradable = _count_upgradable(p)
     locks = inspect_active_locks(p.lock_paths, proc_root=p.proc_root)
