@@ -1,3 +1,17 @@
+myapt (0.1.0-2) unstable; urgency=medium
+
+  * Harden DEB822/URL anti-injection, single-block/single-key OpenPGP v4
+    verification, DNS-pinned HTTP(S) anti-SSRF with TLS SNI preservation,
+    config.toml O_NOFOLLOW|O_NONBLOCK/root-owner checks, and own-log pruning.
+  * Extend HostGrid Day-2 (OPS-DEPLOY-GATE-01) and plan guardrails to fix,
+    enrich plan download_bytes via --print-uris, fix apt.conf/auth.conf
+    parsing, loopback proxy support, and structured JSON exception handling.
+  * Fix myapt(1) exit status documentation and add complete CLI reference,
+    add debian/postrm (purge /var/log/myapt), scope postinst chmod to initial
+    install, and remove redundant debian/dirs entry.
+
+ -- Jesus Palencia <sinfallas@gmail.com>  Sun, 27 Dec 2026 00:47:00 +0000
+
 myapt (0.1.0-1) unstable; urgency=low
 
   * Initial release of myapt v0.1.0 (pure Python 3.11+ stdlib, Architecture:
