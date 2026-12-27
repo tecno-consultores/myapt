@@ -26,6 +26,20 @@ from myapt.views import (
 )
 
 
+def _lookup_stub_response(
+    spec: AptCommandSpec,
+    responses: dict[tuple[str, ...], subprocess.CompletedProcess[str]],
+) -> subprocess.CompletedProcess[str]:
+    if spec.args in responses:
+        return responses[spec.args]
+    if "-s" in spec.args and "upgrade" in spec.args:
+        if ("apt-get", "-s", "upgrade") in responses:
+            return responses[("apt-get", "-s", "upgrade")]
+    return responses.get(
+        spec.args[:2], subprocess.CompletedProcess(list(spec.args), 0, "", "")
+    )
+
+
 def _make_fake_probe(
     tmp_path: Path,
     responses: dict[tuple[str, ...], subprocess.CompletedProcess[str]],
@@ -40,14 +54,6 @@ def _make_fake_probe(
     keyrings_dir = tmp_path / "keyrings"
     keyrings_dir.mkdir(exist_ok=True)
 
-    def runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
-        key = spec.args[:2]
-        if spec.args in responses:
-            return responses[spec.args]
-        if key in responses:
-            return responses[key]
-        return subprocess.CompletedProcess(list(spec.args), 0, "", "")
-
     return SystemProbe(
         os_release_path=os_rel,
         sources_list_path=tmp_path / "sources.list",
@@ -55,10 +61,12 @@ def _make_fake_probe(
         keyrings_dir=keyrings_dir,
         reboot_required_path=tmp_path / "reboot-required",
         apt_cache_dir=tmp_path,
+        apt_conf_file=tmp_path / "no-apt.conf",
+        apt_conf_dir=tmp_path / "no-apt.conf.d",
         root_dir=tmp_path,
         proc_root=tmp_path / "no-proc",
         lock_paths=(),
-        runner=runner,
+        runner=lambda spec: _lookup_stub_response(spec, responses),
         which=(lambda cmd: f"/usr/bin/{cmd}" if has_apt else None),
         disk_free_bytes=(lambda _p: free_bytes),
     )
@@ -211,6 +219,8 @@ def test_req015_doctor_statuses_pass_warn_fail_skipped(tmp_path: Path) -> None:
         keyrings_dir=tmp_path / "missing-keyrings",
         reboot_required_path=tmp_path / "missing-reboot",
         apt_cache_dir=tmp_path,
+        apt_conf_file=tmp_path / "missing-apt.conf",
+        apt_conf_dir=tmp_path / "missing-apt.conf.d",
         root_dir=tmp_path,
         proc_root=tmp_path / "missing-proc",
         lock_paths=(),
@@ -224,7 +234,43 @@ def test_req015_doctor_statuses_pass_warn_fail_skipped(tmp_path: Path) -> None:
     assert warn_map["dpkg_audit"] == "SKIPPED"
     assert warn_map["disk_free"] == "WARN"
     assert warn_map["keyrings"] == "WARN"
-    assert view_context(MyAptConfig(), probe_warn)["distro"] == "unknown"
+    ctx_warn = view_context(MyAptConfig(), probe_warn)
+    assert ctx_warn["distro"] == "unknown"
+    assert ctx_warn["dpkg_healthy"] is None
+    assert ctx_warn["degraded"] is True
+
+    # Doctor detects proxy configured in apt.conf.d and unsigned DEB822 without Signed-By
+    apt_conf_d = tmp_path / "apt-conf-d"
+    apt_conf_d.mkdir()
+    (apt_conf_d / "01proxy").write_text(
+        'Acquire::http::Proxy "http://u:dummy-secret-9@10.0.0.5:3142";\n',
+        encoding="utf-8",
+    )
+    (probe_ok.sources_dir / "nosig.sources").write_text(
+        "Types: deb\nURIs: https://repo.example.com\nSuites: noble\nComponents: main\n",
+        encoding="utf-8",
+    )
+    probe_proxy = SystemProbe(
+        os_release_path=probe_ok.os_release_path,
+        sources_list_path=probe_ok.sources_list_path,
+        sources_dir=probe_ok.sources_dir,
+        keyrings_dir=probe_ok.keyrings_dir,
+        reboot_required_path=probe_ok.reboot_required_path,
+        apt_cache_dir=probe_ok.apt_cache_dir,
+        apt_conf_file=tmp_path / "none",
+        apt_conf_dir=apt_conf_d,
+        root_dir=probe_ok.root_dir,
+        proc_root=probe_ok.proc_root,
+        lock_paths=(),
+        runner=probe_ok.runner,
+        which=probe_ok.which,
+        disk_free_bytes=probe_ok.disk_free_bytes,
+    )
+    doc_p, _ = view_doctor(MyAptConfig(), probe_proxy)
+    p_map = {c["name"]: c for c in doc_p["checks"]}
+    assert p_map["proxy"]["status"] == "PASS"
+    assert "dummy-secret-9" not in p_map["proxy"]["detail"]
+    assert p_map["unsigned_repos"]["status"] == "WARN"
 
 
 def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
@@ -234,6 +280,8 @@ def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
             [],
             0,
             "curl\t8.5.0\tinstall ok installed\n"
+            "broken\t1.0\tinstall reinstreq half-installed\n"
+            "removed\t1.0\tunknown ok not-installed\n"
             "nginx\t1.24.0\tdeinstall ok config-files\n",
             "",
         ),
@@ -285,10 +333,20 @@ def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
         view_search("-bad", probe=probe)
     assert exc_q.value.exit_code == ExitCode.USAGE_ERROR
 
-    pol = view_policy(["curl", "nginx"], probe=probe)
-    assert pol["count"] == 2
+    pol = view_policy(["curl", "nginx", "nonexistent-pkg"], limit=1, probe=probe)
+    assert pol["count"] == 1
+    assert pol["total"] == 2
+    assert pol["truncated"] is True
+    assert pol["missing"] == ["nonexistent-pkg"]
     assert pol["items"][0]["installed"] == "8.5.0"
-    assert pol["items"][1]["installed"] is None
+
+    pol_all = view_policy(["curl", "nginx"], probe=probe)
+    assert pol_all["items"][1]["installed"] is None
+    assert "missing" not in pol_all
+
+    with pytest.raises(MyAptError) as exc_lim:
+        view_search("curl", limit=0, probe=probe)
+    assert exc_lim.value.exit_code == ExitCode.USAGE_ERROR
 
     with pytest.raises(MyAptError) as exc_p:
         view_policy([], probe=probe)
@@ -308,7 +366,8 @@ def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
     )
     (probe.sources_dir / "myapt-ppa-sinfallas-stuff.sources").write_text(
         "Types: deb\n"
-        "URIs: https://ppa.launchpadcontent.net/sinfallas/stuff/ubuntu\n"
+        "URIs:\n"
+        " https://ppa.launchpadcontent.net/sinfallas/stuff/ubuntu\n"
         "Suites: noble\n"
         "Components: main\n"
         "Signed-By: /etc/apt/keyrings/myapt-ppa-sinfallas-stuff.asc\n"
@@ -318,7 +377,7 @@ def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (probe.sources_dir / "extra.list").write_text(
-        "deb https://mirror.example.com/debian bookworm main\n",
+        "deb [trusted=Yes] https://ppa.launchpad.net/oldowner/oldppa/ubuntu jammy main\n",
         encoding="utf-8",
     )
     (probe.sources_dir / "notes.txt").write_text("ignored\n", encoding="utf-8")
@@ -326,9 +385,10 @@ def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
     repos = view_repo_list(probe)
     assert repos["count"] == 3
     ppas = view_ppa_list(probe)
-    assert ppas["count"] == 1
-    assert ppas["ppas"][0]["ppa"] == "sinfallas/stuff"
-    assert ppas["ppas"][0]["managed_by_myapt"] is True
+    assert ppas["count"] == 2
+    assert ppas["ppas"][0]["ppa"] == "oldowner/oldppa"
+    assert ppas["ppas"][1]["ppa"] == "sinfallas/stuff"
+    assert ppas["ppas"][1]["managed_by_myapt"] is True
 
     # Failure branches for search/policy/manual/upgradable/installed_versions
     fail_probe = _make_fake_probe(
@@ -347,6 +407,11 @@ def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
     with pytest.raises(MyAptError) as exc_pf:
         view_policy(["curl"], probe=fail_probe)
     assert exc_pf.value.exit_code == ExitCode.GENERIC_ERROR
-    assert view_list("manual", probe=fail_probe)["count"] == 0
-    assert view_list("upgradable", probe=fail_probe)["count"] == 0
-    assert view_list("installed", probe=fail_probe)["count"] == 0
+    for mode in ("manual", "upgradable", "installed"):
+        with pytest.raises(MyAptError) as exc_lf:
+            view_list(mode, probe=fail_probe)
+        assert exc_lf.value.exit_code == ExitCode.GENERIC_ERROR
+
+    with pytest.raises(MyAptError) as exc_bad_mode:
+        view_list("unknown-mode", probe=probe)
+    assert exc_bad_mode.value.exit_code == ExitCode.USAGE_ERROR

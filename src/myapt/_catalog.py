@@ -28,11 +28,15 @@ EXIT_CODE_DESCRIPTIONS: dict[str, str] = {
 
 SUBCOMMANDS: tuple[dict[str, Any], ...] = (
     {"name": "capabilities", "mutating": False, "flags": ["--command"]},
-    {"name": "context", "mutating": False, "flags": ["--max-bytes"]},
+    {"name": "context", "mutating": False, "flags": []},
     {"name": "doctor", "mutating": False, "flags": []},
-    {"name": "plan", "mutating": False, "flags": ["--security-only", "--max-bytes"]},
+    {
+        "name": "plan",
+        "mutating": False,
+        "flags": ["--full", "--security-only", "--no-recommends"],
+    },
     {"name": "search", "mutating": False, "flags": ["--limit", "--installed-only"]},
-    {"name": "policy", "mutating": False, "flags": []},
+    {"name": "policy", "mutating": False, "flags": ["--limit"]},
     {
         "name": "list",
         "mutating": False,
@@ -98,11 +102,20 @@ SUBCOMMANDS: tuple[dict[str, Any], ...] = (
         "flags": ["--purge", "--yes", "--allow-protected", "--allow-managed-host"],
     },
     {"name": "clean", "mutating": True, "flags": ["--autoclean"]},
-    {"name": "fix", "mutating": True, "flags": []},
+    {
+        "name": "fix",
+        "mutating": True,
+        "flags": ["--allow-removals", "--allow-protected", "--allow-managed-host"],
+    },
     {"name": "init", "mutating": True, "flags": ["--force"]},
     {
         "name": "agent-init",
         "mutating": False,
-        "flags": ["--format", "--check", "--write"],
+        "flags": ["--format", "--check"],
+    },
+    {
+        "name": "agent-init --write",
+        "mutating": True,
+        "flags": ["--format", "--write"],
     },
 )

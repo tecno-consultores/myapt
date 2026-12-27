@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
 # Propósito: Detección preventiva de credenciales y secretos hardcodeados en archivos staged o en el repositorio.
 
-LC_ALL=C
+export LC_ALL=C
 set -euo pipefail
 
 BASH_QA_IMAGE="${QA_BASH_IMAGE:-sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d}"

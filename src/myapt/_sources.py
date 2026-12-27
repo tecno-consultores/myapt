@@ -10,19 +10,30 @@ from pathlib import Path
 from myapt.models import PpaEntry, RepoEntry
 
 _PPA_URI_RE = re.compile(
-    r"https?://ppa\.launchpadcontent\.net/([^/\s]+)/([^/\s]+)/ubuntu",
+    r"https?://ppa\.launchpad(?:content)?\.net/([^/\s]+)/([^/\s]+)/ubuntu",
     re.IGNORECASE,
 )
 _LEGACY_OPTS_RE = re.compile(r"^\[([^\]]+)\]\s+(.*)$")
 
 
+def _apply_stanza_line(fields: dict[str, str], last_key: str, raw: str) -> str:
+    if raw.startswith((" ", "\t")) and last_key:
+        fields[last_key] = f"{fields[last_key]} {raw.strip()}".strip()
+        return last_key
+    line = raw.strip()
+    if ":" in line and not line.startswith("#"):
+        key, val = line.split(":", 1)
+        clean_key = key.strip().lower()
+        fields[clean_key] = val.strip()
+        return clean_key
+    return last_key
+
+
 def _parse_stanza_fields(stanza: str) -> dict[str, str]:
     fields: dict[str, str] = {}
+    last_key = ""
     for raw in stanza.splitlines():
-        line = raw.strip()
-        if ":" in line and not line.startswith("#"):
-            key, val = line.split(":", 1)
-            fields[key.strip().lower()] = val.strip()
+        last_key = _apply_stanza_line(fields, last_key, raw)
     return fields
 
 
@@ -86,7 +97,8 @@ def parse_legacy_line(line: str, file_path: Path) -> RepoEntry | None:
         suites=(tokens[1],),
         components=tuple(tokens[2:]),
         signed_by=_extract_legacy_option(opts_str, "signed-by"),
-        trusted_yes=_extract_legacy_option(opts_str, "trusted") == "yes",
+        trusted_yes=(_extract_legacy_option(opts_str, "trusted") or "").lower()
+        == "yes",
         enabled=True,
         managed_by_myapt=file_path.name.startswith("myapt-"),
     )

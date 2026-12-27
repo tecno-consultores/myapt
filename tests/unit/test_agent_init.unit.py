@@ -83,17 +83,57 @@ def test_req020_check_and_idempotent_write_and_readonly_guard(
         write_agent_snippet(sym)
     assert exc_sym.value.exit_code == ExitCode.USAGE_ERROR
 
-    # CLI emit, --check (0), and MYAPT_READ_ONLY=1 blocking --write (exit 6)
-    assert main(["agent-init", "--json"], env={}) == 0
+    # E-32: Existing file ending with '\n\n' separates cleanly & preserves 0600 permissions
+    sec_target = tmp_path / "SECRET_AGENTS.md"
+    sec_target.write_text("# Private\n\n", encoding="utf-8")
+    sec_target.chmod(0o600)
+    write_agent_snippet(sec_target, "agents-md")
+    sec_text = sec_target.read_text(encoding="utf-8")
+    assert "# Private\n\n<!-- MYAPT_AGENT_GUIDE_START -->" in sec_text
+    assert (sec_target.stat().st_mode & 0o777) == 0o600
+
+    # BUG-08: Non-UTF-8 file and directory target raise MyAptError (USAGE_ERROR)
+    bad_utf = tmp_path / "bad.md"
+    bad_utf.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(MyAptError) as exc_utf:
+        write_agent_snippet(bad_utf)
+    assert exc_utf.value.exit_code == ExitCode.USAGE_ERROR
+
+    with pytest.raises(MyAptError) as exc_dir:
+        write_agent_snippet(tmp_path)
+    assert exc_dir.value.exit_code == ExitCode.USAGE_ERROR
+
+    # BUG-17: --check validates --format
+    with pytest.raises(MyAptError) as exc_fmt:
+        run_agent_init("bad-fmt", check=True, write_path=str(target))
+    assert exc_fmt.value.exit_code == ExitCode.USAGE_ERROR
+
+    # Hermetic CLI emit, --check (0), and MYAPT_READ_ONLY=1 blocking --write (exit 6)
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text("[defaults]\nmax_bytes = 4096\n", encoding="utf-8")
+    cfg.chmod(0o644)
+    assert main(["--config", str(cfg), "agent-init", "--json"], env={}) == 0
     assert json.loads(capsys.readouterr().out)["data"]["bytes"] <= MAX_SNIPPET_BYTES
 
     assert (
-        main(["agent-init", "--check", "--write", str(target), "--json"], env={}) == 0
+        main(
+            [
+                "--config",
+                str(cfg),
+                "agent-init",
+                "--check",
+                "--write",
+                str(target),
+                "--json",
+            ],
+            env={},
+        )
+        == 0
     )
     assert json.loads(capsys.readouterr().out)["data"]["present"] is True
 
     rc_ro = main(
-        ["agent-init", "--write", str(target), "--json"],
+        ["--config", str(cfg), "agent-init", "--write", str(target), "--json"],
         env={"MYAPT_READ_ONLY": "1"},
     )
     assert rc_ro == ExitCode.GUARDRAIL_BLOCKED

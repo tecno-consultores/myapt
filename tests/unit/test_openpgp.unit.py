@@ -226,3 +226,25 @@ def test_req011_fail_closed_on_crc_fingerprint_armor_and_version_errors() -> Non
         compute_v4_fingerprint_from_body(b"\x04" + b"\x00" * 65536)
     assert exc_body.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
     assert exc_body.value.message == "Invalid OpenPGP v4 Public-Key body length: 65537."
+
+    # H-02: Multiple primary Tag 6 keys in one armor block MUST be rejected (exit 4)
+    rogue_body = _sample_v4_body(32, seed=0x99)
+    dual_raw = _encode_new_packet(6, body) + _encode_new_packet(6, rogue_body)
+    with pytest.raises(MyAptError) as exc_dual:
+        extract_v4_fingerprint(_armor_packets(dual_raw))
+    assert exc_dual.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert "multiple primary" in exc_dual.value.message.lower()
+
+    # H-02: Appended second armored key block or trailing garbage MUST be rejected
+    rogue_armor = _armor_packets(_encode_new_packet(6, rogue_body))
+    for bad_multi in (valid_armored + rogue_armor, valid_armored + "extra-trailing\n"):
+        with pytest.raises(MyAptError) as exc_multi:
+            decode_ascii_armor(bad_multi)
+        assert exc_multi.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    from myapt.openpgp import extract_canonical_armor
+
+    canon = extract_canonical_armor(prefixed)
+    assert canon.startswith("-----BEGIN PGP PUBLIC KEY BLOCK-----\n")
+    assert canon.endswith("-----END PGP PUBLIC KEY BLOCK-----\n")
+    assert canon.count("-----END PGP PUBLIC KEY BLOCK-----") == 1

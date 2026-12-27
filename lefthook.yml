@@ -6,7 +6,7 @@ pre-commit:
   parallel: false
   commands:
     repo-bash-lint:
-      glob: "{*.sh,scripts/*.sh,debian/postinst}"
+      glob: "{*.sh,scripts/*.sh,debian/postinst,debian/postrm}"
       run: bash -c 'files=(); for f in "$@"; do [ -f "$f" ] && files+=("$f"); done; [ "${#files[@]}" -eq 0 ] && exit 0; docker run --rm --restart=no --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --tmpfs /tmp:size=32M,noexec,nosuid,nodev -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$(pwd):/repo:ro" -w /repo "${QA_BASH_IMAGE:-sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d}" bash -c '\''shellcheck -x "$@"; rc=$?; sh_files=(); for f in "$@"; do case "$f" in *.sh) sh_files+=("$f") ;; esac; done; [ "${#sh_files[@]}" -eq 0 ] || shfmt -i 2 -ci -d "${sh_files[@]}"; exit $((rc | $?))'\'' _ "${files[@]}"' _ {staged_files}
 
     repo-python-lint:
@@ -26,8 +26,8 @@ commit-msg:
 pre-push:
   parallel: false
   commands:
-    trivy-iac-scan:
-      run: ./scripts/auditar-infra.sh
+    iac-static-guard:
+      run: ./scripts/auditar-infra.sh --static-only
 
     qa-lint-gate:
       run: make qa-lint

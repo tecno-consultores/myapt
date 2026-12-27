@@ -104,11 +104,44 @@ def test_req014_install_no_auto_update_and_optin_update_clean(tmp_path: Path) ->
     assert not any("update" in c for c in calls)
     assert any("--no-download" in c for c in calls)
 
-    # Dry-run and download-only modes
-    dry = op_install(InstallRequest(("curl",), dry_run=True), cfg, env=env)
+    # Dry-run writes 0 log files and download-only with apt-native runs apt-get --download-only
+    dry_log_dir = tmp_path / "dry-logs"
+    dry_env = _make_ops_env(
+        tmp_path / "dry",
+        [],
+        {"-s install": "Inst curl (8.5 Ubuntu:24.04/noble [amd64])\n"},
+    )
+    dry_env = OpsEnv(
+        runner_env=RunnerEnv(
+            runner=dry_env.runner_env.runner,
+            which=lambda _c: None,
+            reboot_required_path=tmp_path / "no-reboot",
+            log_dir_override=dry_log_dir,
+        ),
+        download_env=dry_env.download_env,
+    )
+    dry = op_install(InstallRequest(("curl",), dry_run=True), cfg, env=dry_env)
     assert dry["dry_run"] is True
+    assert not dry_log_dir.exists()
+
     dl_only = op_install(InstallRequest(("curl",), download_only=True), cfg, env=env)
     assert dl_only["download_only"] is True
+
+    native_calls: list[tuple[str, ...]] = []
+    native_env = _make_ops_env(
+        tmp_path / "native-dl",
+        native_calls,
+        {
+            "-s install": "Inst curl (8.5 Ubuntu:24.04/noble [amd64])\n",
+            "--print-uris": "'http://127.0.0.1/curl.deb' curl.deb 16 MD5SUM:deadbeef\n",
+        },
+    )
+    dl_native = op_install(
+        InstallRequest(("curl",), download_only=True), cfg, env=native_env
+    )
+    assert dl_native["download_only"] is True
+    assert dl_native["download_engine"] == "apt-native"
+    assert any("--download-only" in c for c in native_calls)
 
     # Opt-in --update --clean invokes update AND frees cached .deb bytes
     calls.clear()
@@ -134,6 +167,9 @@ def test_req014_upgrade_remove_autoremove_clean_fix_and_cli(
         calls,
         {
             "-s upgrade": "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n",
+            "-s install --only-upgrade": (
+                "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+            ),
             "-s full-upgrade": "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n",
             "-s remove": "Remv old-pkg [1.0]\n",
             "-s purge": "Purg old-pkg [1.0]\n",
@@ -153,6 +189,34 @@ def test_req014_upgrade_remove_autoremove_clean_fix_and_cli(
     upg = op_upgrade(UpgradeRequest(security_only=True), cfg, env=env)
     assert upg["upgraded"] == 1
     assert op_upgrade(UpgradeRequest(full=True), cfg, env=env)["upgraded"] == 1
+
+    # E-02: Non-security removal in full `-s upgrade` must NOT block `--security-only`
+    sec_env = _make_ops_env(
+        tmp_path / "sec-only",
+        [],
+        {
+            "-s upgrade": (
+                "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+                "Remv unrelated-nonsec [1.0]\n"
+            ),
+            "-s install --only-upgrade": (
+                "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+            ),
+            "--print-uris": "",
+        },
+    )
+    assert (
+        op_upgrade(UpgradeRequest(security_only=True), cfg, env=sec_env)["upgraded"]
+        == 1
+    )
+    assert (
+        op_upgrade(
+            UpgradeRequest(security_only=True),
+            cfg,
+            env=_make_ops_env(tmp_path / "nosec", [], {"-s upgrade": ""}),
+        )["upgraded"]
+        == 0
+    )
 
     # No-op upgrade when 0 packages upgradable
     empty_env = _make_ops_env(tmp_path / "empty", [], {"-s upgrade": ""})
@@ -182,6 +246,26 @@ def test_req014_upgrade_remove_autoremove_clean_fix_and_cli(
     assert op_fix(cfg, dry_run=True, env=env)["dry_run"] is True
     assert op_fix(cfg, env=env)["fixed"] is True
 
+    # op_fix blocks unexpected removals and protected packages (H-03)
+    fix_rm_env = _make_ops_env(
+        tmp_path / "fix-guard", [], {"-s -f install": "Remv openssh-server [1:9.6]\n"}
+    )
+    with pytest.raises(MyAptError) as exc_fix_prot:
+        op_fix(cfg, env=fix_rm_env)
+    assert exc_fix_prot.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_fix_prot.value.data["guardrail"] == "protected_packages"
+
+    from myapt.models import FixRequest
+
+    assert (
+        op_fix(
+            cfg,
+            request=FixRequest(allow_removals=True, allow_protected=True),
+            env=fix_rm_env,
+        )["fixed"]
+        is True
+    )
+
     # Unexpected removal guardrail blocks install before download
     rm_env = _make_ops_env(
         tmp_path / "guard", [], {"-s install": "Inst new (1.0)\nRemv victim [1.0]\n"}
@@ -190,17 +274,24 @@ def test_req014_upgrade_remove_autoremove_clean_fix_and_cli(
         op_install(InstallRequest(("new",)), cfg, env=rm_env)
     assert exc_rm.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
 
-    # CLI dispatch wiring for lifecycle ops under root
+    # Hermetic CLI dispatch wiring for lifecycle ops under root (with explicit root-exempt dry-run or config)
+    hg_cfg = tmp_path / "hermetic.toml"
+    hg_cfg.write_text(
+        f'[hostgrid]\nrespect_governance = false\nagent_config_path = "{tmp_path / "no-hg.json"}"\n',
+        encoding="utf-8",
+    )
+    hg_cfg.chmod(0o644)
     monkeypatch.setattr("myapt.cli.OpsEnv", lambda: env)
+    monkeypatch.setattr("myapt.config._check_root_owner_and_group", lambda *_a: None)
     monkeypatch.setattr("os.geteuid", lambda: 0)
     for argv in (
-        ["update", "--json"],
-        ["install", "curl", "--dry-run", "--json"],
-        ["upgrade", "--dry-run", "--json"],
-        ["remove", "old-pkg", "--yes", "--dry-run", "--json"],
-        ["autoremove", "--yes", "--dry-run", "--json"],
-        ["clean", "--dry-run", "--json"],
-        ["fix", "--dry-run", "--json"],
+        ["--config", str(hg_cfg), "update", "--json"],
+        ["--config", str(hg_cfg), "install", "curl", "--dry-run", "--json"],
+        ["--config", str(hg_cfg), "upgrade", "--dry-run", "--json"],
+        ["--config", str(hg_cfg), "remove", "old-pkg", "--yes", "--dry-run", "--json"],
+        ["--config", str(hg_cfg), "autoremove", "--yes", "--dry-run", "--json"],
+        ["--config", str(hg_cfg), "clean", "--dry-run", "--json"],
+        ["--config", str(hg_cfg), "fix", "--dry-run", "--json"],
     ):
         rc = main(argv, env={})
         assert rc == 0

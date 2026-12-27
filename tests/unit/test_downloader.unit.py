@@ -201,18 +201,30 @@ def test_req006_req008_parallel_download_cache_skip_and_staging_cleanup(
     assert not list(env.cache_dir.glob(".myapt-staging-*"))
     assert report.to_dict()["download_engine"] == "stdlib"
 
-    # Second run skips 100% from cache
-    with _deb_mirror_server({}) as base:
-        cached_items = [
-            DownloadItem(
-                f"{base}/a_1.0_all.deb",
-                "a_1.0_all.deb",
-                len(pkg1),
-                "SHA256",
-                _sha256(pkg1),
-            ),
-        ]
-        report2 = fetch_all(cached_items, cfg, env=env)
+    # Second run skips 100% from cache with ZERO DNS calls (E-34)
+    def fail_dns(_h: str, _p: int) -> list[str]:
+        raise AssertionError("DNS should not be queried for 100% cached items")
+
+    env_offline = DownloadEnv(
+        cache_dir=env.cache_dir,
+        auth_conf_file=env.auth_conf_file,
+        auth_conf_dir=env.auth_conf_dir,
+        apt_conf_file=env.apt_conf_file,
+        apt_conf_dir=env.apt_conf_dir,
+        allow_loopback=True,
+        resolver=fail_dns,
+        sleep_fn=lambda _s: None,
+    )
+    cached_items = [
+        DownloadItem(
+            "http://offline.example.test/a_1.0_all.deb",
+            "a_1.0_all.deb",
+            len(pkg1),
+            "SHA256",
+            _sha256(pkg1),
+        ),
+    ]
+    report2 = fetch_all(cached_items, cfg, env=env_offline)
     assert report2.downloaded_count == 0
     assert report2.cached_count == 1
 
@@ -398,28 +410,45 @@ def test_req008_integrity_mismatch_and_path_traversal_abort_exit4(
 def test_req006_req009_apt_native_fallback_and_proxy_detection(tmp_path: Path) -> None:
     """REQ-006 / REQ-009: auth.conf.d, non-HTTP(S), or missing SHA256 trigger apt-native; proxy sets split=1."""
     env = _dl_env(tmp_path)
+    # E-03 & E-04: Commented proxies ignored, nested syntax & last-wins honored, auth.conf normalized
     env.auth_conf_file.write_text(
-        "machine authfile.example.com login a password dummy-pass-123456\n",
+        "# comment\nmachine https://authfile.example.com:8443/debian login a password dummy-pass-123456\n",
         encoding="utf-8",
     )
     env.auth_conf_dir.mkdir(parents=True)
     (env.auth_conf_dir / "private.conf").write_text(
-        "machine private.repo.example.com login u password dummy-pass-123456\n",
+        "machine private.repo.example.com/ubuntu login u password dummy-pass-123456\n",
+        encoding="utf-8",
+    )
+    (env.auth_conf_dir / "ignored.txt").write_text(
+        "machine ignored.example.com login u password dummy\n",
         encoding="utf-8",
     )
     env.apt_conf_file.write_text(
+        '// Acquire::http::Proxy "http://commented.invalid:3142";\n'
+        '# Acquire::http::Proxy "http://hash-commented.invalid:3142";\n'
         'Acquire::http::Proxy "DIRECT";\nAcquire::https::Proxy "false";\n',
         encoding="utf-8",
     )
     env.apt_conf_dir.mkdir(parents=True)
+    (env.apt_conf_dir / "01proxy.dpkg-old").write_text(
+        'Acquire::http::Proxy "http://stale.invalid:3142";\n',
+        encoding="utf-8",
+    )
     (env.apt_conf_dir / "01proxy").write_text(
-        'Acquire::http::Proxy "http://10.0.0.5:3142";\n',
+        'Acquire {\n  http {\n    Proxy "http://10.0.0.5:3142";\n  };\n};\n',
         encoding="utf-8",
     )
     auth_hosts = detect_auth_conf_hosts(env)
     assert "private.repo.example.com" in auth_hosts
     assert "authfile.example.com" in auth_hosts
+    assert "ignored.example.com" not in auth_hosts
     assert detect_active_proxy(MyAptConfig(), env) == "http://10.0.0.5:3142"
+    (env.apt_conf_dir / "99override").write_text(
+        'Acquire::http::Proxy "DIRECT";\n', encoding="utf-8"
+    )
+    assert detect_active_proxy(MyAptConfig(), env) == ""
+    (env.apt_conf_dir / "99override").unlink()
     assert (
         detect_active_proxy(
             MyAptConfig(download=DownloadConfig(proxy="http://192.168.1.2:3142")), env
@@ -432,6 +461,53 @@ def test_req006_req009_apt_native_fallback_and_proxy_detection(tmp_path: Path) -
         'Acquire::http::Proxy "http://10.0.0.5:3142";\n',
         encoding="utf-8",
     )
+
+    # CON-02: require_https=True rejects http:// in fetch_all with exit 4
+    env_https = _dl_env(tmp_path / "req-https")
+    with pytest.raises(MyAptError) as exc_https:
+        fetch_all(
+            [DownloadItem("http://127.0.0.1:9/a.deb", "a.deb", 10, "SHA256", "a" * 64)],
+            MyAptConfig(download=DownloadConfig(require_https=True, retries=0)),
+            env=env_https,
+        )
+    assert exc_https.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # E-18: Oversized streaming response aborts immediately with exit 4
+    oversized = b"X" * 4096
+    with _deb_mirror_server({"over.deb": oversized}) as base:
+        with pytest.raises(MyAptError) as exc_over:
+            fetch_all(
+                [
+                    DownloadItem(
+                        f"{base}/over.deb",
+                        "over.deb",
+                        100,
+                        "SHA256",
+                        _sha256(b"X" * 100),
+                    )
+                ],
+                MyAptConfig(download=DownloadConfig(retries=0)),
+                env=_dl_env(tmp_path / "over"),
+            )
+        assert exc_over.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "exceeded expected size" in exc_over.value.message.lower()
+
+    # E-29: Local disk write error raises GENERIC_ERROR (exit 1), NOT exit 4
+    from myapt._http_fetch import HttpRequestOptions, stream_to_file
+    from myapt.net_guard import NetPolicy
+
+    with _deb_mirror_server({"ok.deb": b"abc"}) as base:
+        ro_dest = tmp_path / "no-such-dir" / "ok.deb"
+        with pytest.raises(MyAptError) as exc_disk:
+            stream_to_file(
+                f"{base}/ok.deb",
+                ro_dest,
+                HttpRequestOptions(
+                    policy=NetPolicy(require_https=False, allow_loopback=True),
+                    retries=0,
+                ),
+            )
+        assert exc_disk.value.exit_code == ExitCode.GENERIC_ERROR
 
     assert (
         check_apt_native_fallback(
@@ -487,3 +563,65 @@ def test_req006_req009_apt_native_fallback_and_proxy_detection(tmp_path: Path) -
     with pytest.raises(MyAptError) as exc_conn:
         fetch_all([dead], MyAptConfig(download=DownloadConfig(retries=1)), env=env_err)
     assert exc_conn.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+
+def test_req006_req007_http_fetch_retry_after_range_degrade_and_symlink_cache(
+    tmp_path: Path,
+) -> None:
+    """Cover 429 Retry-After, fetch_bytes size cap, Range later-chunk degrade, and symlink cache."""
+    from myapt._http_fetch import (
+        HttpRequestOptions,
+        _backoff_delay,
+        _check_deadline,
+        fetch_bytes,
+        probe_range_support,
+        with_max_bytes,
+    )
+    from myapt.downloader import _content_range_matches
+    from myapt.net_guard import NetPolicy
+
+    assert _backoff_delay(0, "3") == 3.0
+    assert _backoff_delay(0, "999") == 10.0
+    assert _backoff_delay(0, "not-a-number") == 0.5
+    assert _backoff_delay(0, "-5") == 0.5
+    with pytest.raises(TimeoutError):
+        _check_deadline(0.0, 1)
+
+    assert _content_range_matches({}, (0, 9), 10) is True
+    assert _content_range_matches({"content-range": "bytes 0-9/10"}, (0, 9), 10) is True
+    assert (
+        _content_range_matches({"content-range": "bytes 0-4/10"}, (0, 9), 10) is False
+    )
+
+    # fetch_bytes max_bytes limit aborts with exit 4; probe_range_support returns False on error
+    with _deb_mirror_server({"big.txt": b"A" * 512}) as base:
+        opts = HttpRequestOptions(
+            policy=NetPolicy(require_https=False, allow_loopback=True),
+            retries=0,
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(MyAptError) as exc_cap:
+            fetch_bytes(f"{base}/big.txt", with_max_bytes(opts, 128))
+        assert exc_cap.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert probe_range_support("http://127.0.0.1:1/x", 10, opts) is False
+
+    # Symlink in cache directory is NOT accepted as valid cache hit
+    blob = b"real-deb-data" * 50
+    env_sym = _dl_env(tmp_path / "sym")
+    env_sym.cache_dir.mkdir(parents=True)
+    real_outside = tmp_path / "outside.deb"
+    real_outside.write_bytes(blob)
+    (env_sym.cache_dir / "sym.deb").symlink_to(real_outside)
+    with _deb_mirror_server({"sym.deb": blob}) as base:
+        rep = fetch_all(
+            [
+                DownloadItem(
+                    f"{base}/sym.deb", "sym.deb", len(blob), "SHA256", _sha256(blob)
+                )
+            ],
+            MyAptConfig(download=DownloadConfig(retries=0)),
+            env=env_sym,
+        )
+    assert rep.downloaded_count == 1
+    assert rep.cached_count == 0
+    assert not (env_sym.cache_dir / "sym.deb").is_symlink()

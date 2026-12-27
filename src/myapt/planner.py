@@ -7,9 +7,13 @@ from __future__ import annotations
 import re
 import subprocess  # nosec B404
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from myapt.apt_runner import build_apt_base_args, build_noninteractive_env
+from myapt.apt_runner import (
+    build_apt_base_args,
+    build_noninteractive_env,
+    default_subprocess_runner,
+)
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import AptCommandSpec, DownloadItem, MyAptConfig, PlanResult
 from myapt.safety import validate_package_specs
@@ -20,7 +24,7 @@ VALID_PLAN_OPERATIONS: frozenset[str] = frozenset(
 _INST_RE = re.compile(r"^Inst\s+(\S+)\s+(?:\[([^\]]+)\]\s+)?\(([^)]*)\)")
 _REMV_RE = re.compile(r"^(?:Remv|Purg)\s+(\S+)\b")
 _NEED_RE = re.compile(
-    r"Need to get\s+(?:[0-9.,]+\s+[A-Za-z]+/)?([0-9.,]+)\s*([A-Za-z]+)\s+of archives",
+    r"Need to get\s+([0-9.,]+)\s*([A-Za-z]+)(?:/[0-9.,]+\s*[A-Za-z]+)?\s+of archives",
     re.IGNORECASE,
 )
 _DISK_USED_RE = re.compile(
@@ -38,6 +42,16 @@ _CONFLICT_PREFIXES: tuple[str, ...] = (
     "Depends:",
     "Conflicts:",
     "Breaks:",
+)
+_CONFLICT_TOKENS: tuple[str, ...] = (
+    ": Depends:",
+    ": PreDepends:",
+    ": Conflicts:",
+    ": Breaks:",
+)
+_KEPT_BACK_HEADERS: tuple[str, ...] = (
+    "The following packages have been kept back:",
+    "The following upgrades have been deferred due to phasing:",
 )
 _UNIT_MULTIPLIERS: dict[str, int] = {
     "b": 1,
@@ -59,6 +73,8 @@ class PlanRequest:
     operation: str
     packages: tuple[str, ...] = ()
     security_only: bool = False
+    full: bool = False
+    no_recommends: bool = False
 
 
 __all__ = [
@@ -74,6 +90,18 @@ __all__ = [
 ]
 
 
+def _operation_verb(request: PlanRequest) -> str:
+    if request.operation == "upgrade" and request.full:
+        return "full-upgrade"
+    return request.operation
+
+
+def _wants_no_recommends(request: PlanRequest, config: MyAptConfig) -> bool:
+    return request.operation == "install" and (
+        request.no_recommends or config.defaults.no_recommends
+    )
+
+
 def build_simulation_cmd(
     request: PlanRequest,
     config: MyAptConfig,
@@ -86,8 +114,8 @@ def build_simulation_cmd(
             hints=("Use one of: install, upgrade, remove, purge.",),
         )
     validated = _validate_plan_packages(request)
-    args = [*build_apt_base_args(config), "-s", request.operation]
-    if request.operation == "install" and config.defaults.no_recommends:
+    args = [*build_apt_base_args(config), "-s", _operation_verb(request)]
+    if _wants_no_recommends(request, config):
         args.append("--no-install-recommends")
     if validated:
         args.extend(["--", *validated])
@@ -136,14 +164,14 @@ def _parse_kept_back(lines: Sequence[str]) -> tuple[str, ...]:
     kept: list[str] = []
     in_block = False
     for line in lines:
-        if line.startswith("The following packages have been kept back:"):
+        if line.startswith(_KEPT_BACK_HEADERS):
             in_block = True
             continue
         if in_block and line.startswith((" ", "\t")):
             kept.extend(line.split())
             continue
         in_block = False
-    return tuple(kept)
+    return tuple(dict.fromkeys(kept))
 
 
 def _parse_sizes(text: str) -> tuple[int, int]:
@@ -164,13 +192,17 @@ def _parse_sizes(text: str) -> tuple[int, int]:
     return download_bytes, 0
 
 
+def _is_conflict_line(line: str) -> bool:
+    if line.startswith(_CONFLICT_PREFIXES):
+        return True
+    return any(tok in line for tok in _CONFLICT_TOKENS)
+
+
 def _extract_conflicts(stdout: str, stderr: str) -> tuple[str, ...]:
     combined = f"{stdout}\n{stderr}".splitlines()
-    hits: list[str] = []
-    for raw in combined:
-        line = raw.strip()
-        if line and line.startswith(_CONFLICT_PREFIXES):
-            hits.append(line)
+    hits = [
+        line for raw in combined if (line := raw.strip()) and _is_conflict_line(line)
+    ]
     return tuple(hits[:12])
 
 
@@ -264,28 +296,49 @@ def _split_digest(raw: str) -> tuple[str, str]:
     return algo.strip().upper(), digest.strip().lower()
 
 
-def _default_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603  # nosec B603
-        list(spec.args),
-        capture_output=True,
-        text=True,
-        timeout=spec.timeout_sec,
-        env=spec.env,
-        check=False,
+def _build_uri_probe_spec(spec: AptCommandSpec) -> AptCommandSpec:
+    tail = [arg for arg in spec.args[1:] if arg != "-s"]
+    args = (
+        spec.args[0],
+        "-o",
+        "Debug::NoLocking=true",
+        "--print-uris",
+        "-qq",
+        *tail,
     )
+    return AptCommandSpec(args=args, timeout_sec=spec.timeout_sec, env=spec.env)
 
 
-def simulate_plan(
-    request: PlanRequest,
-    config: MyAptConfig,
-    *,
-    runner: CommandRunner | None = None,
-) -> PlanResult:
-    """Execute read-only `apt-get -s` simulation and return parsed `PlanResult`."""
-    spec = build_simulation_cmd(request, config)
-    exec_fn = _default_runner if runner is None else runner
+def _probe_download_bytes(
+    spec: AptCommandSpec,
+    exec_fn: CommandRunner,
+) -> int:
     try:
-        proc = exec_fn(spec)
+        proc = exec_fn(_build_uri_probe_spec(spec))
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return 0
+    if proc.returncode != 0:
+        return 0
+    return sum(item.size for item in parse_print_uris(proc.stdout))
+
+
+def _enrich_plan_download_bytes(
+    result: PlanResult,
+    spec: AptCommandSpec,
+    exec_fn: CommandRunner,
+) -> PlanResult:
+    if result.download_bytes > 0 or not (result.to_install or result.to_upgrade):
+        return result
+    probed = _probe_download_bytes(spec, exec_fn)
+    return replace(result, download_bytes=probed) if probed > 0 else result
+
+
+def _run_simulation_process(
+    spec: AptCommandSpec,
+    exec_fn: CommandRunner,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return exec_fn(spec)
     except FileNotFoundError as exc:
         raise MyAptError(
             ExitCode.GENERIC_ERROR,
@@ -298,6 +351,23 @@ def simulate_plan(
             f"APT simulation timed out after {spec.timeout_sec}s.",
             hints=("Check active locks with 'myapt doctor --json'.",),
         ) from exc
+    except OSError as exc:
+        raise MyAptError(
+            ExitCode.GENERIC_ERROR,
+            f"APT simulation failed to launch: {exc}",
+        ) from exc
+
+
+def simulate_plan(
+    request: PlanRequest,
+    config: MyAptConfig,
+    *,
+    runner: CommandRunner | None = None,
+) -> PlanResult:
+    """Execute read-only `apt-get -s` simulation and return parsed `PlanResult`."""
+    spec = build_simulation_cmd(request, config)
+    exec_fn = default_subprocess_runner if runner is None else runner
+    proc = _run_simulation_process(spec, exec_fn)
     result = parse_simulation_output(
         request,
         proc.stdout,
@@ -311,4 +381,4 @@ def simulate_plan(
             data=result.to_dict(),
             hints=("Inspect 'conflicts' or run 'myapt doctor --json'.",),
         )
-    return result
+    return _enrich_plan_download_bytes(result, spec, exec_fn)

@@ -7,7 +7,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess  # nosec B404
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,30 +29,56 @@ SubprocessRunner = Callable[[AptCommandSpec], subprocess.CompletedProcess[str]]
 
 _DIAG_RE = re.compile(
     r"^(?:E:|dpkg: error|.*post-installation script|.*postinst|"
-    r".*Unmet dependencies|.*Could not get lock|.*Unable to acquire|"
+    r".*Unmet dependencies|.*Unable to acquire|"
     r".*No space left on device|.*NO_PUBKEY|.*Hash Sum mismatch|"
     r".*Unable to locate package|.*Sub-process /usr/bin/dpkg)",
     re.IGNORECASE,
 )
 _LOCK_ERR_RE = re.compile(
-    r"Could not get lock|Unable to acquire the dpkg|Unable to lock directory",
+    r"(?m)^(?:E:\s*(?:Could not get lock|Unable to acquire the dpkg|Unable to lock directory)"
+    r"|dpkg:\s*error:.*(?:status database is locked|frontend lock was locked))",
     re.IGNORECASE,
 )
+_OWN_LOG_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[a-z0-9_-]+-\d+-\d+\.log\Z")
 _NEEDRESTART_SVC_RE = re.compile(r"^NEEDRESTART-SVC:\s*(\S+)")
 _SAFE_LABEL_RE = re.compile(r"[^a-z0-9_-]+")
 _LOG_COUNTER = 0
+_LOG_COUNTER_LOCK = threading.Lock()
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        proc.terminate()
+    try:
+        return proc.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        return proc.communicate()
 
 
 def default_subprocess_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
-    """Run an APT/dpkg command with shell=False, bounded timeout, and captured output."""
-    return subprocess.run(  # noqa: S603  # nosec B603
+    """Run an APT/dpkg command with shell=False, session isolation, and graceful timeout."""
+    proc = subprocess.Popen(  # noqa: S603  # nosec B603
         list(spec.args),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=spec.timeout_sec,
         env=spec.env,
-        check=False,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = proc.communicate(timeout=spec.timeout_sec)
+    except subprocess.TimeoutExpired as exc:
+        out, err = _terminate_process_group(proc)
+        raise subprocess.TimeoutExpired(
+            list(spec.args), spec.timeout_sec, output=out, stderr=err
+        ) from exc
+    return subprocess.CompletedProcess(list(spec.args), proc.returncode, stdout, stderr)
 
 
 @dataclass(frozen=True)
@@ -60,6 +88,7 @@ class AptExecCall:
     args: tuple[str, ...]
     label: str
     timeout_sec: int
+    write_log: bool = True
 
 
 @dataclass(frozen=True)
@@ -116,12 +145,23 @@ def _truncate_log_bytes(text: str, max_bytes: int) -> bytes:
 
 def _prune_old_logs(log_dir: Path, max_files: int) -> None:
     logs = sorted(
-        (p for p in log_dir.iterdir() if p.is_file() and p.suffix == ".log"),
+        (
+            p
+            for p in log_dir.iterdir()
+            if p.is_file() and _OWN_LOG_NAME_RE.fullmatch(p.name)
+        ),
         key=lambda p: (p.stat().st_mtime_ns, p.name),
     )
     excess = len(logs) - max_files
     for old_path in logs[: max(0, excess)]:
         old_path.unlink(missing_ok=True)
+
+
+def _next_log_seq() -> int:
+    global _LOG_COUNTER
+    with _LOG_COUNTER_LOCK:
+        _LOG_COUNTER += 1
+        return _LOG_COUNTER
 
 
 def write_rotated_log(
@@ -132,12 +172,11 @@ def write_rotated_log(
     log_dir_override: Path | None = None,
 ) -> str:
     """Write credential-redacted `0640` log file and enforce count/size rotation."""
-    global _LOG_COUNTER
-    _LOG_COUNTER += 1
+    seq = _next_log_seq()
     log_dir = Path(log_cfg.dir) if log_dir_override is None else log_dir_override
     safe_label = _SAFE_LABEL_RE.sub("-", label.lower()).strip("-") or "run"
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    log_path = log_dir / f"{stamp}-{safe_label}-{os.getpid()}-{_LOG_COUNTER}.log"
+    log_path = log_dir / f"{stamp}-{safe_label}-{os.getpid()}-{seq}.log"
     redacted = redact_secrets(content)
     payload = _truncate_log_bytes(redacted, log_cfg.max_file_bytes)
     try:
@@ -282,6 +321,41 @@ def _check_lock_failure(
     raise build_lock_timeout_error(active_locks, config.defaults.lock_timeout_sec)
 
 
+def _decode_partial(raw: str | bytes | None) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return raw or ""
+
+
+def _handle_timeout_exc(
+    exc: subprocess.TimeoutExpired,
+    call: AptExecCall,
+    config: MyAptConfig,
+    active: RunnerEnv,
+) -> MyAptError:
+    partial_out = _decode_partial(exc.stdout)
+    partial_err = _decode_partial(exc.stderr)
+    err_note = f"{partial_err}\nTimed out after {call.timeout_sec}s".strip()
+    log_text = _format_log_content(call.args, 124, partial_out, err_note)
+    log_path = ""
+    if call.write_log:
+        log_path = write_rotated_log(
+            call.label,
+            log_text,
+            config.logging,
+            log_dir_override=active.log_dir_override,
+        )
+    active_locks = inspect_active_locks(active.lock_paths, proc_root=active.proc_root)
+    if active_locks:
+        return build_lock_timeout_error(active_locks, call.timeout_sec)
+    return MyAptError(
+        ExitCode.GENERIC_ERROR,
+        f"Command '{call.label}' timed out after {call.timeout_sec}s.",
+        data={"stage": call.label, "log_path": log_path, "timed_out": True},
+        hints=("Check active locks with 'myapt doctor --json'.",),
+    )
+
+
 def execute_apt(
     call: AptExecCall,
     config: MyAptConfig,
@@ -304,9 +378,12 @@ def execute_apt(
             f"Required binary '{call.args[0]}' was not found in PATH.",
         ) from exc
     except subprocess.TimeoutExpired as exc:
-        elapsed = int((time.monotonic() - started) * 1000)
+        raise _handle_timeout_exc(exc, call, config, active) from exc
+    elapsed = int((time.monotonic() - started) * 1000)
+    log_path = ""
+    if call.write_log:
         log_text = _format_log_content(
-            call.args, 124, "", f"Timed out after {call.timeout_sec}s"
+            call.args, proc.returncode, proc.stdout, proc.stderr
         )
         log_path = write_rotated_log(
             call.label,
@@ -314,17 +391,6 @@ def execute_apt(
             config.logging,
             log_dir_override=active.log_dir_override,
         )
-        raise MyAptError(
-            ExitCode.GENERIC_ERROR,
-            f"Command '{call.label}' timed out after {call.timeout_sec}s.",
-            data={"stage": call.label, "log_path": log_path, "duration_ms": elapsed},
-            hints=("Check active locks with 'myapt doctor --json'.",),
-        ) from exc
-    elapsed = int((time.monotonic() - started) * 1000)
-    log_text = _format_log_content(call.args, proc.returncode, proc.stdout, proc.stderr)
-    log_path = write_rotated_log(
-        call.label, log_text, config.logging, log_dir_override=active.log_dir_override
-    )
     return AptRunOutcome(
         returncode=proc.returncode,
         stdout=proc.stdout,

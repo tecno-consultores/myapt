@@ -3,7 +3,7 @@ set -e
 
 case "$1" in
     configure)
-        if [ -d /var/log/myapt ]; then
+        if [ -z "$2" ] && [ -d /var/log/myapt ]; then
             chmod 0750 /var/log/myapt
         fi
         ;;

@@ -188,6 +188,7 @@ class SafetyContext:
     assume_yes: bool = False
     is_tty: bool = False
     euid: int | None = None
+    target_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -372,5 +373,14 @@ class AutoremoveRequest:
     """Parameters for `myapt autoremove`."""
 
     purge: bool = False
+    allow_protected: bool = False
+    dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class FixRequest:
+    """Parameters for `myapt fix`."""
+
+    allow_removals: bool = False
     allow_protected: bool = False
     dry_run: bool = False

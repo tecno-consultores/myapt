@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
-"""CLI parser, Dual-UX dispatcher, and Wave-1 guardrail orchestration."""
+"""CLI Dual-UX dispatcher and hardened guardrail orchestration."""
 
 from __future__ import annotations
 
@@ -8,21 +8,24 @@ import argparse
 import os
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
-from myapt import __version__
+from myapt._cli_parser import build_parser
 from myapt.agent_init import run_agent_init
 from myapt.config import (
     DEFAULT_SYSTEM_CONFIG,
     default_config,
     load_config,
+    resolve_explicit_config_path,
     write_default_config,
 )
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import (
     AutoremoveRequest,
     CommandEnvelope,
+    FixRequest,
     GlobalOptions,
     InstallRequest,
     MyAptConfig,
@@ -58,254 +61,33 @@ from myapt.views import (
     view_search,
 )
 
+__all__ = ["build_parser", "main"]
 
-class _MyAptArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser converting usage errors into structured ExitCode.USAGE_ERROR."""
-
-    def error(self, message: str) -> NoReturn:
-        raise MyAptError(
-            ExitCode.USAGE_ERROR,
-            message,
-            hints=("Run 'myapt --help' or 'myapt capabilities --json' for usage.",),
-        )
-
-
-def _build_global_parent() -> argparse.ArgumentParser:
-    parent = argparse.ArgumentParser(add_help=False)
-    common = parent.add_argument_group("Common options")
-    common.add_argument(
+_MAX_BYTES_MIN = 256
+_MAX_BYTES_MAX = 1048576
+_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
         "--config",
-        dest="config_path",
-        default=argparse.SUPPRESS,
-        help="Path to TOML configuration file.",
-    )
-    common.add_argument(
-        "--no-color",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Disable colored output (also honors NO_COLOR).",
-    )
-    ai_grp = parent.add_argument_group("AI / Automation options")
-    ai_grp.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Emit minified JSON envelope (also honors MYAPT_JSON=1).",
-    )
-    ai_grp.add_argument(
-        "--pretty",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Pretty-print JSON output and include empty errors/hints.",
-    )
-    ai_grp.add_argument(
-        "--quiet-ok",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Emit compact <= 512B JSON summary on success.",
-    )
-    ai_grp.add_argument(
         "--max-bytes",
-        type=int,
-        default=argparse.SUPPRESS,
-        help="Maximum JSON payload size in bytes (default: 4096).",
-    )
-    ai_grp.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Simulate without mutating disk or APT state.",
-    )
-    return parent
-
-
-def _add_readonly_subcommands(
-    subparsers: Any,
-    parent: argparse.ArgumentParser,
-) -> None:
-    p_cap = subparsers.add_parser(
-        "capabilities",
-        parents=[parent],
-        help="Show machine-readable CLI capabilities and active policies.",
-    )
-    p_cap.add_argument("--command", dest="command_prefix", default=None)
-    subparsers.add_parser(
-        "context",
-        parents=[parent],
-        help="Show single-call bounded APT/host snapshot (<= 4 KB).",
-    )
-    subparsers.add_parser(
-        "doctor",
-        parents=[parent],
-        help="Run read-only APT, dpkg, zstd, keyring, lock, and HostGrid checks.",
-    )
-    p_plan = subparsers.add_parser(
-        "plan",
-        parents=[parent],
-        help="Simulate an APT operation strictly read-only.",
-    )
-    p_plan.add_argument("operation", choices=("install", "upgrade", "remove", "purge"))
-    p_plan.add_argument("packages", nargs="*")
-    p_plan.add_argument("--security-only", action="store_true")
-    p_search = subparsers.add_parser(
-        "search",
-        parents=[parent],
-        help="Search APT packages with compact bounded output.",
-    )
-    p_search.add_argument("query")
-    p_search.add_argument("--limit", type=int, default=20)
-    p_search.add_argument("--installed-only", action="store_true")
-    p_policy = subparsers.add_parser(
-        "policy",
-        parents=[parent],
-        help="Show installed vs candidate versions and origins.",
-    )
-    p_policy.add_argument("packages", nargs="+")
-    _add_list_subcommand(subparsers, parent)
-
-
-def _add_list_subcommand(subparsers: Any, parent: argparse.ArgumentParser) -> None:
-    p_list = subparsers.add_parser(
-        "list",
-        parents=[parent],
-        help="List packages filtered by state.",
-    )
-    group = p_list.add_mutually_exclusive_group()
-    group.add_argument("--upgradable", action="store_true")
-    group.add_argument("--installed", action="store_true")
-    group.add_argument("--manual", action="store_true")
-    group.add_argument("--security", action="store_true")
-    p_list.add_argument("--limit", type=int, default=50)
-
-
-def _add_repo_subcommands(subparsers: Any, parent: argparse.ArgumentParser) -> None:
-    p_ppa = subparsers.add_parser(
-        "ppa",
-        parents=[parent],
-        help="Manage third-party Launchpad PPAs natively (DEB822).",
-    )
-    ppa_sub = p_ppa.add_subparsers(dest="ppa_action", required=True)
-    ppa_sub.add_parser("list", parents=[parent], help="List configured Launchpad PPAs.")
-    p_ppa_add = ppa_sub.add_parser("add", parents=[parent], help="Add a Launchpad PPA.")
-    p_ppa_add.add_argument("slug")
-    p_ppa_add.add_argument("--suite", default=None)
-    p_ppa_add.add_argument("--no-update", action="store_true")
-    p_ppa_rm = ppa_sub.add_parser(
-        "remove", parents=[parent], help="Remove a myapt-managed PPA."
-    )
-    p_ppa_rm.add_argument("slug")
-    p_ppa_rm.add_argument("--keep-key", action="store_true")
-
-    p_repo = subparsers.add_parser(
-        "repo",
-        parents=[parent],
-        help="Manage signed HTTPS APT repositories (DEB822).",
-    )
-    repo_sub = p_repo.add_subparsers(dest="repo_action", required=True)
-    repo_sub.add_parser("list", parents=[parent], help="List configured APT sources.")
-    p_repo_add = repo_sub.add_parser("add", parents=[parent], help="Add a signed repo.")
-    p_repo_add.add_argument("name")
-    p_repo_add.add_argument("--uri", required=True)
-    p_repo_add.add_argument("--suite", required=True)
-    p_repo_add.add_argument("--components", required=True)
-    p_repo_add.add_argument("--key-url", default=None)
-    p_repo_add.add_argument("--key-fingerprint", default=None)
-    p_repo_add.add_argument("--key-file", default=None)
-    p_repo_add.add_argument("--arch", default=None)
-    p_repo_add.add_argument("--no-update", action="store_true")
-    p_repo_rm = repo_sub.add_parser(
-        "remove", parents=[parent], help="Remove a myapt-managed repo."
-    )
-    p_repo_rm.add_argument("name")
-    p_repo_rm.add_argument("--keep-key", action="store_true")
-
-
-def _add_lifecycle_subcommands(
-    subparsers: Any,
-    parent: argparse.ArgumentParser,
-) -> None:
-    subparsers.add_parser("update", parents=[parent], help="Refresh APT package lists.")
-    p_inst = subparsers.add_parser(
-        "install", parents=[parent], help="Download in parallel and install packages."
-    )
-    p_inst.add_argument("packages", nargs="+")
-    p_inst.add_argument("--update", action="store_true")
-    p_inst.add_argument("--clean", action="store_true")
-    p_inst.add_argument("--no-recommends", action="store_true")
-    p_inst.add_argument("--download-only", action="store_true")
-    p_inst.add_argument("--allow-removals", action="store_true")
-    p_inst.add_argument("--allow-protected", action="store_true")
-
-    p_upg = subparsers.add_parser(
-        "upgrade", parents=[parent], help="Upgrade installed packages."
-    )
-    p_upg.add_argument("--full", action="store_true")
-    p_upg.add_argument("--security-only", action="store_true")
-    p_upg.add_argument("--allow-removals", action="store_true")
-    p_upg.add_argument("--allow-protected", action="store_true")
-    p_upg.add_argument("--allow-managed-host", action="store_true")
-
-    p_rm = subparsers.add_parser(
-        "remove", parents=[parent], help="Remove installed packages."
-    )
-    p_rm.add_argument("packages", nargs="+")
-    p_rm.add_argument("--purge", action="store_true")
-    p_rm.add_argument("--autoremove", action="store_true")
-    p_rm.add_argument("--yes", action="store_true")
-    p_rm.add_argument("--allow-protected", action="store_true")
-    p_rm.add_argument("--allow-managed-host", action="store_true")
-
-    p_auto = subparsers.add_parser(
-        "autoremove", parents=[parent], help="Remove orphaned dependencies."
-    )
-    p_auto.add_argument("--purge", action="store_true")
-    p_auto.add_argument("--yes", action="store_true")
-    p_auto.add_argument("--allow-protected", action="store_true")
-    p_auto.add_argument("--allow-managed-host", action="store_true")
-
-    p_clean = subparsers.add_parser(
-        "clean", parents=[parent], help="Clean APT package cache."
-    )
-    p_clean.add_argument("--autoclean", action="store_true")
-    subparsers.add_parser("fix", parents=[parent], help="Repair broken dpkg/APT state.")
-    p_init = subparsers.add_parser(
-        "init", parents=[parent], help="Write default /etc/myapt/config.toml."
-    )
-    p_init.add_argument("--force", action="store_true")
-    p_agent = subparsers.add_parser(
-        "agent-init",
-        parents=[parent],
-        help="Emit, check, or write AI agent governance snippet.",
-    )
-    p_agent.add_argument(
+        "--command",
+        "--limit",
+        "--suite",
+        "--uri",
+        "--components",
+        "--key-url",
+        "--key-fingerprint",
+        "--key-file",
+        "--arch",
         "--format",
-        dest="agent_format",
-        choices=("agents-md", "claude", "cursor"),
-        default="agents-md",
-    )
-    p_agent.add_argument("--check", action="store_true")
-    p_agent.add_argument("--write", dest="write_path", default=None)
+        "--write",
+    }
+)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build complete `myapt` CLI parser with Common and AI/Automation groups."""
-    parent = _build_global_parent()
-    parser = _MyAptArgumentParser(
-        prog="myapt",
-        description="Token-efficient parallel APT CLI (pure Python stdlib) for AI agents and Ops-11X.",
-        parents=[parent],
-    )
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"myapt {__version__}",
-    )
-    subparsers = parser.add_subparsers(dest="subcommand")
-    _add_readonly_subcommands(subparsers, parent)
-    _add_repo_subcommands(subparsers, parent)
-    _add_lifecycle_subcommands(subparsers, parent)
-    return parser
+@dataclass
+class _RunState:
+    command: str
+    options: GlobalOptions
 
 
 def _extract_options(
@@ -314,10 +96,10 @@ def _extract_options(
     env: Mapping[str, str],
 ) -> GlobalOptions:
     raw_max = getattr(ns, "max_bytes", config.defaults.max_bytes)
-    if raw_max < 256:
+    if not (_MAX_BYTES_MIN <= raw_max <= _MAX_BYTES_MAX):
         raise MyAptError(
             ExitCode.USAGE_ERROR,
-            f"Invalid --max-bytes value: {raw_max} (minimum is 256).",
+            f"Invalid --max-bytes value: {raw_max} (valid range: {_MAX_BYTES_MIN}..{_MAX_BYTES_MAX}).",
         )
     return GlobalOptions(
         config_path=getattr(ns, "config_path", None),
@@ -330,12 +112,18 @@ def _extract_options(
     )
 
 
+def _is_agent_write_mode(ns: argparse.Namespace) -> bool:
+    return bool(getattr(ns, "write_path", None)) and not bool(
+        getattr(ns, "check", False)
+    )
+
+
 def _canonical_command(ns: argparse.Namespace) -> str:
     sub = str(getattr(ns, "subcommand", "") or "help")
     nested = {"ppa": "ppa_action", "repo": "repo_action"}
     if sub in nested:
         return f"{sub} {getattr(ns, nested[sub], '')}".strip()
-    if sub == "agent-init" and getattr(ns, "write_path", None):
+    if sub == "agent-init" and _is_agent_write_mode(ns):
         return "agent-init --write"
     return sub
 
@@ -378,6 +166,8 @@ def _dispatch_readonly_queries(
             operation=str(ns.operation),
             packages=tuple(ns.packages),
             security_only=bool(ns.security_only),
+            full=bool(ns.full),
+            no_recommends=bool(ns.no_recommends),
         )
         plan = simulate_plan(req, config, runner=probe.runner)
         return CommandEnvelope(cmd, True, ExitCode.OK, plan.to_dict())
@@ -390,9 +180,8 @@ def _dispatch_readonly_queries(
         )
         return CommandEnvelope(cmd, True, ExitCode.OK, data)
     if cmd == "policy":
-        return CommandEnvelope(
-            cmd, True, ExitCode.OK, view_policy(ns.packages, probe=probe)
-        )
+        data = view_policy(ns.packages, limit=int(ns.limit), probe=probe)
+        return CommandEnvelope(cmd, True, ExitCode.OK, data)
     return _dispatch_readonly_lists(ns, probe)
 
 
@@ -431,6 +220,25 @@ def _build_repo_add_request(
     )
 
 
+def _run_post_repo_update(
+    data: dict[str, Any],
+    config: MyAptConfig,
+) -> dict[str, Any]:
+    try:
+        op_update(config, env=OpsEnv())
+    except MyAptError as exc:
+        raise MyAptError(
+            ExitCode.PARTIAL_OR_MISSING,
+            f"Repository added, but 'apt update' failed: {exc.message}",
+            data={**data, "updated": False, "update_error": exc.message},
+            hints=(
+                "Repository files were written; resolve the update error and run 'myapt update --json'.",
+            ),
+        ) from exc
+    data["updated"] = True
+    return data
+
+
 def _dispatch_repo_add_with_update(
     ns: argparse.Namespace,
     config: MyAptConfig,
@@ -447,8 +255,7 @@ def _dispatch_repo_add_with_update(
     else:
         data = add_repo(_build_repo_add_request(ns, options), env=repo_env)
     if not getattr(ns, "no_update", False) and not options.dry_run:
-        op_update(config, env=OpsEnv())
-        data["updated"] = True
+        return _run_post_repo_update(data, config)
     return data
 
 
@@ -483,8 +290,21 @@ def _dispatch_repo_mutations(
     return CommandEnvelope(cmd, True, ExitCode.OK, handler()) if handler else None
 
 
-def _dispatch_init(ns: argparse.Namespace, options: GlobalOptions) -> CommandEnvelope:
-    target = Path(options.config_path or str(DEFAULT_SYSTEM_CONFIG))
+def _resolve_init_target(
+    options: GlobalOptions,
+    env: Mapping[str, str],
+) -> Path:
+    return (
+        resolve_explicit_config_path(options.config_path, env) or DEFAULT_SYSTEM_CONFIG
+    )
+
+
+def _dispatch_init(
+    ns: argparse.Namespace,
+    options: GlobalOptions,
+    env: Mapping[str, str],
+) -> CommandEnvelope:
+    target = _resolve_init_target(options, env)
     if options.dry_run:
         return CommandEnvelope(
             "init", True, ExitCode.OK, {"path": str(target), "dry_run": True}
@@ -555,7 +375,15 @@ def _dispatch_lifecycle(
             dry_run=options.dry_run,
             env=ops_env,
         ),
-        "fix": lambda: op_fix(config, dry_run=options.dry_run, env=ops_env),
+        "fix": lambda: op_fix(
+            config,
+            request=FixRequest(
+                allow_removals=bool(ns.allow_removals),
+                allow_protected=bool(ns.allow_protected),
+                dry_run=options.dry_run,
+            ),
+            env=ops_env,
+        ),
     }
     handler = handlers.get(cmd)
     return CommandEnvelope(cmd, True, ExitCode.OK, handler()) if handler else None
@@ -578,10 +406,11 @@ def _route_mutating_command(
     ns: argparse.Namespace,
     config: MyAptConfig,
     options: GlobalOptions,
+    env: Mapping[str, str],
 ) -> CommandEnvelope:
     cmd = _canonical_command(ns)
     if cmd == "init":
-        return _dispatch_init(ns, options)
+        return _dispatch_init(ns, options, env)
     if cmd in {"agent-init", "agent-init --write"}:
         return _dispatch_agent_init(ns, options)
     res = _dispatch_repo_mutations(ns, config, options, RepoEnv())
@@ -593,6 +422,13 @@ def _route_mutating_command(
     raise MyAptError(ExitCode.USAGE_ERROR, f"Unknown command: {cmd!r}")
 
 
+def _is_stdin_tty() -> bool:
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 def _dispatch_mutating(
     ns: argparse.Namespace,
     config: MyAptConfig,
@@ -602,6 +438,7 @@ def _dispatch_mutating(
     cmd = _canonical_command(ns)
     if cmd in {"install", "remove"}:
         validate_package_specs(getattr(ns, "packages", ()))
+    init_target = str(_resolve_init_target(options, env)) if cmd == "init" else None
     ctx = SafetyContext(
         command=cmd,
         dry_run=options.dry_run,
@@ -609,10 +446,35 @@ def _dispatch_mutating(
         allow_protected=bool(getattr(ns, "allow_protected", False)),
         allow_managed_host=bool(getattr(ns, "allow_managed_host", False)),
         assume_yes=bool(getattr(ns, "yes", False)),
-        is_tty=sys.stdin.isatty(),
+        is_tty=_is_stdin_tty(),
+        target_path=init_target,
     )
     enforce_pre_mutation_guards(config, ctx, env)
-    return _route_mutating_command(ns, config, options)
+    return _route_mutating_command(ns, config, options, env)
+
+
+def _extract_max_bytes_raw(argv: Sequence[str], idx: int) -> str | None:
+    tok = argv[idx]
+    if tok == "--max-bytes" and idx + 1 < len(argv):
+        return argv[idx + 1]
+    if tok.startswith("--max-bytes="):
+        return tok.split("=", 1)[1]
+    return None
+
+
+def _valid_max_bytes_str(raw: str | None) -> int | None:
+    if raw is None or not raw.isdigit():
+        return None
+    val = int(raw)
+    return val if _MAX_BYTES_MIN <= val <= _MAX_BYTES_MAX else None
+
+
+def _parse_early_max_bytes(argv: Sequence[str]) -> int:
+    for idx in range(len(argv)):
+        parsed = _valid_max_bytes_str(_extract_max_bytes_raw(argv, idx))
+        if parsed is not None:
+            return parsed
+    return 4096
 
 
 def _early_json_options(
@@ -623,6 +485,8 @@ def _early_json_options(
     return GlobalOptions(
         json_output=is_json_mode(cli_json, env),
         pretty="--pretty" in argv,
+        quiet_ok="--quiet-ok" in argv,
+        max_bytes=_parse_early_max_bytes(argv),
         no_color="--no-color" in argv,
     )
 
@@ -649,11 +513,9 @@ def _load_runtime_config(
     ns: argparse.Namespace,
     env: Mapping[str, str],
 ) -> MyAptConfig:
-    cmd = _canonical_command(ns)
+    if _canonical_command(ns) == "init":
+        return default_config()
     cfg_arg: str | None = getattr(ns, "config_path", None)
-    if cmd == "init" and cfg_arg and not Path(cfg_arg).exists():
-        if not Path(cfg_arg).is_symlink():
-            return default_config()
     return load_config(cfg_arg, env=env)
 
 
@@ -661,14 +523,28 @@ def _execute(
     argv: Sequence[str],
     env: Mapping[str, str],
     probe: SystemProbe,
+    state: _RunState,
 ) -> tuple[CommandEnvelope | None, GlobalOptions]:
     parser = build_parser()
     ns = parser.parse_args(list(argv))
     if not ns.subcommand:
+        if state.options.json_output:
+            help_env = CommandEnvelope(
+                "help",
+                True,
+                ExitCode.OK,
+                {
+                    "usage": parser.format_usage().strip(),
+                    "hint": "Run 'myapt capabilities --json' for subcommands.",
+                },
+            )
+            return help_env, state.options
         parser.print_help()
-        return None, _early_json_options(argv, env)
+        return None, state.options
+    state.command = _canonical_command(ns)
     config = _load_runtime_config(ns, env)
     options = _extract_options(ns, config, env)
+    state.options = options
     ro_result = _dispatch_readonly(ns, config, probe)
     if ro_result is not None:
         return ro_result, options
@@ -676,7 +552,14 @@ def _execute(
 
 
 def _guess_command(raw_argv: Sequence[str]) -> str:
+    skip_next = False
     for token in raw_argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in _VALUE_FLAGS:
+            skip_next = True
+            continue
         if not token.startswith("-"):
             return token
     return "cli"
@@ -694,6 +577,19 @@ def _resolve_runtime_inputs(
     )
 
 
+def _map_unexpected_exception(exc: BaseException) -> MyAptError | None:
+    if isinstance(exc, MyAptError):
+        return exc
+    if isinstance(exc, KeyboardInterrupt):
+        return MyAptError(ExitCode.GENERIC_ERROR, "Operation interrupted by user.")
+    if isinstance(exc, BrokenPipeError):
+        return None
+    return MyAptError(
+        ExitCode.GENERIC_ERROR,
+        f"Unexpected internal error: {type(exc).__name__}: {exc}",
+    )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -702,11 +598,18 @@ def main(
 ) -> int:
     """Entry point for `myapt` CLI returning semantic exit codes."""
     raw_argv, active_env, active_probe = _resolve_runtime_inputs(argv, env, probe)
+    state = _RunState(
+        command=_guess_command(raw_argv),
+        options=_early_json_options(raw_argv, active_env),
+    )
     try:
-        envelope, options = _execute(raw_argv, active_env, active_probe)
-    except MyAptError as err:
-        return _emit_error(
-            _guess_command(raw_argv), err, _early_json_options(raw_argv, active_env)
+        envelope, options = _execute(raw_argv, active_env, active_probe, state)
+    except (MyAptError, KeyboardInterrupt, BrokenPipeError, Exception) as exc:
+        mapped = _map_unexpected_exception(exc)
+        return (
+            int(ExitCode.OK)
+            if mapped is None
+            else _emit_error(state.command, mapped, state.options)
         )
     if envelope is None:
         return int(ExitCode.OK)

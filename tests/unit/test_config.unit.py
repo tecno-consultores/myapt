@@ -83,11 +83,24 @@ def test_req002_load_valid_explicit_and_user_fallback(tmp_path: Path) -> None:
         == 4096
     )
 
-    sys_loaded = load_config(env={}, system_path=cfg_file, euid=0)
+    # Root (euid=0) rejects non-root-owned config; non-root euid=1000 loads system_path
+    with pytest.raises(MyAptError) as exc_owner:
+        load_config(env={}, system_path=cfg_file, euid=0)
+    assert exc_owner.value.exit_code == ExitCode.USAGE_ERROR
+    assert "non-root-owned" in exc_owner.value.message.lower()
+
+    sys_loaded = load_config(env={}, system_path=cfg_file, euid=1000)
     assert sys_loaded.download.workers == 4
 
+    # Exact byte-for-byte parity between repository config/config.toml and render_default_toml()
+    assert (
+        Path("config/config.toml").read_text(encoding="utf-8") == render_default_toml()
+    )
 
-def test_req002_reject_symlink_world_writable_dir_and_bad_utf8(tmp_path: Path) -> None:
+
+def test_req002_reject_symlink_world_writable_dir_and_bad_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """REQ-002: Reject symlinks (O_NOFOLLOW), world-writable files, dirs, and bad UTF-8."""
     real_file = tmp_path / "real.toml"
     real_file.write_text("[defaults]\nmax_bytes = 4096\n", encoding="utf-8")
@@ -123,6 +136,48 @@ def test_req002_reject_symlink_world_writable_dir_and_bad_utf8(tmp_path: Path) -
         load_config(str(tmp_path / "missing.toml"), env={})
     assert exc_missing.value.exit_code == ExitCode.USAGE_ERROR
 
+    # Real FIFO does not hang (O_NONBLOCK) and is rejected as non-regular file.
+    # Assert O_NONBLOCK/O_NOFOLLOW before delegating to real os.open so missing
+    # O_NONBLOCK fails immediately instead of hanging in kernel space.
+    import os
+    from typing import Any
+
+    orig_open = os.open
+    seen_flags: list[int] = []
+
+    def _guard_open(p: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        seen_flags.append(flags)
+        assert flags & os.O_NONBLOCK, "O_NONBLOCK required to avoid FIFO hang"
+        assert flags & os.O_NOFOLLOW, "O_NOFOLLOW required to reject symlinks"
+        return orig_open(p, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _guard_open)
+    fifo_path = tmp_path / "pipe.toml"
+    os.mkfifo(fifo_path)
+    with pytest.raises(MyAptError) as exc_fifo:
+        load_config(str(fifo_path), env={})
+    assert exc_fifo.value.exit_code == ExitCode.USAGE_ERROR
+    assert seen_flags
+    monkeypatch.undo()
+
+    # Oversized config (>1 MiB) is rejected
+    big_cfg = tmp_path / "huge.toml"
+    big_cfg.write_text("# " + ("x" * 1_050_000) + "\n", encoding="utf-8")
+    big_cfg.chmod(0o644)
+    with pytest.raises(MyAptError) as exc_big:
+        load_config(str(big_cfg), env={})
+    assert exc_big.value.exit_code == ExitCode.USAGE_ERROR
+
+    # Root owner/group-writable security checks via fstat mock
+    from myapt.config import _check_file_stat_security
+
+    root_ok = os.stat_result((0o100644, 1, 1, 1, 0, 0, 10, 0, 0, 0))
+    _check_file_stat_security(root_ok, real_file, 0)
+    root_gw = os.stat_result((0o100664, 1, 1, 1, 0, 0, 10, 0, 0, 0))
+    with pytest.raises(MyAptError) as exc_gw:
+        _check_file_stat_security(root_gw, real_file, 0)
+    assert exc_gw.value.exit_code == ExitCode.USAGE_ERROR
+
 
 @pytest.mark.parametrize(
     "toml_text",
@@ -132,7 +187,7 @@ def test_req002_reject_symlink_world_writable_dir_and_bad_utf8(tmp_path: Path) -
         "defaults = 'not-a-table'\n",
         "[defaults]\nunknown_key = 1\n",
         "[defaults]\nupdate_timeout_sec = 0\n",
-        "[defaults]\nupdate_timeout_sec = 3601\n",
+        "[defaults]\nupdate_timeout_sec = 121\n",
         "[defaults]\napt_timeout_sec = 0\n",
         "[defaults]\napt_timeout_sec = 7201\n",
         "[defaults]\nlock_timeout_sec = -1\n",
@@ -159,8 +214,11 @@ def test_req002_reject_symlink_world_writable_dir_and_bad_utf8(tmp_path: Path) -
         "[defaults]\nno_recommends = 'yes'\n",
         "[hostgrid]\nagent_config_path = 123\n",
         "[hostgrid]\nagent_config_path = '   '\n",
+        "[hostgrid]\nagent_config_path = 'relative/agent.json'\n",
+        "[logging]\ndir = 'relative/logs'\n",
         "[safety]\nprotected_packages = 'apt'\n",
         "[safety]\nprotected_packages = ['']\n",
+        "[safety]\nprotected_packages = ['INVALID_PKG!']\n",
         "[ppa]\nnon_ubuntu_suite_order = []\n",
         "[ppa]\nnon_ubuntu_suite_order = ['BAD SUITE!']\n",
     ],
@@ -187,11 +245,12 @@ def test_req002_exact_valid_bounds() -> None:
     assert low.logging.max_file_bytes == 1024
 
     high = parse_config_toml(
-        "[defaults]\nupdate_timeout_sec=3600\napt_timeout_sec=7200\nlock_timeout_sec=3600\nmax_bytes=1048576\n"
+        "[defaults]\nupdate_timeout_sec=120\napt_timeout_sec=7200\nlock_timeout_sec=3600\nmax_bytes=1048576\n"
         "[download]\nworkers=16\nmax_connections_per_host=16\nppa_connections_per_host=8\n"
         "range_min_bytes=1073741824\nrange_chunks=8\nhttp_timeout_sec=300\nretries=10\n"
         "[logging]\nmax_log_files=1000\nmax_file_bytes=104857600\n"
     )
+    assert high.defaults.update_timeout_sec == 120
     assert high.defaults.apt_timeout_sec == 7200
     assert high.download.workers == 16
     assert high.download.range_chunks == 8

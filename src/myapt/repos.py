@@ -4,51 +4,45 @@
 
 from __future__ import annotations
 
-import errno
 import json
-import os
 import re
 import ssl
-import subprocess  # nosec B404
-import tempfile
 import time
+import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from myapt._deb822_io import (
+    Deb822Spec,
+    read_local_key_nofollow,
+    render_deb822,
+    write_key_and_sources,
+)
 from myapt._http_fetch import HttpRequestOptions, fetch_bytes
-from myapt._sysinfo import SysRunner, probe_dpkg_zstd, read_os_release
+from myapt._sources import collect_apt_sources, repo_to_ppa
+from myapt._sysinfo import SysRunner, probe_dpkg_zstd, read_os_release_fields
+from myapt.apt_runner import build_noninteractive_env, default_subprocess_runner
 from myapt.errors import ExitCode, MyAptError
-from myapt.models import AptCommandSpec, MyAptConfig, PpaAddRequest, RepoAddRequest
+from myapt.models import MyAptConfig, PpaAddRequest, RepoAddRequest
 from myapt.net_guard import GLOBAL_HTTPS_POLICY, DnsResolver, NetPolicy, validate_url
 from myapt.openpgp import (
     extract_v4_fingerprint,
     normalize_fingerprint,
     verify_armored_key_fingerprint,
 )
-from myapt.planner import build_noninteractive_env
 
 PPA_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*/[a-z0-9][a-z0-9+.-]*\Z")
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
 SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,62}\Z")
 COMPONENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
 ARCH_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
+_PRE_ZSTD_SUITES: frozenset[str] = frozenset({"trusty", "xenial", "bionic", "focal"})
 
 LAUNCHPAD_API_BASE = "https://api.launchpad.net"
 PPA_ARCHIVE_BASE = "https://ppa.launchpadcontent.net"
 KEYSERVER_BASE = "https://keyserver.ubuntu.com"
-
-
-def _default_sys_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603  # nosec B603
-        list(spec.args),
-        capture_output=True,
-        text=True,
-        timeout=spec.timeout_sec,
-        env=spec.env,
-        check=False,
-    )
 
 
 @dataclass(frozen=True)
@@ -62,9 +56,10 @@ class RepoEnv:
     launchpad_api_base: str = LAUNCHPAD_API_BASE
     ppa_archive_base: str = PPA_ARCHIVE_BASE
     keyserver_base: str = KEYSERVER_BASE
+    proxy_url: str = ""
     resolver: DnsResolver | None = None
     ssl_context: ssl.SSLContext | None = None
-    runner: SysRunner = _default_sys_runner
+    runner: SysRunner = default_subprocess_runner
     sleep_fn: Callable[[float], None] = time.sleep
 
 
@@ -98,10 +93,24 @@ def _http_opts(env: RepoEnv, *, retries: int = 3) -> HttpRequestOptions:
         policy=env.policy,
         timeout_sec=15,
         retries=retries,
+        proxy_url=env.proxy_url,
         resolver=env.resolver,
         ssl_context=env.ssl_context,
         sleep_fn=env.sleep_fn,
     )
+
+
+def _detect_ubuntu_based_suite(
+    fields: dict[str, str],
+) -> tuple[list[str], str] | None:
+    distro = fields.get("ID", "unknown")
+    codename = fields.get("VERSION_CODENAME", "unknown")
+    if distro == "ubuntu" and SUITE_RE.fullmatch(codename):
+        return [codename], "ubuntu_autodetect"
+    ub_code = fields.get("UBUNTU_CODENAME", "")
+    if ub_code and SUITE_RE.fullmatch(ub_code):
+        return [ub_code], "ubuntu_derivative_autodetect"
+    return None
 
 
 def _candidate_ppa_suites(
@@ -115,9 +124,9 @@ def _candidate_ppa_suites(
                 ExitCode.USAGE_ERROR, f"Invalid PPA suite codename: {explicit_suite!r}"
             )
         return [explicit_suite], "explicit"
-    distro, codename = read_os_release(env.os_release_path)
-    if distro == "ubuntu" and SUITE_RE.fullmatch(codename):
-        return [codename], "ubuntu_autodetect"
+    detected = _detect_ubuntu_based_suite(read_os_release_fields(env.os_release_path))
+    if detected is not None:
+        return detected
     return list(config.ppa.non_ubuntu_suite_order), "non_ubuntu_probe"
 
 
@@ -144,7 +153,7 @@ def _probe_ppa_suite(
 
 
 def _enforce_zstd_compatibility(suite: str, env: RepoEnv) -> None:
-    if suite == "focal":
+    if suite in _PRE_ZSTD_SUITES:
         return
     if not probe_dpkg_zstd(env.runner, build_noninteractive_env()):
         raise MyAptError(
@@ -155,6 +164,39 @@ def _enforce_zstd_compatibility(suite: str, env: RepoEnv) -> None:
         )
 
 
+def _normalize_upstream_fingerprint(raw_fpr: str, slug: str) -> str:
+    if not raw_fpr:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Launchpad API response missing signing_key_fingerprint for '{slug}'.",
+        )
+    try:
+        return normalize_fingerprint(raw_fpr)
+    except MyAptError as exc:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Malformed Launchpad signing_key_fingerprint for '{slug}': {raw_fpr!r}",
+        ) from exc
+
+
+def _parse_launchpad_fingerprint(body: bytes, slug: str) -> str:
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Invalid JSON from Launchpad API for PPA '{slug}'.",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Unexpected non-object JSON from Launchpad API for PPA '{slug}'.",
+        )
+    return _normalize_upstream_fingerprint(
+        str(payload.get("signing_key_fingerprint") or ""), slug
+    )
+
+
 def _fetch_launchpad_fingerprint(owner: str, ppa: str, env: RepoEnv) -> str:
     api_url = f"{env.launchpad_api_base.rstrip('/')}/1.0/~{owner}/+archive/ubuntu/{ppa}"
     status, _, body = fetch_bytes(api_url, _http_opts(env, retries=1))
@@ -163,20 +205,7 @@ def _fetch_launchpad_fingerprint(owner: str, ppa: str, env: RepoEnv) -> str:
             ExitCode.NETWORK_INTEGRITY_ERROR,
             f"Launchpad API returned HTTP {status} for PPA '{owner}/{ppa}'.",
         )
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise MyAptError(
-            ExitCode.NETWORK_INTEGRITY_ERROR,
-            f"Invalid JSON from Launchpad API for PPA '{owner}/{ppa}'.",
-        ) from exc
-    raw_fpr = str(payload.get("signing_key_fingerprint") or "")
-    if not raw_fpr:
-        raise MyAptError(
-            ExitCode.NETWORK_INTEGRITY_ERROR,
-            f"Launchpad API response missing signing_key_fingerprint for '{owner}/{ppa}'.",
-        )
-    return normalize_fingerprint(raw_fpr)
+    return _parse_launchpad_fingerprint(body, f"{owner}/{ppa}")
 
 
 def _fetch_armored_key(url: str, env: RepoEnv) -> str:
@@ -195,60 +224,82 @@ def _fetch_armored_key(url: str, env: RepoEnv) -> str:
         ) from exc
 
 
-@dataclass(frozen=True)
-class _Deb822Spec:
-    uri: str
-    suite: str
-    components: tuple[str, ...]
-    keyring_path: Path
-    arch: str | None = None
+def _sanitize_slug_part(part: str) -> str:
+    return part.replace("+", "_plus_")
 
 
-def _render_deb822(spec: _Deb822Spec) -> str:
-    lines = [
-        "Types: deb",
-        f"URIs: {spec.uri}",
-        f"Suites: {spec.suite}",
-        f"Components: {' '.join(spec.components)}",
-    ]
-    if spec.arch:
-        lines.append(f"Architectures: {spec.arch}")
-    lines.append(f"Signed-By: {spec.keyring_path}")
-    return "\n".join(lines) + "\n"
-
-
-def _atomic_write_0644(target: Path, content: str) -> None:
-    if target.is_symlink():
-        raise MyAptError(
-            ExitCode.USAGE_ERROR, f"Refusing to overwrite symlink path: {target}"
-        )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".myapt-apt-", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
+def _sources_belongs_to_other_ppa(sources_path: Path, slug: str) -> bool:
+    if not sources_path.is_file():
+        return False
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
-        raise MyAptError(
-            ExitCode.GENERIC_ERROR, f"Failed writing '{target}': {exc}"
-        ) from exc
+        text = sources_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if "URIs:" not in text:
+        return False
+    return f"/{slug}/ubuntu" not in text
 
 
-def _write_key_and_sources(
+def _resolve_ppa_stem_for_add(owner: str, ppa: str, env: RepoEnv) -> str:
+    safe_owner = _sanitize_slug_part(owner)
+    safe_ppa = _sanitize_slug_part(ppa)
+    default = f"myapt-ppa-{safe_owner}-{safe_ppa}"
+    if _sources_belongs_to_other_ppa(
+        env.sources_dir / f"{default}.sources", f"{owner}/{ppa}"
+    ):
+        return f"myapt-ppa-{safe_owner}_{safe_ppa}"
+    return default
+
+
+def _resolve_ppa_stem_for_remove(owner: str, ppa: str, env: RepoEnv) -> str:
+    safe_owner = _sanitize_slug_part(owner)
+    safe_ppa = _sanitize_slug_part(ppa)
+    disambig = f"myapt-ppa-{safe_owner}_{safe_ppa}"
+    if (env.sources_dir / f"{disambig}.sources").exists():
+        return disambig
+    default = f"myapt-ppa-{safe_owner}-{safe_ppa}"
+    default_path = env.sources_dir / f"{default}.sources"
+    if _sources_belongs_to_other_ppa(default_path, f"{owner}/{ppa}"):
+        return disambig
+    return default
+
+
+def _is_conflicting_ppa_entry(
+    entry: Any,
+    slug: str,
     keyring_path: Path,
-    armored_key: str,
-    sources_path: Path,
-    deb822_text: str,
+) -> bool:
+    if entry.managed_by_myapt or not entry.enabled:
+        return False
+    parsed = repo_to_ppa(entry)
+    return bool(parsed and parsed.ppa == slug and entry.signed_by != str(keyring_path))
+
+
+def _check_foreign_ppa_conflict(
+    slug: str,
+    keyring_path: Path,
+    env: RepoEnv,
 ) -> None:
-    _atomic_write_0644(keyring_path, armored_key.strip() + "\n")
-    try:
-        _atomic_write_0644(sources_path, deb822_text)
-    except MyAptError:
-        keyring_path.unlink(missing_ok=True)
-        raise
+    if not env.sources_dir.is_dir():
+        return
+    for entry in collect_apt_sources(Path("/nonexistent"), env.sources_dir):
+        if _is_conflicting_ppa_entry(entry, slug, keyring_path):
+            raise MyAptError(
+                ExitCode.USAGE_ERROR,
+                f"Conflicting unmanaged PPA source already exists for '{slug}' in {entry.file}.",
+                data={"ppa": slug, "conflicting_file": entry.file},
+                hints=(
+                    "Remove the conflicting source file first to avoid APT Signed-By conflicts.",
+                ),
+            )
+
+
+def _resolve_ppa_env(config: MyAptConfig, env: RepoEnv | None) -> RepoEnv:
+    active_env = RepoEnv() if env is None else env
+    proxy_url = active_env.proxy_url or config.download.proxy.strip()
+    if proxy_url and not active_env.proxy_url:
+        return replace(active_env, proxy_url=proxy_url)
+    return active_env
 
 
 def add_ppa(
@@ -258,8 +309,9 @@ def add_ppa(
     env: RepoEnv | None = None,
 ) -> dict[str, Any]:
     """Probe Release + zstd, verify OpenPGP v4 key, and write DEB822 PPA files."""
-    active_env = RepoEnv() if env is None else env
+    active_env = _resolve_ppa_env(config, env)
     owner, ppa = validate_ppa_slug(request.slug)
+    slug = f"{owner}/{ppa}"
     candidates, suite_source = _candidate_ppa_suites(request.suite, config, active_env)
     suite = _probe_ppa_suite(owner, ppa, candidates, active_env)
     _enforce_zstd_compatibility(suite, active_env)
@@ -270,18 +322,20 @@ def add_ppa(
     )
     armored_key = _fetch_armored_key(key_url, active_env)
     verified_fpr = verify_armored_key_fingerprint(armored_key, expected_fpr)
-    keyring_path = active_env.keyrings_dir / f"myapt-ppa-{owner}-{ppa}.asc"
-    sources_path = active_env.sources_dir / f"myapt-ppa-{owner}-{ppa}.sources"
-    uri = f"{active_env.ppa_archive_base.rstrip('/')}/{owner}/{ppa}/ubuntu"
-    deb822 = _render_deb822(
-        _Deb822Spec(
+    stem = _resolve_ppa_stem_for_add(owner, ppa, active_env)
+    keyring_path = active_env.keyrings_dir / f"{stem}.asc"
+    sources_path = active_env.sources_dir / f"{stem}.sources"
+    _check_foreign_ppa_conflict(slug, keyring_path, active_env)
+    uri = f"{active_env.ppa_archive_base.rstrip('/')}/{slug}/ubuntu"
+    deb822 = render_deb822(
+        Deb822Spec(
             uri=uri, suite=suite, components=("main",), keyring_path=keyring_path
         )
     )
     if not request.dry_run:
-        _write_key_and_sources(keyring_path, armored_key, sources_path, deb822)
+        write_key_and_sources(keyring_path, armored_key, sources_path, deb822)
     return {
-        "ppa": f"{owner}/{ppa}",
+        "ppa": slug,
         "suite": suite,
         "suite_source": suite_source,
         "sources_file": str(sources_path),
@@ -292,36 +346,33 @@ def add_ppa(
     }
 
 
-def _read_local_key_nofollow(key_file: Path) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(key_file, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise MyAptError(
-                ExitCode.USAGE_ERROR, f"Refusing symlink key file: {key_file}"
-            ) from exc
-        raise MyAptError(
-            ExitCode.USAGE_ERROR, f"Unable to open key file '{key_file}': {exc}"
-        ) from exc
-    with os.fdopen(fd, "rb") as handle:
-        try:
-            return handle.read().decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise MyAptError(
-                ExitCode.NETWORK_INTEGRITY_ERROR,
-                f"Key file is not ASCII-armored UTF-8 text: {key_file}",
-            ) from exc
-
-
 def _validate_components(components: tuple[str, ...]) -> None:
     if not components or not all(COMPONENT_RE.fullmatch(c) for c in components):
         raise MyAptError(ExitCode.USAGE_ERROR, "Invalid or empty --components list.")
 
 
-def _validate_repo_request(request: RepoAddRequest, env: RepoEnv) -> None:
+def _validate_and_normalize_repo_uri(uri: str, env: RepoEnv) -> str:
+    validate_url(
+        uri,
+        env.policy,
+        resolver=env.resolver,
+        skip_dns_for_proxy=bool(env.proxy_url),
+    )
+    parsed = urllib.parse.urlsplit(uri)
+    if parsed.username is not None or parsed.password is not None:
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            "Credentials in repository --uri are forbidden (0644 .sources file).",
+            hints=(
+                "Store repository credentials in /etc/apt/auth.conf.d/ (mode 0600).",
+            ),
+        )
+    return urllib.parse.urlunsplit(parsed)
+
+
+def _validate_repo_request(request: RepoAddRequest, env: RepoEnv) -> str:
     validate_repo_name(request.name)
-    validate_url(request.uri, env.policy, resolver=env.resolver)
+    normalized_uri = _validate_and_normalize_repo_uri(request.uri, env)
     if not SUITE_RE.fullmatch(request.suite):
         raise MyAptError(ExitCode.USAGE_ERROR, f"Invalid suite: {request.suite!r}")
     _validate_components(request.components)
@@ -329,6 +380,7 @@ def _validate_repo_request(request: RepoAddRequest, env: RepoEnv) -> None:
         raise MyAptError(
             ExitCode.USAGE_ERROR, f"Invalid architecture: {request.arch!r}"
         )
+    return normalized_uri
 
 
 def _resolve_repo_key(request: RepoAddRequest, env: RepoEnv) -> tuple[str, str]:
@@ -347,7 +399,7 @@ def _resolve_repo_key(request: RepoAddRequest, env: RepoEnv) -> tuple[str, str]:
             )
         armored = _fetch_armored_key(request.key_url, env)
         return armored, verify_armored_key_fingerprint(armored, request.key_fingerprint)
-    armored = _read_local_key_nofollow(Path(str(request.key_file)))
+    armored = read_local_key_nofollow(Path(str(request.key_file)))
     if request.key_fingerprint:
         return armored, verify_armored_key_fingerprint(armored, request.key_fingerprint)
     return armored, extract_v4_fingerprint(armored)
@@ -360,13 +412,13 @@ def add_repo(
 ) -> dict[str, Any]:
     """Validate and install a signed third-party HTTPS repository in DEB822 format."""
     active_env = RepoEnv() if env is None else env
-    _validate_repo_request(request, active_env)
+    normalized_uri = _validate_repo_request(request, active_env)
     armored_key, verified_fpr = _resolve_repo_key(request, active_env)
     keyring_path = active_env.keyrings_dir / f"myapt-repo-{request.name}.asc"
     sources_path = active_env.sources_dir / f"myapt-repo-{request.name}.sources"
-    deb822 = _render_deb822(
-        _Deb822Spec(
-            uri=request.uri,
+    deb822 = render_deb822(
+        Deb822Spec(
+            uri=normalized_uri,
             suite=request.suite,
             components=request.components,
             keyring_path=keyring_path,
@@ -374,10 +426,10 @@ def add_repo(
         )
     )
     if not request.dry_run:
-        _write_key_and_sources(keyring_path, armored_key, sources_path, deb822)
+        write_key_and_sources(keyring_path, armored_key, sources_path, deb822)
     return {
         "name": request.name,
-        "uri": request.uri,
+        "uri": normalized_uri,
         "suite": request.suite,
         "components": list(request.components),
         "sources_file": str(sources_path),
@@ -419,7 +471,7 @@ def _remove_managed_pair(
             ),
         )
     key_removed = (
-        not keep_key
+        (not keep_key and keyring_path.exists())
         if dry_run
         else _unlink_managed_pair(sources_path, keyring_path, keep_key=keep_key)
     )
@@ -438,11 +490,12 @@ def remove_ppa(
     dry_run: bool = False,
     env: RepoEnv | None = None,
 ) -> dict[str, Any]:
-    """Remove a `myapt-ppa-*` managed Launchpad PPA atomically."""
+    """Remove a `myapt-ppa-*` managed Launchpad PPA (unlinks source and optional keyring)."""
     active_env = RepoEnv() if env is None else env
     owner, ppa = validate_ppa_slug(slug)
+    stem = _resolve_ppa_stem_for_remove(owner, ppa, active_env)
     result = _remove_managed_pair(
-        f"myapt-ppa-{owner}-{ppa}",
+        stem,
         keep_key=keep_key,
         dry_run=dry_run,
         env=active_env,
@@ -457,7 +510,7 @@ def remove_repo(
     dry_run: bool = False,
     env: RepoEnv | None = None,
 ) -> dict[str, Any]:
-    """Remove a `myapt-repo-*` managed custom repository atomically."""
+    """Remove a `myapt-repo-*` managed custom repository (unlinks source and optional keyring)."""
     active_env = RepoEnv() if env is None else env
     clean = validate_repo_name(name)
     result = _remove_managed_pair(

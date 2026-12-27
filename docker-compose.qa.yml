@@ -31,6 +31,6 @@ services:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONPATH: /app/src
     volumes:
-      - .:/app
+      - .:/app:ro
     working_dir: /app
     command: ["python3", "--version"]

@@ -24,16 +24,26 @@ def test_req022_redact_secrets_urls_and_headers() -> None:
     """REQ-022: Proxy URL credentials and Authorization headers are redacted."""
     raw = (
         "Using http://proxyuser:fake-secret-val@10.0.0.5:3142 and "
+        "socks5h://u:p@ssword@10.0.0.6:1080 and "
+        "https://api.example.com/v1?token=dummy-tok-999&ok=1 and "
+        "https://example.com/user@domain and "
         "Proxy-Authorization: Basic ZmFrZTp0b2tlbg==\n"
+        "Cookie: sid=dummy-cookie-123\n"
         "Authorization: Bearer fake-bearer-token-123456"
     )
     cleaned = redact_secrets(raw)
     assert "proxyuser" not in cleaned
     assert "fake-secret-val" not in cleaned
+    assert "p@ssword" not in cleaned
+    assert "dummy-tok-999" not in cleaned
+    assert "dummy-cookie-123" not in cleaned
     assert "ZmFrZTp0b2tlbg==" not in cleaned
     assert "fake-bearer-token-123456" not in cleaned
     assert "http://***:***@10.0.0.5:3142" in cleaned
+    assert "socks5h://***:***@10.0.0.6:1080" in cleaned
+    assert "https://example.com/user@domain" in cleaned
     assert "Proxy-Authorization: [REDACTED]" in cleaned
+    assert "Cookie: [REDACTED]" in cleaned
     assert "Authorization: [REDACTED]" in cleaned
 
 
@@ -174,6 +184,33 @@ def test_req003_max_bytes_truncation_lists_strings_and_fallback() -> None:
         env_untrim, GlobalOptions(json_output=True, max_bytes=120)
     )
     assert json.loads(out_tiny)["data"] == {"truncated": True}
+
+    # E-09: Long errors[] and hints[] are also trimmed to stay within max_bytes
+    big_err_env = CommandEnvelope(
+        command="upgrade",
+        ok=False,
+        exit_code=ExitCode.GUARDRAIL_BLOCKED,
+        data={"guardrail": "unexpected_removals"},
+        errors=("Operation would remove 300 packages: " + ("pkg-name, " * 60),),
+        hints=("Hint one " + ("H" * 120), "Hint two"),
+    )
+    capped_err = serialize_json(
+        big_err_env, GlobalOptions(json_output=True, max_bytes=260)
+    )
+    assert len(capped_err.encode("utf-8")) <= 260
+    assert json.loads(capped_err)["ok"] is False
+
+    # C-14: --quiet-ok + --pretty stays <= 512 bytes
+    qp = serialize_json(
+        CommandEnvelope(
+            command="install",
+            ok=True,
+            exit_code=ExitCode.OK,
+            data={"installed": 3, "note": "x" * 350},
+        ),
+        GlobalOptions(json_output=True, quiet_ok=True, pretty=True),
+    )
+    assert len(qp.encode("utf-8")) <= QUIET_OK_MAX_BYTES
 
 
 def test_req003_human_ultra_compact_and_format_dispatch() -> None:

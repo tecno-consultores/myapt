@@ -13,6 +13,8 @@ debian/files
 debian/myapt/
 debian/*.debhelper.log
 debian/*.substvars
+debian/debhelper-build-stamp
+sbom.cyclonedx.json*
 
 # Testing & QA Caches
 .pytest_cache/

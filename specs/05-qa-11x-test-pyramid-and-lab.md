@@ -10,20 +10,21 @@
 
 ## 1. Pirámide de Pruebas QA-11X (Objetivo de Certificación)
 
-| Nivel | Herramientas (Docker `sinfallas/base-python-qa`) | Umbral obligatorio | Qué verifica |
+| Nivel | Herramientas (Docker `sinfallas/base-python-uv` + `sinfallas/base-bash-qa`) | Umbral obligatorio | Qué verifica |
 | :--- | :--- | :---: | :--- |
-| **Estático & Seguridad** | `ruff` (`C901<=5`, `PLR0913<=4`, `PLR0911<=4`), `mypy --strict`, `bandit`, `trivy config/fs`, `validate_calm_architecture` | `0` errores, `0` HIGH/CRITICAL | Complejidad baja, tipado estricto, cero `shell=True`, cero secretos (`SEC-06`), controles CALM. |
-| **Unit (`tests/unit/*.unit.py`)** | `pytest --cov=src/myapt --cov-branch` | **`>= 95%` branch coverage** | Todos los módulos `REQ-001`..`REQ-022` con servidores HTTP locales efímeros (`127.0.0.1`), paquetes OpenPGP sintéticos reales y `apt-get` simulado. Cada test incluye el token literal `REQ-NNN`. |
-| **Mutación (`mutmut_gates.py`)** | `mutmut` sobre `safety.py`, `openpgp.py`, `net_guard.py`, `downloader.py`, `planner.py`, `config.py` | **`>= 85%` mutation score** | Garantiza que los guardrails (`exit 6`), anti-SSRF, SHA-256 y huella OpenPGP v4 no tengan mutantes sobrevivientes. |
-| **Integración Real Offline (`tests/integration/*.int.py`)** | Repositorio APT local real (`dpkg-deb` + `Packages` + `Release` en `http://127.0.0.1:<port>` dentro de contenedor Debian/Ubuntu offline con `--network none`) | **`100%` PASS** | Prueba real sin mocks de `apt-get --print-uris` → descarga paralela + Range + staging mismo FS → verificación SHA-256 → `apt-get --no-download install` → `dpkg` en rootfs aislado. |
-| **Empaquetado `.deb` (`G5`)** | `dpkg-buildpackage -us -uc -b` (offline en contenedor Ubuntu 24.04 `noble`) + `lintian` | `0` errores Lintian | Verifica `Architecture: all`, `G5` (`setuptools>=61.0`), `0` prompts debconf y ausencia total de `aria2`/`software-properties-common`/`gnupg`. |
-| **Conformance Gate** | `verify_spec_conformance.py` + `certify_11x_gate` | `22/22` `REQ-NNN` trazados (`0` `MUST` pendientes) | Matriz de Conformidad con `file:L<line>` reales y token `REQ-NNN` verificado en tests. |
+| **Estático & Seguridad** | `ruff` (`C901<=5`, `PLR0913<=4`, `PLR0911<=4`), `mypy --strict`, `radon cc/mi` Grado A, `bandit`, `shellcheck`/`shfmt`, `auditar-infra.sh`, `validate_calm_architecture` | `0` errores, `0` HIGH/CRITICAL | Complejidad baja, tipado estricto, cero `shell=True`, cero secretos (`SEC-06`), controles CALM y hardening IaC. |
+| **Unit & Contratos Infra (`tests/unit/*.unit.py`)** | `pytest --cov=src/myapt --cov-branch` | **`>= 95%` branch coverage** | Todos los módulos `REQ-001`..`REQ-022`, paridad manpage/CLI/ExitCode/versión/`config.toml`, compose `network_mode: none`/`read_only`/`:ro`, Makefile anti-silent-skip y `mutmut_gates.py`. |
+| **Scripts BATS (`tests/scripts/*.bats`)** | `bats` en `sinfallas/base-bash-qa` (`qa-scripts-test`) | **`100%` PASS** | Pruebas reales sobre `verificar-secretos.sh`, `auditar-infra.sh --static-only` y `limpieza.sh` (sin afectar repos hermanos). |
+| **Mutación (`mutmut_gates.py`)** | `mutmut` sobre `errors.py`, `locks.py`, `safety.py`, `openpgp.py`, `net_guard.py`, `_apt_conf.py`, `downloader.py`, `planner.py`, `config.py` | **`>= 85%` mutation score (`0` timeouts)** | Contabiliza `no tests`/`suspicious`/`segfault` en el denominador; garantiza guardrails (`exit 6`), anti-SSRF, SHA-256 y OpenPGP v4 sin mutantes críticos. |
+| **Integración Real Offline (`tests/integration/*.int.py`)** | Repositorio APT GPG-firmado (`dpkg-deb` + `gpg --clearsign`), HTTP `Range >= 2 MiB`, TLS/SNI/CA real, `fcntl` `/proc/locks`, proxy loopback real, subproceso `python3 -m myapt`, `.deb` `dpkg --root`/`--purge`, timeouts/429/502 (`--network none`) | **`100%` PASS (`9/9`)** | Ejecución real sin mocks: `repo add` GPG firmado + rechazo de `InRelease` adulterado, `Range 206` (`>= 2 MiB`), `plan` `download_bytes`, `upgrade`/`autoremove`/`fix`, HTTPS/SNI fail-closed, contención `fcntl`, proxy loopback, subproceso CLI e instalación/purga `.deb`. |
+| **Empaquetado `.deb` (`G5`)** | `make qa-deb` (`dpkg-buildpackage -us -uc -b` + `lintian` + `dpkg -i` en contenedor Ubuntu 24.04 `noble`) | `0` errores Lintian | Verifica `Architecture: all`, `G5` (`setuptools>=61.0`), `postinst`/`postrm`, `0` prompts debconf y ausencia total de `aria2`/`software-properties-common`/`gnupg`. |
+| **Conformance Gate** | `specs/myapt-v1-core.spec.md` + `certify_11x_gate` | `22/22` `REQ-NNN` trazados (`0` `MUST` pendientes) | Matriz de Conformidad con `file:L<line>` reales verificados y evidencia fresca en `.agents/.qa-evidence.json`. |
 
 ---
 
 ## 2. Especificación del Laboratorio Externo (`myapt-lab` — `QA-LAB-11X-STD`)
 
-Siguiendo `REQ-ECO-006` de `ops-11x-ecosystem`, el producto se empareja con su laboratorio independiente `myapt-lab` (`run-lab.sh --json all`, `--network none --read-only --cap-drop=ALL`, montaje `:ro` del repo `myapt`, salida JSON `<= 2 KB`, `0` ANSI, verificación Zero-Footprint SHA-256):
+Siguiendo `REQ-ECO-006` de `ops-11x-ecosystem`, el producto se empareja con su laboratorio independiente `myapt-lab` (`run-lab.sh --json all`, `--network none --read-only --cap-drop=ALL`, montaje `:ro` del repo `myapt`, salida JSON `<= 2 KB`, `0` ANSI, verificación Zero-Footprint SHA-256; combina `11` invocaciones de subproceso CLI real + `21` escenarios de motor en proceso dentro del contenedor efímero):
 
 | Grupo de escenarios (`32` total) | Cantidad | Escenarios clave verificados contra binario real |
 | :--- | :---: | :--- |

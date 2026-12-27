@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
-"""Secure TOML configuration loader and writer (`O_NOFOLLOW`, perm checks, strict schema)."""
+"""Secure TOML configuration loader and writer (`O_NOFOLLOW`, perm/owner checks, strict schema)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ from myapt.models import (
 )
 
 DEFAULT_SYSTEM_CONFIG = Path("/etc/myapt/config.toml")
-_SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+_MAX_CONFIG_BYTES = 1_048_576
+_SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
+_PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+\Z")
 _ALLOWED_SECTIONS = frozenset(
     {"defaults", "download", "ppa", "safety", "hostgrid", "logging"}
 )
@@ -80,7 +82,7 @@ def _ensure_section_table(raw: dict[str, Any], name: str) -> dict[str, Any]:
     if unknown:
         raise _config_error(
             f"Unknown key(s) in [{name}]: {', '.join(unknown)}",
-            hint="Remove unknown keys or run 'myapt init' to inspect the schema.",
+            hint="Remove unknown keys or run 'myapt init --force' to reset the config.",
         )
     return val
 
@@ -132,6 +134,13 @@ def _expect_str(
     return val
 
 
+def _expect_abs_path(table: dict[str, Any], key: str, default: str) -> str:
+    val = _expect_str(table, key, default)
+    if not Path(val).is_absolute():
+        raise _config_error(f"Config key '{key}' must be an absolute path: {val!r}")
+    return val
+
+
 def _validate_nonempty_str(item: Any, key: str) -> str:
     if not isinstance(item, str) or not item.strip():
         raise _config_error(f"Config key '{key}' must contain non-empty strings.")
@@ -156,7 +165,7 @@ def _parse_defaults(raw: dict[str, Any]) -> DefaultsConfig:
     d = DefaultsConfig()
     return DefaultsConfig(
         update_timeout_sec=_expect_int(
-            sec, "update_timeout_sec", d.update_timeout_sec, (1, 3600)
+            sec, "update_timeout_sec", d.update_timeout_sec, (1, 120)
         ),
         apt_timeout_sec=_expect_int(
             sec, "apt_timeout_sec", d.apt_timeout_sec, (1, 7200)
@@ -199,20 +208,28 @@ def _parse_ppa(raw: dict[str, Any]) -> PpaConfig:
     if not suites:
         raise _config_error("Config key 'non_ubuntu_suite_order' must not be empty.")
     for suite in suites:
-        if not _SUITE_RE.match(suite):
+        if not _SUITE_RE.fullmatch(suite):
             raise _config_error(f"Invalid suite codename in [ppa]: {suite!r}")
     return PpaConfig(non_ubuntu_suite_order=suites)
+
+
+def _validate_protected_packages(pkgs: tuple[str, ...]) -> tuple[str, ...]:
+    for pkg in pkgs:
+        if not _PKG_NAME_RE.fullmatch(pkg):
+            raise _config_error(
+                f"Invalid Debian package name in [safety].protected_packages: {pkg!r}"
+            )
+    return pkgs
 
 
 def _parse_safety(raw: dict[str, Any]) -> SafetyConfig:
     sec = _ensure_section_table(raw, "safety")
     d = SafetyConfig()
+    pkgs = _expect_str_list(sec, "protected_packages", DEFAULT_PROTECTED_PACKAGES)
     return SafetyConfig(
         read_only=_expect_bool(sec, "read_only", d.read_only),
         allow_removals=_expect_bool(sec, "allow_removals", d.allow_removals),
-        protected_packages=_expect_str_list(
-            sec, "protected_packages", DEFAULT_PROTECTED_PACKAGES
-        ),
+        protected_packages=_validate_protected_packages(pkgs),
     )
 
 
@@ -223,7 +240,9 @@ def _parse_hostgrid(raw: dict[str, Any]) -> HostGridConfig:
         respect_governance=_expect_bool(
             sec, "respect_governance", d.respect_governance
         ),
-        agent_config_path=_expect_str(sec, "agent_config_path", d.agent_config_path),
+        agent_config_path=_expect_abs_path(
+            sec, "agent_config_path", d.agent_config_path
+        ),
     )
 
 
@@ -231,7 +250,7 @@ def _parse_logging(raw: dict[str, Any]) -> LoggingConfig:
     sec = _ensure_section_table(raw, "logging")
     d = LoggingConfig()
     return LoggingConfig(
-        dir=_expect_str(sec, "dir", d.dir),
+        dir=_expect_abs_path(sec, "dir", d.dir),
         max_log_files=_expect_int(sec, "max_log_files", d.max_log_files, (1, 1000)),
         max_file_bytes=_expect_int(
             sec, "max_file_bytes", d.max_file_bytes, (1024, 104857600)
@@ -239,8 +258,30 @@ def _parse_logging(raw: dict[str, Any]) -> LoggingConfig:
     )
 
 
-def _open_secure_file(path: Path) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _check_root_owner_and_group(st: os.stat_result, path: Path, uid: int) -> None:
+    if uid != 0:
+        return
+    if st.st_uid != 0 or (st.st_mode & 0o020):
+        raise _config_error(
+            f"Refusing non-root-owned or group-writable config when running as root: {path}",
+            hint=f"Fix ownership/permissions with: chown root:root {path} && chmod 0644 {path}",
+        )
+
+
+def _check_file_stat_security(st: os.stat_result, path: Path, uid: int) -> None:
+    if not stat.S_ISREG(st.st_mode):
+        raise _config_error(f"Config path is not a regular file: {path}")
+    if st.st_mode & 0o002:
+        mode_str = oct(st.st_mode & 0o777)
+        raise _config_error(
+            f"Refusing world-writable config file ({mode_str}): {path}",
+            hint=f"Fix permissions with: chmod 0644 {path}",
+        )
+    _check_root_owner_and_group(st, path, uid)
+
+
+def _open_secure_file(path: Path, *, euid: int | None = None) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -250,23 +291,21 @@ def _open_secure_file(path: Path) -> str:
                 hint="Replace the symlink with a regular file owned by root (0644).",
             ) from exc
         raise _config_error(f"Unable to open config file '{path}': {exc}") from exc
-    return _read_verified_fd(fd, path)
+    uid = os.geteuid() if euid is None else euid
+    return _read_verified_fd(fd, path, uid)
 
 
-def _read_verified_fd(fd: int, path: Path) -> str:
+def _read_verified_fd(fd: int, path: Path, uid: int) -> str:
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise _config_error(f"Config path is not a regular file: {path}")
-        if st.st_mode & 0o002:
-            mode_str = oct(st.st_mode & 0o777)
-            raise _config_error(
-                f"Refusing world-writable config file ({mode_str}): {path}",
-                hint=f"Fix permissions with: chmod 0644 {path}",
-            )
+        _check_file_stat_security(os.fstat(fd), path, uid)
         with os.fdopen(fd, "rb") as handle:
             fd = -1
-            return handle.read().decode("utf-8")
+            raw = handle.read(_MAX_CONFIG_BYTES + 1)
+        if len(raw) > _MAX_CONFIG_BYTES:
+            raise _config_error(
+                f"Config file exceeds maximum size ({_MAX_CONFIG_BYTES} bytes): {path}"
+            )
+        return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise _config_error(f"Config file is not valid UTF-8: {path}") from exc
     finally:
@@ -313,10 +352,11 @@ def _resolve_user_fallback(
     return user_cfg if _path_present(user_cfg) else None
 
 
-def _resolve_explicit_path(
+def resolve_explicit_config_path(
     cli_path: str | None,
     active_env: Mapping[str, str],
 ) -> Path | None:
+    """Resolve explicit config path from CLI `--config` or `MYAPT_CONFIG` env var."""
     explicit = cli_path or active_env.get("MYAPT_CONFIG", "").strip()
     return Path(explicit) if explicit else None
 
@@ -330,7 +370,7 @@ def resolve_config_path(
 ) -> tuple[Path | None, bool]:
     """Resolve candidate config path and whether existence is mandatory."""
     active_env = os.environ if env is None else env
-    explicit = _resolve_explicit_path(cli_path, active_env)
+    explicit = resolve_explicit_config_path(cli_path, active_env)
     if explicit is not None:
         return explicit, True
     if _path_present(system_path):
@@ -347,15 +387,15 @@ def load_config(
     euid: int | None = None,
 ) -> MyAptConfig:
     """Resolve, securely open, and strictly validate `myapt` configuration."""
-    path, required = resolve_config_path(
+    path, _ = resolve_config_path(
         cli_path,
         env=env,
         system_path=system_path,
         euid=euid,
     )
-    if path is None or not required:
+    if path is None:
         return default_config()
-    content = _open_secure_file(path)
+    content = _open_secure_file(path, euid=euid)
     return parse_config_toml(content, source_path=str(path))
 
 
@@ -399,6 +439,24 @@ def render_default_toml() -> str:
     )
 
 
+def _write_atomic_config_file(target: Path) -> None:
+    tmp_path: Path | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".myapt-cfg-", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(render_default_toml())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise MyAptError(
+            ExitCode.GENERIC_ERROR, f"Failed to write config file '{target}': {exc}"
+        ) from exc
+
+
 def write_default_config(target: Path, *, force: bool = False) -> Path:
     """Atomically write default `config.toml` (`0644`) without following symlinks."""
     if target.is_symlink():
@@ -409,17 +467,5 @@ def write_default_config(target: Path, *, force: bool = False) -> Path:
             f"Config file already exists: {target}",
             hints=("Pass --force to overwrite the existing configuration file.",),
         )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".myapt-cfg-", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(render_default_toml())
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
-        raise MyAptError(
-            ExitCode.GENERIC_ERROR, f"Failed to write config file '{target}': {exc}"
-        ) from exc
+    _write_atomic_config_file(target)
     return target

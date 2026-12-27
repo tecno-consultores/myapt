@@ -19,6 +19,43 @@
             "debian",
             "architecture"
           ]
+        },
+        {
+          "source": "src/myapt/errors.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/downloader.py"
+          ]
+        },
+        {
+          "source": "src/myapt/models.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py"
+          ]
+        },
+        {
+          "source": "src/myapt/openpgp.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py"
+          ]
+        },
+        {
+          "source": "src/myapt/net_guard.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py"
+          ]
         }
       ]
     }

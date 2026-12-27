@@ -54,39 +54,48 @@ myapt/
 │   ├── 04-security-hostgrid-and-packaging.md
 │   └── 05-qa-11x-test-pyramid-and-lab.md
 ├── src/myapt/
-│   ├── __init__.py                 # __version__
+│   ├── __init__.py                 # __version__ (single source of truth)
 │   ├── __main__.py                 # python3 -m myapt
-│   ├── cli.py                      # argparse + grupos Human / AI-Automation + MYAPT_JSON=1
-│   ├── errors.py                   # ExitCode (0,1,2,4,5,6) + MyAptError + redaction helpers
-│   ├── config.py                   # Carga segura config.toml (O_NOFOLLOW, perm check)
-│   ├── models.py                   # Dataclasses tipadas (PlanResult, DownloadItem, RunOutcome...)
-│   ├── net_guard.py                # Anti-SSRF pre-DNS (metadata bloqueada; global vs RFC1918 LAN)
-│   ├── reporting.py                # Salida humana ultracompacta + JSON minificado + --max-bytes
-│   ├── safety.py                   # Guardrails: READ_ONLY, euid==0, regex pkg, removals, HostGrid
-│   ├── apt_runner.py               # Wrapper no interactivo apt-get/dpkg + captura + extractor errores
-│   ├── planner.py                  # Parser determinista de apt-get -s y --print-uris
-│   ├── downloader.py               # Motor paralelo stdlib + HTTP Range + staging mismo FS + SHA-256
-│   ├── openpgp.py                  # Parser RFC 4880 ASCII Armor + CRC24 + Fingerprint v4 (Tag 6)
+│   ├── _apt_conf.py                # Parser de apt.conf(.d) proxy y auth.conf(.d)
+│   ├── _catalog.py                 # Catálogo de subcomandos/flags para capabilities
+│   ├── _cli_parser.py              # Construcción de argparse + grupos Human / AI-Automation
+│   ├── _deb822_io.py               # Sanitización DEB822, escritura atómica + rollback y lectura O_NOFOLLOW
+│   ├── _http_fetch.py              # Cliente HTTP(S) stdlib con deadline total, max_bytes, Retry-After
+│   ├── _queries.py                 # Consultas dpkg-query / apt-cache / apt-mark
+│   ├── _sources.py                 # Parser de fuentes APT (.sources + .list)
+│   ├── _sysinfo.py                 # Lectura /etc/os-release (UBUNTU_CODENAME) y sondas dpkg zstd
+│   ├── cli.py                      # Dispatch CLI, _RunState, MYAPT_JSON=1 y manejo estructurado de excepciones
+│   ├── errors.py                   # ExitCode (0,1,2,4,5,6) + MyAptError + redacción de secretos
+│   ├── config.py                   # Carga segura config.toml (O_NOFOLLOW, O_NONBLOCK, root-owner/perm check)
+│   ├── models.py                   # Dataclasses tipadas (PlanResult, DownloadItem, FixRequest, RunOutcome...)
+│   ├── net_guard.py                # Anti-SSRF pre-DNS + DNS IP pinning + SNI (metadata/NAT64/6to4/Teredo; LAN/loopback proxy)
+│   ├── reporting.py                # Salida humana ultracompacta + JSON minificado + --max-bytes (data/errors/hints) + --quiet-ok
+│   ├── safety.py                   # Guardrails: READ_ONLY, euid==0, regex pkg, removals, protected, HostGrid Día 2
+│   ├── apt_runner.py               # Wrapper no interactivo apt-get/dpkg con grupos de proceso + logs propios rotados
+│   ├── planner.py                  # Parser determinista de apt-get -s + enriquecimiento --print-uris
+│   ├── downloader.py               # Motor paralelo stdlib + HTTP Range + staging mismo FS + SHA-256/512
+│   ├── openpgp.py                  # Parser RFC 4880 ASCII Armor (bloque único) + CRC24 + Tag 6 único v4
 │   ├── repos.py                    # Launchpad API + HEAD Release probe + dpkg zstd + DEB822
-│   ├── ops.py                      # Orquestación: update, install (--update/--clean), upgrade, remove, clean, fix
+│   ├── ops.py                      # Orquestación: update, install (--update/--clean), upgrade, remove, autoremove, clean, fix
 │   ├── views.py                    # Solo lectura: context, doctor, capabilities, search, policy, list
-│   ├── locks.py                    # Inspección solo lectura de locks APT/dpkg y /proc
+│   ├── locks.py                    # Inspección solo lectura de locks APT/dpkg y /proc/locks
 │   └── agent_init.py               # Generación/verificación de bloques AGENTS.md / CLAUDE.md / .cursorrules
 └── tests/
-    ├── unit/                       # >= 95% branch coverage (HTTP stubs + fake apt-get)
-    ├── integration/                # Repositorio APT local offline real + dpkg aislado
-    └── lab/                        # Escenarios embebidos espejo de myapt-lab
+    ├── unit/                       # >= 95% branch coverage + contratos de infraestructura (compose, Makefile, manpage, mutmut)
+    ├── integration/                # Repositorio APT local GPG-firmado, Range>=2MiB, TLS, fcntl, proxy, CLI subproceso, .deb dpkg
+    └── scripts/                    # Suite BATS de scripts QA/seguridad (verificar-secretos, auditar-infra, limpieza)
 ```
 
 ### Fronteras Topológicas (`.agents/boundaries.json`)
 
-| Capa | Módulos | Puede importar | Prohibido importar |
-| :--- | :--- | :--- | :--- |
-| **L0 Core** | `errors`, `models`, `openpgp`, `net_guard` | Solo Python stdlib | Cualquier otro módulo interno |
-| **L1 Config & I/O** | `config`, `locks`, `apt_runner`, `reporting` | L0 + stdlib | `ops`, `views`, `cli`, `repos` |
-| **L2 Domain Engines** | `planner`, `safety`, `downloader`, `repos` | L0, L1 | `cli`, `ops`, `views` |
-| **L3 Orchestration** | `ops`, `views`, `agent_init` | L0, L1, L2 | `cli` |
-| **L4 Presentation** | `cli`, `__main__` | L0–L3 | Ninguno (entry point) |
+| Capa | Módulos | Política en `.agents/boundaries.json` |
+| :--- | :--- | :--- |
+| **Aislamiento de artefactos** | `src/myapt`, `scripts`, `debian`, `architecture` | Independencia estricta (`src/myapt` nunca importa `scripts`, `debian` ni `architecture`) |
+| **L0 Core / Seguridad base** | `errors`, `models`, `openpgp`, `net_guard` | Prohibido importar capas superiores (`cli`, `ops`, `repos`, `views`, `downloader`) |
+| **L1 Config, Transporte & I/O** | `config`, `locks`, `apt_runner`, `reporting`, `_http_fetch`, `_apt_conf`, `_deb822_io`, `_sysinfo`, `_sources`, `_queries`, `_catalog` | Utilidades cohesivas reutilizadas por L2/L3 (p. ej. `default_subprocess_runner` centralizado en `apt_runner.py`) |
+| **L2 Domain Engines** | `planner`, `safety`, `downloader`, `repos` | Lógica de dominio, guardrails y transporte sin dependencia de `cli`, `ops` ni `views` |
+| **L3 Orchestration** | `ops`, `views`, `agent_init` | Composición de flujos mutantes y vistas de solo lectura |
+| **L4 Presentation** | `_cli_parser`, `cli`, `__main__` | Entry point argparse + despacho + formateo de salida |
 
 ---
 
@@ -130,18 +139,18 @@ sequenceDiagram
    - Para cada candidata ejecuta `HEAD https://ppa.launchpadcontent.net/<owner>/<ppa>/ubuntu/dists/<suite>/Release` (exigiendo `200 OK`, anti-SSRF global).
    - Detecta soporte `zstd` local (`dpkg --version` >= `1.21.18` o `dpkg-deb --help` contiene `zstd`). Si la suite seleccionada es `!= focal` y el `dpkg` local no soporta `zstd`, aborta fail-closed con código `2` y hint explícito.
 2. **Decodificación RFC 4880 (Sección 6) y Fingerprint v4 (Sección 4.2 & 12.2):**
-   - Extrae el bloque `-----BEGIN PGP PUBLIC KEY BLOCK-----` .. `-----END PGP PUBLIC KEY BLOCK-----`, valida el **CRC-24** (`init = 0xB704CE`, `poly = 0x1864CFB`), localiza el **primer paquete Tag 6** (clave primaria v4, soportando bloques con múltiples paquetes/subkeys), y calcula `SHA-1(0x99 || len_u16be || body)`.
+   - Exige un único bloque `-----BEGIN PGP PUBLIC KEY BLOCK-----` .. `-----END PGP PUBLIC KEY BLOCK-----` (sin bloques adicionales ni texto posterior), valida el **CRC-24** (`init = 0xB704CE`, `poly = 0x1864CFB`), escanea todos los paquetes exigiendo **exactamente un paquete Tag 6** (clave primaria v4, rechazando claves intrusas concatenadas) y calcula `SHA-1(0x99 || len_u16be || body)`.
    - Comparación constante `hmac.compare_digest(computed, expected_fpr)`. Si falla → `exit 4`, `0` archivos escritos.
 3. **Escritura DEB822 compatible con APT moderno y HostGrid:**
-   - `/etc/apt/keyrings/myapt-ppa-<owner>-<ppa>.asc` (`0644`)
-   - `/etc/apt/sources.list.d/myapt-ppa-<owner>-<ppa>.sources` (`0644`) con `Signed-By: /etc/apt/keyrings/myapt-ppa-<owner>-<ppa>.asc` en una sola línea (cumple `deb822SignedByRe` de `HostGrid`).
+   - `/etc/apt/keyrings/myapt-ppa-<owner>-<ppa>.asc` (`0644`, desambiguando colisiones y sanitizando `+`, preservando copias de seguridad ante rollback)
+   - `/etc/apt/sources.list.d/myapt-ppa-<owner>-<ppa>.sources` (`0644`) con `Signed-By: /etc/apt/keyrings/<stem>.asc` en una sola línea (cumple `deb822SignedByRe` de `HostGrid`).
 
 ---
 
 ## 5. Estrategia de Captura de Logs y Salida Dual-UX (*Pass-Quiet / Fail-Verbose*)
 
 * **Salida humana por defecto (sin `--json`):** 3–6 líneas compactas con resumen (`installed`, `upgraded`, `download_bytes`, `duration_ms`, `reboot_required`). Nunca imprime el spam crudo de `dpkg`/`apt` en caso de éxito.
-* **Logs en disco:** `/var/log/myapt/<YYYYMMDDTHHMMSSZ>-<command>-<pid>.log` (`0640`, rotación a `<= 50` archivos, `<= 5 MiB` cada uno).
+* **Logs en disco:** `/var/log/myapt/<YYYYMMDDTHHMMSSZ>-<command>-<pid>-<seq>.log` (`0640`, rotación acotada exclusivamente al patrón propio de `myapt` reteniendo `<= 50` archivos, `<= 5 MiB` cada uno; `--dry-run` no escribe logs).
 * **Extractor de errores ante fallo (`rc != 0`):** busca patrones de alta señal (`^E:`, `^dpkg: error`, `postinst`, `Unmet dependencies`, `Could not get lock`, `No space left on device`, `NO_PUBKEY`, `Hash Sum mismatch`), genera `hints[]` accionables y recorta a `<= max_bytes` (`4096`).
 
 ---

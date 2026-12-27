@@ -122,7 +122,7 @@ def test_req018_hostgrid_day2_governance_guard(tmp_path: Path) -> None:
     )
     assert is_hostgrid_enrolled(cfg) is True
 
-    for blocked_cmd in ("upgrade", "remove", "autoremove"):
+    for blocked_cmd in ("upgrade", "remove", "autoremove", "fix"):
         with pytest.raises(MyAptError) as exc_hg:
             enforce_pre_mutation_guards(
                 cfg,
@@ -154,6 +154,14 @@ def test_req018_hostgrid_day2_governance_guard(tmp_path: Path) -> None:
         SafetyContext(command="install", euid=0),
         {},
     )
+
+    # BUG-09: is_hostgrid_enrolled is fail-closed on PermissionError
+    from unittest.mock import patch
+
+    with patch.object(Path, "exists", side_effect=PermissionError("denied")):
+        assert is_hostgrid_enrolled(cfg) is True
+    with patch.object(Path, "exists", side_effect=OSError("io-err")):
+        assert is_hostgrid_enrolled(cfg) is False
 
 
 def test_req017_non_tty_removals_and_protected_packages() -> None:
@@ -240,6 +248,15 @@ def test_req017_non_tty_removals_and_protected_packages() -> None:
     assert exc_prot.value.hints == (
         "Inspect impact with 'myapt plan ... --json', or pass --allow-protected only after explicit human authorization.",
     )
+
+    # H-03 & BUG-05: fix unexpected removals blocked and long removal list bounded
+    many_rm = PlanResult(
+        operation="install", to_remove=tuple(f"pkg-{i}" for i in range(25))
+    )
+    with pytest.raises(MyAptError) as exc_fix_rm:
+        enforce_plan_guards(many_rm, cfg, SafetyContext(command="fix"))
+    assert exc_fix_rm.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert "(+15 more)" in exc_fix_rm.value.message
 
     enforce_plan_guards(
         plan_protected,

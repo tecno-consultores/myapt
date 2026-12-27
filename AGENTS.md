@@ -15,8 +15,8 @@ Project `myapt` enforces **Standard QA-11X** (stacks: `python`, tier: `enterpris
 
 ## Project-Specific Invariants (`myapt`)
 
-- **Specs First (`SPEC-MYAPT-V1-CORE`):** Canonical EARS spec lives at `specs/myapt-v1-core.spec.md` (`REQ-001`..`REQ-022`, design ratified via `/grill-me`). Promote `Status: DRAFT` → `Status: APPROVED` and anchor `spec_path: "specs/myapt-v1-core.spec.md"` in `session_flight_recorder` when starting Wave 1 implementation.
+- **Specs First (`SPEC-MYAPT-V1-CORE`):** Canonical EARS spec lives at `specs/myapt-v1-core.spec.md` (`REQ-001`..`REQ-022`, `Status: APPROVED`, ratified via `/grill-me`). Anchor `spec_path: "specs/myapt-v1-core.spec.md"` in `session_flight_recorder` during `FULL_11X` tasks.
 - **Zero External Runtime Dependencies:** Pure Python `3.11+` stdlib only (`dependencies = []`); zero runtime or suggested dependencies on `aria2`, `software-properties-common`, or `gnupg`.
 - **Distribution Channel (`.deb`-Only):** Distribute exclusively via Launchpad PPA `ppa:sinfallas/stuff` (`bzr/myapt`, `Architecture: all`, Ubuntu `24.04` `setuptools>=61.0` Guard `G5`); no PyPI package and no standalone `.pyz` zipapp.
 - **License & Ecosystem Boundary (`MIT`):** Clean-room implementation (zero code copied from `apt-fast`). Never import code from `HostGrid` (`GPL-3.0-only`) or `mygit` (`GPL-2.0-only`); coordinate strictly via DEB822 files (`Signed-By: /etc/apt/keyrings/myapt-*.asc`) and CLI/JSON contracts.
-- **HostGrid Day-2 Respect (`OPS-DEPLOY-GATE-01`):** Preserve detection of `/etc/hostgrid/agent.json` blocking ungoverned `upgrade`/`remove`/`autoremove` with exit code `6` unless `--allow-managed-host` is explicitly supplied, while permitting `install` and read-only commands.
+- **HostGrid Day-2 Respect (`OPS-DEPLOY-GATE-01`):** Preserve detection of `/etc/hostgrid/agent.json` blocking ungoverned `upgrade`/`remove`/`autoremove`/`fix` with exit code `6` unless `--allow-managed-host` is explicitly supplied, while permitting `install` and read-only commands.

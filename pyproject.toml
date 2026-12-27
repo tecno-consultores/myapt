@@ -99,14 +99,19 @@ mypy_path = "src"
 [tool.mutmut]
 source_paths = ["src/myapt/"]
 only_mutate = [
+    "src/myapt/errors.py",
+    "src/myapt/locks.py",
     "src/myapt/safety.py",
     "src/myapt/openpgp.py",
     "src/myapt/net_guard.py",
+    "src/myapt/_apt_conf.py",
     "src/myapt/downloader.py",
     "src/myapt/planner.py",
     "src/myapt/config.py",
 ]
 also_copy = [
+    "pyproject.toml",
+    "mutmut_gates.py",
     "config",
     "debian",
     "architecture",
@@ -118,6 +123,7 @@ also_copy = [
     "README.md",
     "Makefile",
     "CHANGELOG.md",
+    "docker-compose.qa.yml",
 ]
 mutate_only_covered_lines = true
 pytest_add_cli_args = ["-x", "--no-cov", "-p", "no:deepeval", "-p", "no:asyncio", "--import-mode=importlib", "-m", "not integration"]

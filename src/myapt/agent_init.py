@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,11 @@ def render_agent_snippet(fmt: str = "agents-md") -> str:
             hints=("Supported formats: agents-md, claude, cursor.",),
         )
     block = f"{MARKER_START}\n{_FORMAT_HEADERS[fmt]}{_CORE_RULES}{MARKER_END}\n"
+    if len(block.encode("utf-8")) > MAX_SNIPPET_BYTES:
+        raise MyAptError(
+            ExitCode.GENERIC_ERROR,
+            f"Agent snippet exceeds maximum budget ({MAX_SNIPPET_BYTES} bytes).",
+        )
     return block
 
 
@@ -73,23 +79,49 @@ def check_agent_file(path: Path) -> bool:
 def _merge_snippet(existing: str, snippet: str) -> str:
     if _BLOCK_RE.search(existing):
         return _BLOCK_RE.sub(snippet.rstrip("\n"), existing, count=1)
-    sep = "\n\n" if existing and not existing.endswith("\n\n") else ""
-    return existing.rstrip("\n") + sep + snippet if existing else snippet
+    if not existing:
+        return snippet
+    return existing.rstrip("\n") + "\n\n" + snippet
+
+
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
+    except OSError:
+        return 0o644
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".myapt-agent-", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
+    mode = _target_file_mode(path)
+    tmp_path: Path | None = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".myapt-agent-", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
-        os.chmod(tmp_path, 0o644)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise MyAptError(
             ExitCode.GENERIC_ERROR, f"Failed writing '{path}': {exc}"
+        ) from exc
+
+
+def _read_existing_text(path: Path) -> str:
+    if not path.exists():
+        return ""
+    if not path.is_file():
+        raise MyAptError(
+            ExitCode.USAGE_ERROR, f"Refusing non-regular target path: {path}"
+        )
+    try:
+        return path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise MyAptError(
+            ExitCode.USAGE_ERROR, f"Unable to read target file '{path}': {exc}"
         ) from exc
 
 
@@ -105,7 +137,7 @@ def write_agent_snippet(
             ExitCode.USAGE_ERROR, f"Refusing to write symlink target: {path}"
         )
     snippet = render_agent_snippet(fmt)
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    existing = _read_existing_text(path)
     updated = _merge_snippet(existing, snippet)
     changed = updated != existing
     if not dry_run and changed:
@@ -127,6 +159,7 @@ def run_agent_init(
     dry_run: bool = False,
 ) -> tuple[dict[str, Any], ExitCode]:
     """Execute `myapt agent-init` in emit, --check, or --write mode."""
+    snippet = render_agent_snippet(fmt)
     if check:
         target = Path(write_path or DEFAULT_TARGET_FILES.get(fmt, "AGENTS.md"))
         present = check_agent_file(target)
@@ -139,7 +172,6 @@ def run_agent_init(
             write_agent_snippet(Path(write_path), fmt, dry_run=dry_run),
             ExitCode.OK,
         )
-    snippet = render_agent_snippet(fmt)
     return (
         {
             "format": fmt,

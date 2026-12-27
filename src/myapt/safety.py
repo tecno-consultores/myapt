@@ -49,7 +49,9 @@ ROOT_REQUIRED_COMMANDS: frozenset[str] = frozenset(
         "init",
     }
 )
-HOSTGRID_DAY2_BLOCKED: frozenset[str] = frozenset({"upgrade", "remove", "autoremove"})
+HOSTGRID_DAY2_BLOCKED: frozenset[str] = frozenset(
+    {"upgrade", "remove", "autoremove", "fix"}
+)
 NON_TTY_CONFIRM_COMMANDS: frozenset[str] = frozenset({"remove", "autoremove"})
 
 
@@ -98,8 +100,13 @@ def is_read_only_active(
 
 
 def is_hostgrid_enrolled(config: MyAptConfig) -> bool:
-    """Return True when the HostGrid agent configuration exists on this host."""
-    return Path(config.hostgrid.agent_config_path).exists()
+    """Return True when the HostGrid agent configuration exists (fail-closed on EACCES)."""
+    try:
+        return Path(config.hostgrid.agent_config_path).exists()
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _check_read_only(
@@ -149,8 +156,21 @@ def _check_non_tty_confirm(ctx: SafetyContext) -> None:
     )
 
 
-def _check_root_privileges(ctx: SafetyContext) -> None:
+def _init_targets_user_path(ctx: SafetyContext) -> bool:
+    if ctx.command != "init" or not ctx.target_path:
+        return False
+    resolved = str(Path(ctx.target_path).expanduser())
+    return not resolved.startswith("/etc/")
+
+
+def _needs_root_check(ctx: SafetyContext) -> bool:
     if ctx.command not in ROOT_REQUIRED_COMMANDS or ctx.dry_run:
+        return False
+    return not _init_targets_user_path(ctx)
+
+
+def _check_root_privileges(ctx: SafetyContext) -> None:
+    if not _needs_root_check(ctx):
         return
     uid = os.geteuid() if ctx.euid is None else ctx.euid
     if uid != 0:
@@ -205,17 +225,23 @@ def _check_protected_removals(
         )
 
 
+def _format_bounded_names(items: tuple[str, ...], limit: int = 10) -> str:
+    if len(items) <= limit:
+        return ", ".join(items)
+    return f"{', '.join(items[:limit])} ... (+{len(items) - limit} more)"
+
+
 def _check_unexpected_removals(
     plan: PlanResult,
     config: MyAptConfig,
     ctx: SafetyContext,
 ) -> None:
-    if ctx.command not in {"install", "upgrade"} or not plan.to_remove:
+    if ctx.command not in {"install", "upgrade", "fix"} or not plan.to_remove:
         return
     if ctx.allow_removals or config.safety.allow_removals:
         return
     count = len(plan.to_remove)
-    names = ", ".join(plan.to_remove)
+    names = _format_bounded_names(plan.to_remove)
     raise MyAptError(
         ExitCode.GUARDRAIL_BLOCKED,
         f"Operation would remove {count} unrequested package(s): {names}",

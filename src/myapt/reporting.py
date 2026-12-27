@@ -16,9 +16,12 @@ QUIET_OK_MAX_BYTES = 512
 _TRUNCATABLE_KEYS: tuple[str, ...] = (
     "items",
     "packages",
+    "subcommands",
     "sources",
     "ppas",
     "checks",
+    "active_locks",
+    "errors_extra",
     "to_install",
     "to_upgrade",
     "to_remove",
@@ -132,22 +135,50 @@ def _trim_largest_string(data: dict[str, Any]) -> bool:
     return True
 
 
-def _trim_once(data: dict[str, Any]) -> bool:
-    if _trim_largest_list(data):
+def _trim_error_list(payload: dict[str, Any]) -> bool:
+    errors = payload.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return False
+    if len(errors) > 1:
+        payload["errors"] = errors[:-1]
         return True
-    return _trim_largest_string(data)
+    first = str(errors[0])
+    if len(first) > 48:
+        payload["errors"] = [first[: max(24, len(first) // 2)] + "..."]
+        return True
+    return False
+
+
+def _trim_payload_messages(payload: dict[str, Any]) -> bool:
+    hints = payload.get("hints")
+    if isinstance(hints, list) and hints:
+        payload["hints"] = hints[:-1]
+        return True
+    return _trim_error_list(payload)
+
+
+def _trim_once(payload: dict[str, Any]) -> bool:
+    data = payload.get("data")
+    if isinstance(data, dict) and (
+        _trim_largest_list(data) or _trim_largest_string(data)
+    ):
+        return True
+    return _trim_payload_messages(payload)
 
 
 def _enforce_max_bytes(payload: dict[str, Any], max_bytes: int) -> str:
     encoded = _dump_minified(payload)
-    data = payload.get("data")
-    if len(encoded.encode("utf-8")) <= max_bytes or not isinstance(data, dict):
+    if len(encoded.encode("utf-8")) <= max_bytes:
         return encoded
     while len(encoded.encode("utf-8")) > max_bytes:
-        if not _trim_once(data):
+        if _trim_once(payload):
+            encoded = _dump_minified(payload)
+            continue
+        if payload.get("data") != {"truncated": True}:
             payload["data"] = {"truncated": True}
-            return _dump_minified(payload)
-        encoded = _dump_minified(payload)
+            encoded = _dump_minified(payload)
+            continue
+        return encoded
     return encoded
 
 
@@ -180,15 +211,41 @@ def build_quiet_ok_envelope(envelope: CommandEnvelope) -> CommandEnvelope:
     )
 
 
+def _format_pretty_if_allowed(
+    payload: dict[str, Any],
+    *,
+    use_quiet: bool,
+    limit: int,
+) -> str | None:
+    pretty_text = json.dumps(payload, indent=2, ensure_ascii=False)
+    if not use_quiet or len(pretty_text.encode("utf-8")) <= limit:
+        return pretty_text
+    return None
+
+
+def _serialize_payload(
+    payload: dict[str, Any],
+    *,
+    pretty: bool,
+    use_quiet: bool,
+    limit: int,
+) -> str:
+    if pretty:
+        formatted = _format_pretty_if_allowed(payload, use_quiet=use_quiet, limit=limit)
+        if formatted is not None:
+            return formatted
+    return _enforce_max_bytes(payload, limit)
+
+
 def serialize_json(envelope: CommandEnvelope, options: GlobalOptions) -> str:
     """Serialize envelope as minified (or pretty) JSON honoring --quiet-ok and --max-bytes."""
     use_quiet = options.quiet_ok and envelope.ok
     effective = build_quiet_ok_envelope(envelope) if use_quiet else envelope
     payload = envelope_to_dict(effective, pretty=options.pretty)
-    if options.pretty:
-        return json.dumps(payload, indent=2, ensure_ascii=False)
     limit = QUIET_OK_MAX_BYTES if use_quiet else options.max_bytes
-    return _enforce_max_bytes(payload, limit)
+    return _serialize_payload(
+        payload, pretty=options.pretty, use_quiet=use_quiet, limit=limit
+    )
 
 
 def _format_human_dict(val: dict[Any, Any]) -> str:
@@ -229,6 +286,6 @@ def render_human(envelope: CommandEnvelope, *, no_color: bool = False) -> str:
 
 def format_output(envelope: CommandEnvelope, options: GlobalOptions) -> str:
     """Format command envelope according to Dual-UX options."""
-    if options.json_output:
+    if options.json_output or (options.quiet_ok and envelope.ok):
         return serialize_json(envelope, options)
     return render_human(envelope, no_color=options.no_color)

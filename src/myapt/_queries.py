@@ -4,16 +4,20 @@
 
 from __future__ import annotations
 
+import re
 import subprocess  # nosec B404
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from myapt.apt_runner import build_noninteractive_env
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import AptCommandSpec
-from myapt.planner import PlanRequest, build_noninteractive_env, parse_simulation_output
+from myapt.planner import PlanRequest, parse_simulation_output
 from myapt.safety import validate_package_specs
 
 ProbeRunner = Callable[[AptCommandSpec], subprocess.CompletedProcess[str]]
+_PRIORITY_LINE_RE = re.compile(r"^-?\d+\s+\S+")
+_MAX_QUERY_LIMIT = 10000
 
 
 def run_probe_cmd(
@@ -33,9 +37,19 @@ def run_probe_cmd(
         return None
 
 
+def validate_query_limit(limit: int) -> int:
+    """Validate `--limit` argument is within `[1, 10000]`."""
+    if limit < 1 or limit > _MAX_QUERY_LIMIT:
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            f"Invalid --limit value: {limit} (must be between 1 and {_MAX_QUERY_LIMIT}).",
+        )
+    return limit
+
+
 def _parse_dpkg_query_line(line: str) -> tuple[str, str] | None:
     parts = line.split("\t")
-    if len(parts) == 3 and "installed" in parts[2]:
+    if len(parts) == 3 and parts[2].strip().endswith(" installed"):
         return parts[0], parts[1]
     return None
 
@@ -49,14 +63,16 @@ def _collect_installed_pairs(stdout: str) -> dict[str, str]:
     return result
 
 
-def installed_versions(runner: ProbeRunner) -> dict[str, str]:
+def installed_versions(runner: ProbeRunner, *, strict: bool = False) -> dict[str, str]:
     """Return mapping of installed package names to installed versions."""
     proc = run_probe_cmd(
         runner,
-        ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Status}\n"],
+        ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Status}\n"],
         timeout_sec=20,
     )
     if not proc or proc.returncode != 0:
+        if strict:
+            raise MyAptError(ExitCode.GENERIC_ERROR, "dpkg-query failed.")
         return {}
     return _collect_installed_pairs(proc.stdout)
 
@@ -104,8 +120,8 @@ def paginate_items(
     *,
     extra: dict[str, Any],
 ) -> dict[str, Any]:
-    """Slice list items to `limit` and attach count/total/truncated metadata."""
-    safe_limit = max(1, limit)
+    """Slice list items to validated `limit` and attach count/total/truncated metadata."""
+    safe_limit = validate_query_limit(limit)
     sliced = items[:safe_limit]
     return {
         **extra,
@@ -125,12 +141,13 @@ def run_search(
 ) -> dict[str, Any]:
     """Execute read-only `apt-cache search` and format bounded results."""
     clean_query = _validate_search_query(query)
+    safe_limit = validate_query_limit(limit)
     installed = installed_versions(runner)
     proc = run_probe_cmd(runner, ["apt-cache", "search", "--", clean_query], 30)
     if proc is None or proc.returncode != 0:
         raise MyAptError(ExitCode.GENERIC_ERROR, "apt-cache search failed.")
     hits = _parse_search_lines(proc.stdout, installed, installed_only=installed_only)
-    return paginate_items(hits, limit, extra={"query": clean_query})
+    return paginate_items(hits, safe_limit, extra={"query": clean_query})
 
 
 def _normalize_policy_val(line: str) -> str | None:
@@ -143,7 +160,7 @@ def _apply_policy_line(state: dict[str, Any], stripped: str) -> None:
         state["installed"] = _normalize_policy_val(stripped)
     elif stripped.startswith("Candidate:"):
         state["candidate"] = _normalize_policy_val(stripped)
-    elif state["origin"] is None and stripped.startswith(("500 ", "100 ", "990 ")):
+    elif state["origin"] is None and _PRIORITY_LINE_RE.match(stripped):
         state["origin"] = stripped
 
 
@@ -188,9 +205,24 @@ def _parse_policy_stdout(stdout: str) -> list[dict[str, Any]]:
     return items
 
 
+def _find_missing_policy_pkgs(
+    requested: Sequence[str],
+    items: Sequence[dict[str, Any]],
+) -> list[str]:
+    found = {str(item["package"]) for item in items}
+    missing: list[str] = []
+    for spec in requested:
+        base = spec.split("=", 1)[0].split("/", 1)[0]
+        if base not in found and base.split(":", 1)[0] not in found:
+            missing.append(spec)
+    return missing
+
+
 def run_policy(
     packages: Sequence[str],
     runner: ProbeRunner,
+    *,
+    limit: int = 50,
 ) -> dict[str, Any]:
     """Execute read-only `apt-cache policy` for validated package names."""
     if not packages:
@@ -198,18 +230,21 @@ def run_policy(
             ExitCode.USAGE_ERROR,
             "Command 'policy' requires at least one package name.",
         )
+    safe_limit = validate_query_limit(limit)
     validated = validate_package_specs(packages)
     proc = run_probe_cmd(runner, ["apt-cache", "policy", "--", *validated], 20)
     if proc is None or proc.returncode != 0:
         raise MyAptError(ExitCode.GENERIC_ERROR, "apt-cache policy failed.")
     items = _parse_policy_stdout(proc.stdout)
-    return {"count": len(items), "items": items}
+    missing = _find_missing_policy_pkgs(validated, items)
+    extra: dict[str, Any] = {"missing": missing} if missing else {}
+    return paginate_items(items, safe_limit, extra=extra)
 
 
 def _list_manual(runner: ProbeRunner) -> list[dict[str, Any]]:
     proc = run_probe_cmd(runner, ["apt-mark", "showmanual"], 20)
     if proc is None or proc.returncode != 0:
-        return []
+        raise MyAptError(ExitCode.GENERIC_ERROR, "apt-mark showmanual failed.")
     installed = installed_versions(runner)
     return [
         {"name": pkg, "version": installed.get(pkg, "")}
@@ -225,7 +260,7 @@ def _list_upgradable(
 ) -> list[dict[str, Any]]:
     proc = run_probe_cmd(runner, ["apt-get", "-s", "upgrade"], 30)
     if proc is None or proc.returncode != 0:
-        return []
+        raise MyAptError(ExitCode.GENERIC_ERROR, "apt-get -s upgrade failed.")
     plan = parse_simulation_output(
         PlanRequest("upgrade", security_only=security_only),
         proc.stdout,
@@ -238,7 +273,7 @@ def _list_upgradable(
 def _list_installed(runner: ProbeRunner) -> list[dict[str, Any]]:
     return [
         {"name": name, "version": ver}
-        for name, ver in sorted(installed_versions(runner).items())
+        for name, ver in sorted(installed_versions(runner, strict=True).items())
     ]
 
 
@@ -249,11 +284,14 @@ def run_list(
     limit: int = 50,
 ) -> dict[str, Any]:
     """List packages filtered by installed, manual, upgradable, or security."""
+    safe_limit = validate_query_limit(limit)
     dispatch: dict[str, Callable[[], list[dict[str, Any]]]] = {
         "manual": lambda: _list_manual(runner),
         "upgradable": lambda: _list_upgradable(runner, security_only=False),
         "security": lambda: _list_upgradable(runner, security_only=True),
         "installed": lambda: _list_installed(runner),
     }
-    items = dispatch.get(mode, dispatch["installed"])()
-    return paginate_items(items, limit, extra={"filter": mode})
+    handler = dispatch.get(mode)
+    if handler is None:
+        raise MyAptError(ExitCode.USAGE_ERROR, f"Unsupported list filter: {mode!r}")
+    return paginate_items(handler(), safe_limit, extra={"filter": mode})

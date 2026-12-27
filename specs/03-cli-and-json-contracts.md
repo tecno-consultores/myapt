@@ -10,8 +10,8 @@
 
 ## 1. Flags Globales, Variable `MYAPT_JSON=1` y Agrupación de `--help`
 
-- **Common options:** `--config PATH`, `--version`, `--help`, `--no-color`.
-- **AI / Automation options:** `--json` (también activable globalmente vía `MYAPT_JSON=1`), `--pretty`, `--quiet-ok`, `--max-bytes N` (default `4096`), `--dry-run`.
+- **Common options:** `--config PATH`, `--version` (válido antes o después del subcomando), `--help`, `--no-color` (la salida humana es texto plano sin códigos ANSI por defecto; aceptado junto con `NO_COLOR`).
+- **AI / Automation options:** `--json` (también activable globalmente vía `MYAPT_JSON=1`; `myapt --json` sin subcomando devuelve ayuda en JSON), `--pretty`, `--quiet-ok` (emite resumen JSON `<= 512 bytes` en éxito incluso sin `--json` o con `--pretty`), `--max-bytes N` (default `4096`, acota `data`, `errors[]` y `hints[]`), `--dry-run` (sin escrituras ni logs en `/var/log/myapt`).
 - **Salida humana por defecto:** ultracompacta (3–6 líneas resumen, capturando todo el output crudo de `dpkg` en `/var/log/myapt/`), ahorrando ~95% de tokens incluso si un agente olvida pasar `--json`.
 
 ---
@@ -23,11 +23,11 @@
 | Subcomando | Flags principales | Propósito y Límite de Bytes |
 | :--- | :--- | :--- |
 | `myapt capabilities` | `[--command PREFIX]` | Descubrimiento máquina de subcomandos, flags, exit codes y políticas `[safety]`/`[ppa]`/`[hostgrid]`. |
-| `myapt context` | `[--max-bytes 4096]` | Fotografía única del nodo (`distro`, `codename`, `arch`, `dpkg_healthy`, `dpkg_zstd_supported`, `active_locks`, `repos_count`, `upgradable`, `security_upgradable`, `reboot_required`, `hostgrid_enrolled`, `disk_free_mb`). |
-| `myapt doctor` | — | Diagnóstico de salud (`apt-get`, `dpkg --audit`, soporte `zstd`, locks, keyrings, `Trusted: yes`, disco `>= 256 MiB`, HostGrid, proxy) con `PASS`/`WARN`/`FAIL`/`SKIPPED`. |
-| `myapt plan <op> [pkgs...]` | `<install\|upgrade\|remove\|purge>`, `[--security-only]` | Simulación `apt-get -s` estructurada (`to_install`, `to_upgrade`, `to_remove`, `download_bytes`, `disk_delta_bytes`, `guarded_removals`). |
+| `myapt context` | `[--max-bytes 4096]` | Fotografía única del nodo (`distro`, `codename`, `arch`, `dpkg_healthy`, `dpkg_zstd_supported`, `active_locks`, `repos_count`, `upgradable_count`, `security_upgradable_count`, `reboot_required`, `hostgrid_enrolled`, `hostgrid_governance_enforced`, `disk_free_mb`, y `degraded: true` si falla la sonda de simulación). |
+| `myapt doctor` | — | Diagnóstico de salud (`apt-get`, `dpkg --audit`, soporte `zstd`, locks, keyrings, repos sin firma `Trusted: yes` o sin `Signed-By`, disco `>= 256 MiB`, HostGrid, proxy en config o `apt.conf(.d)`) con `PASS`/`WARN`/`FAIL`/`SKIPPED`. |
+| `myapt plan <op> [pkgs...]` | `<install\|upgrade\|remove\|purge>`, `[--security-only]`, `[--full]`, `[--no-recommends]` | Simulación `apt-get -s` estructurada con enriquecimiento `--print-uris` (`to_install`, `to_upgrade`, `to_remove`, `kept_back`, `download_bytes`, `disk_delta_bytes`, `guarded_removals`, `conflicts`). |
 | `myapt search <query>` | `[--limit 20]`, `[--installed-only]` | Búsqueda compacta de paquetes (`name`, `version`, `installed`, `summary`). |
-| `myapt policy <pkg...>` | — | Versiones `installed` vs `candidate` y origen/repositorio de cada paquete. |
+| `myapt policy <pkg...>` | `[--limit 50]` | Versiones `installed` vs `candidate`, origen/repositorio y lista `missing` de paquetes inexistentes. |
 | `myapt list` | `[--upgradable\|--installed\|--manual\|--security]`, `[--limit 50]` | Listado filtrado y acotado a `--max-bytes`. |
 | `myapt ppa list` | — | Lista PPAs DEB822 configurados (`owner/ppa`, `suite`, `key_file`, `managed_by_myapt`, `enabled`). |
 | `myapt repo list` | — | Lista fuentes APT (`.sources` + `.list`) con URI, suite, estado de firma y `signed_by`. |
@@ -42,7 +42,7 @@
 | `myapt remove <pkgs...>` | `[--purge]`, `[--autoremove]`, `[--yes]`, `[--allow-protected]`, `[--allow-managed-host]`, `[--quiet-ok]` | Desinstala paquetes protegiendo críticos y exigiendo `--yes` en non-TTY. |
 | `myapt autoremove` | `[--purge]`, `[--yes]`, `[--allow-protected]`, `[--allow-managed-host]`, `[--quiet-ok]` | Limpia dependencias huérfanas bajo los mismos guardrails. |
 | `myapt clean` | `[--autoclean]`, `[--quiet-ok]` | Libera `/var/cache/apt/archives/` reportando `freed_bytes`. |
-| `myapt fix` | `[--quiet-ok]` | Recupera estado interrumpido (`dpkg --configure -a` + `apt-get -f install`) con diagnóstico acotado. |
+| `myapt fix` | `[--allow-removals]`, `[--allow-protected]`, `[--allow-managed-host]`, `[--quiet-ok]` | Recupera estado interrumpido (`dpkg --configure -a` + simulación `apt-get -s -f install` con guardrails + `apt-get -f install`) con diagnóstico acotado (bloqueado en hosts HostGrid salvo `--allow-managed-host`). |
 | `myapt ppa add <owner/ppa>` | `[--suite CODENAME]`, `[--no-update]`, `[--quiet-ok]` | Añade PPAs terceros (PHP, Python, etc.) en DEB822 + keyring `/etc/apt/keyrings/*.asc` con sonda `Release`, chequeo `zstd` y verificación OpenPGP v4. |
 | `myapt ppa remove <owner/ppa>` | `[--keep-key]`, `[--quiet-ok]` | Elimina `.sources` (y `.asc`) gestionados por `myapt`. |
 | `myapt repo add <name>` | `--uri`, `--suite`, `--components`, `--key-url` + `--key-fingerprint` (o `--key-file`), `[--arch]`, `[--no-update]`, `[--quiet-ok]` | Añade repositorios terceros firmados (Docker, Postgres, NodeSource) en DEB822. |
@@ -84,17 +84,17 @@
 
 ### 4.4 Bloqueo por Guardrail — HostGrid Día 2 (`exit_code: 6`)
 ```json
-{"schema_version":"1.0","command":"upgrade","ok":false,"exit_code":6,"data":{"guardrail":"hostgrid_managed_host","agent_config":"/etc/hostgrid/agent.json"},"errors":["Host is enrolled in HostGrid Day-2 governance; direct live upgrades are blocked by OPS-DEPLOY-GATE-01."],"hints":["Create a governed PatchPlan via hostgrid-mcp (propose_patch_plan), or re-run with --allow-managed-host after explicit human authorization."]}
+{"schema_version":"1.0","command":"upgrade","ok":false,"exit_code":6,"data":{"guardrail":"hostgrid_managed_host","agent_config":"/etc/hostgrid/agent.json"},"errors":["Host is enrolled in HostGrid Day-2 governance; direct live upgrades and removals are blocked by OPS-DEPLOY-GATE-01."],"hints":["Create a governed PatchPlan via hostgrid-mcp (propose_patch_plan), or re-run with --allow-managed-host after explicit human authorization."]}
 ```
 
 ### 4.5 Bloqueo por Remoción Inesperada (`exit_code: 6`)
 ```json
-{"schema_version":"1.0","command":"install","ok":false,"exit_code":6,"data":{"guardrail":"unexpected_removals","to_remove":["gitlab-runner"]},"errors":["Installation would remove 1 unrequested package: gitlab-runner"],"hints":["Inspect conflicts with 'myapt plan install ops-11x-target-host --json', or pass --allow-removals if intended."]}
+{"schema_version":"1.0","command":"install","ok":false,"exit_code":6,"data":{"guardrail":"unexpected_removals","to_remove":["gitlab-runner"]},"errors":["Operation would remove 1 unrequested package(s): gitlab-runner"],"hints":["Inspect conflicts with 'myapt plan ... --json', or pass --allow-removals if intended."]}
 ```
 
 ### 4.6 Fallo de `dpkg` — *Fail-Verbose* acotado (`exit_code: 1`)
 ```json
-{"schema_version":"1.0","command":"install","ok":false,"exit_code":1,"data":{"stage":"dpkg","log_path":"/var/log/myapt/20261223T185501Z-install-412.log","truncated":false},"errors":["dpkg: error processing package nginx (--configure): installed nginx package post-installation script subprocess returned error exit status 1","E: Sub-process /usr/bin/dpkg returned an error code (1)"],"hints":["Inspect /var/log/myapt/20261223T185501Z-install-412.log or run 'myapt fix --json' after resolving port 80 conflict."]}
+{"schema_version":"1.0","command":"install","ok":false,"exit_code":1,"data":{"stage":"dpkg","log_path":"/var/log/myapt/20261223T185501Z-install-412-1.log","truncated":false,"errors_extra":["E: Sub-process /usr/bin/dpkg returned an error code (1)"]},"errors":["dpkg: error processing package nginx (--configure): installed nginx package post-installation script subprocess returned error exit status 1"],"hints":["Inspect /var/log/myapt/20261223T185501Z-install-412-1.log or run 'myapt fix --json' after resolving port 80 conflict."]}
 ```
 
 ---

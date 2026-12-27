@@ -24,6 +24,7 @@ from myapt.models import (
     AptRunOutcome,
     AutoremoveRequest,
     DownloadReport,
+    FixRequest,
     InstallRequest,
     MyAptConfig,
     PlanResult,
@@ -54,30 +55,45 @@ def _dpkg_args(env: OpsEnv, tail: Sequence[str]) -> tuple[str, ...]:
     return ("dpkg", *env.extra_dpkg_args, *tail)
 
 
+def _safe_deb_size(path: Path) -> int:
+    try:
+        return path.stat().st_size if path.is_file() and path.suffix == ".deb" else 0
+    except OSError:
+        return 0
+
+
 def _measure_cache_bytes(cache_dir: Path) -> int:
     if not cache_dir.is_dir():
         return 0
-    return sum(
-        p.stat().st_size
-        for p in cache_dir.iterdir()
-        if p.is_file() and p.suffix == ".deb"
-    )
+    try:
+        return sum(_safe_deb_size(p) for p in cache_dir.iterdir())
+    except OSError:
+        return 0
+
+
+@dataclass(frozen=True)
+class _SimCall:
+    request: PlanRequest
+    tail: tuple[str, ...]
+    write_log: bool = True
 
 
 def _simulate_ops_plan(
-    req: PlanRequest,
+    sim: _SimCall,
     config: MyAptConfig,
     env: OpsEnv,
-    tail: Sequence[str],
 ) -> PlanResult:
     timeout = min(config.defaults.update_timeout_sec, 120)
     call = AptExecCall(
-        _apt_args(config, env, ["-s", *tail]), f"plan-{req.operation}", timeout
+        _apt_args(config, env, ["-s", *sim.tail]),
+        f"plan-{sim.request.operation}",
+        timeout,
+        write_log=sim.write_log,
     )
     outcome = execute_apt(call, config, env=env.runner_env)
     raise_on_apt_failure(outcome, config, stage="plan", env=env.runner_env)
     return parse_simulation_output(
-        req,
+        sim.request,
         outcome.stdout,
         outcome.stderr,
         frozenset(config.safety.protected_packages),
@@ -213,6 +229,21 @@ def _execute_downloaded_apt(
     return outcome
 
 
+def _execute_native_download_only(
+    tail: Sequence[str],
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> AptRunOutcome:
+    call = AptExecCall(
+        _apt_args(config, env, ["-y", "--download-only", *tail]),
+        "download-only",
+        config.defaults.apt_timeout_sec,
+    )
+    outcome = execute_apt(call, config, env=env.runner_env)
+    raise_on_apt_failure(outcome, config, stage="download", env=env.runner_env)
+    return outcome
+
+
 def _maybe_pre_update(req: InstallRequest, config: MyAptConfig, env: OpsEnv) -> None:
     if req.update and not req.dry_run:
         op_update(config, env=env)
@@ -228,6 +259,8 @@ def _finalize_install(
     tail = _install_tail(req, config)
     dl_report = _resolve_and_fetch(tail, config, env)
     if req.download_only:
+        if dl_report.download_engine == "apt-native":
+            _execute_native_download_only(tail, config, env)
         return {"download_only": True, **dl_report.to_dict()}
     outcome = _execute_downloaded_apt(tail, dl_report, config, env)
     metrics = _build_install_metrics(plan, dl_report, started, env)
@@ -249,7 +282,9 @@ def op_install(
     tail = _install_tail(req, config)
     _maybe_pre_update(req, config, active)
     plan = _simulate_ops_plan(
-        PlanRequest("install", req.packages), config, active, tail
+        _SimCall(PlanRequest("install", req.packages), tuple(tail), not req.dry_run),
+        config,
+        active,
     )
     enforce_plan_guards(
         plan,
@@ -273,6 +308,37 @@ def _upgrade_tail(req: UpgradeRequest, plan: PlanResult) -> list[str]:
 
 def _plan_has_changes(plan: PlanResult) -> bool:
     return bool(plan.to_upgrade or plan.to_install or plan.to_remove)
+
+
+def _simulate_upgrade_plan(
+    req: UpgradeRequest,
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> PlanResult:
+    sim_tail = ("full-upgrade",) if req.full else ("upgrade",)
+    initial = _simulate_ops_plan(
+        _SimCall(
+            PlanRequest("upgrade", security_only=req.security_only),
+            sim_tail,
+            not req.dry_run,
+        ),
+        config,
+        env,
+    )
+    if not req.security_only:
+        return initial
+    if not initial.to_upgrade:
+        return PlanResult(operation="upgrade")
+    exact_tail = ("install", "--only-upgrade", "--", *initial.to_upgrade)
+    return _simulate_ops_plan(
+        _SimCall(
+            PlanRequest("upgrade", packages=initial.to_upgrade),
+            exact_tail,
+            not req.dry_run,
+        ),
+        config,
+        env,
+    )
 
 
 def _apply_upgrade(
@@ -302,13 +368,7 @@ def op_upgrade(
 ) -> dict[str, Any]:
     """Simulate, guard, parallel-download, and execute package upgrades."""
     active = OpsEnv() if env is None else env
-    sim_tail = ["full-upgrade"] if req.full else ["upgrade"]
-    plan = _simulate_ops_plan(
-        PlanRequest("upgrade", security_only=req.security_only),
-        config,
-        active,
-        sim_tail,
-    )
+    plan = _simulate_upgrade_plan(req, config, active)
     enforce_plan_guards(
         plan,
         config,
@@ -337,7 +397,11 @@ def op_remove(
     tail = (
         [verb, "--auto-remove", "--", *pkgs] if req.autoremove else [verb, "--", *pkgs]
     )
-    plan = _simulate_ops_plan(PlanRequest(verb, pkgs), config, active, tail)
+    plan = _simulate_ops_plan(
+        _SimCall(PlanRequest(verb, pkgs), tuple(tail), not req.dry_run),
+        config,
+        active,
+    )
     enforce_plan_guards(
         plan,
         config,
@@ -372,7 +436,11 @@ def op_autoremove(
     started = time.monotonic()
     active = OpsEnv() if env is None else env
     tail = ["autoremove", "--purge"] if req.purge else ["autoremove"]
-    plan = _simulate_ops_plan(PlanRequest("remove"), config, active, tail)
+    plan = _simulate_ops_plan(
+        _SimCall(PlanRequest("remove"), tuple(tail), not req.dry_run),
+        config,
+        active,
+    )
     enforce_plan_guards(
         plan,
         config,
@@ -427,15 +495,36 @@ def op_fix(
     config: MyAptConfig,
     *,
     dry_run: bool = False,
+    request: FixRequest | None = None,
     env: OpsEnv | None = None,
 ) -> dict[str, Any]:
-    """Recover interrupted dpkg/APT state (`dpkg --configure -a` + `apt-get -f install`)."""
+    """Simulate, guard removals/protected pkgs, and recover interrupted dpkg/APT state."""
     started = time.monotonic()
     active = OpsEnv() if env is None else env
-    if dry_run:
-        plan = _simulate_ops_plan(
-            PlanRequest("install"), config, active, ["-f", "install"]
+    eff = (
+        FixRequest(dry_run=dry_run)
+        if request is None
+        else FixRequest(
+            allow_removals=request.allow_removals,
+            allow_protected=request.allow_protected,
+            dry_run=request.dry_run or dry_run,
         )
+    )
+    plan = _simulate_ops_plan(
+        _SimCall(PlanRequest("install"), ("-f", "install"), not eff.dry_run),
+        config,
+        active,
+    )
+    enforce_plan_guards(
+        plan,
+        config,
+        SafetyContext(
+            command="fix",
+            allow_removals=eff.allow_removals,
+            allow_protected=eff.allow_protected,
+        ),
+    )
+    if eff.dry_run:
         return {"dry_run": True, **plan.to_dict()}
     dpkg_call = AptExecCall(
         _dpkg_args(active, ["--configure", "-a"]),

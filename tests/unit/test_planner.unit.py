@@ -97,7 +97,7 @@ def test_req013_parse_simulation_output_and_security_filter() -> None:
     assert full.to_upgrade == ("openssl", "curl")
     assert full.to_remove == ("old-tool", "openssh-server")
     assert full.kept_back == ("linux-generic", "linux-headers-generic")
-    assert full.download_bytes == 2_500_000
+    assert full.download_bytes == 1_500_000
     assert full.disk_delta_bytes == 12_500_000
     assert full.guarded_removals == ("openssh-server",)
 
@@ -134,6 +134,31 @@ def test_req013_parse_simulation_output_and_security_filter() -> None:
     assert build_simulation_cmd(PlanRequest("upgrade"), slow_cfg).timeout_sec == 120
     rm_spec = build_simulation_cmd(PlanRequest("remove", ("curl",)), fast_cfg)
     assert rm_spec.args[-3:] == ("remove", "--", "curl")
+    # Conflict list captures inline ': Depends:' lines and is capped at 12
+    inline_dep = parse_simulation_output(
+        PlanRequest("install", ("bad",)),
+        "",
+        " bad : Depends: missing (>= 2.0) but it is not installable\n",
+        protected,
+    )
+    assert inline_dep.conflicts == (
+        "bad : Depends: missing (>= 2.0) but it is not installable",
+    )
+    # Ubuntu phased upgrades parsed into kept_back
+    phased = parse_simulation_output(
+        PlanRequest("upgrade"),
+        "The following upgrades have been deferred due to phasing:\n  foo bar\n",
+        "",
+        protected,
+    )
+    assert phased.kept_back == ("foo", "bar")
+    # PlanRequest --full and --no-recommends flags
+    full_spec = build_simulation_cmd(PlanRequest("upgrade", full=True), fast_cfg)
+    assert "full-upgrade" in full_spec.args
+    norec_spec = build_simulation_cmd(
+        PlanRequest("install", ("curl",), no_recommends=True), fast_cfg
+    )
+    assert "--no-install-recommends" in norec_spec.args
     # Conflict list capped at 12
     many_err = "\n".join(f"E: err {i}" for i in range(20))
     capped = parse_simulation_output(PlanRequest("upgrade"), "", many_err, protected)
@@ -192,3 +217,36 @@ def test_req013_simulate_plan_runner_paths() -> None:
     with pytest.raises(MyAptError) as exc_to:
         simulate_plan(PlanRequest("upgrade"), cfg, runner=timeout_runner)
     assert exc_to.value.exit_code == ExitCode.GENERIC_ERROR
+
+
+def test_req013_simulate_plan_enriches_download_bytes_and_handles_oserror() -> None:
+    """REQ-013 / H-04: Real apt-get -s without 'Need to get' enriches download_bytes via --print-uris."""
+    cfg = MyAptConfig()
+
+    def real_format_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        if "--print-uris" in spec.args:
+            return subprocess.CompletedProcess(
+                list(spec.args),
+                0,
+                "'http://mirror/hello.deb' hello.deb 26068 SHA256:abcd\n",
+                "",
+            )
+        return subprocess.CompletedProcess(
+            list(spec.args),
+            0,
+            "Inst hello (2.10 Ubuntu:24.04/noble [amd64])\n",
+            "",
+        )
+
+    enriched = simulate_plan(
+        PlanRequest("install", ("hello",)), cfg, runner=real_format_runner
+    )
+    assert enriched.to_install == ("hello",)
+    assert enriched.download_bytes == 26068
+
+    def oserr_runner(_spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        raise PermissionError("blocked")
+
+    with pytest.raises(MyAptError) as exc_os:
+        simulate_plan(PlanRequest("upgrade"), cfg, runner=oserr_runner)
+    assert exc_os.value.exit_code == ExitCode.GENERIC_ERROR

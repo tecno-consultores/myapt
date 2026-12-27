@@ -58,7 +58,18 @@ def _extract_armor_lines(armored_text: str) -> list[str]:
             ExitCode.NETWORK_INTEGRITY_ERROR,
             "Invalid OpenPGP ASCII armor: missing BEGIN/END PGP PUBLIC KEY BLOCK markers.",
         ) from exc
+    if lines.count(_BEGIN_MARKER) > 1 or any(lines[end + 1 :]):
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "Invalid OpenPGP ASCII armor: multiple blocks or trailing data after END marker.",
+        )
     return lines[start:end]
+
+
+def extract_canonical_armor(armored_text: str) -> str:
+    """Return canonical single ASCII-armored PGP public key block without extraneous lines."""
+    inner = _extract_armor_lines(armored_text)
+    return "\n".join([_BEGIN_MARKER, *inner, _END_MARKER]) + "\n"
 
 
 def _find_body_start(inner_lines: list[str]) -> int:
@@ -183,21 +194,32 @@ def _parse_next_packet(data: bytes, offset: int) -> tuple[int, bytes, int]:
     return tag, data[body_start:body_end], body_end
 
 
-def _find_primary_public_key_body(raw_packets: bytes) -> bytes:
+def _collect_primary_public_keys(raw_packets: bytes) -> list[bytes]:
     offset = 0
-    for _ in range(len(raw_packets)):
-        if offset >= len(raw_packets):
-            break
+    primaries: list[bytes] = []
+    while offset < len(raw_packets):
         tag, body, next_offset = _parse_next_packet(raw_packets, offset)
         if tag == _TAG_PUBLIC_KEY:
-            return body
+            primaries.append(body)
         if next_offset <= offset:
             break
         offset = next_offset
-    raise MyAptError(
-        ExitCode.NETWORK_INTEGRITY_ERROR,
-        "OpenPGP key block contains no primary Public-Key packet (Tag 6).",
-    )
+    return primaries
+
+
+def _find_primary_public_key_body(raw_packets: bytes) -> bytes:
+    primaries = _collect_primary_public_keys(raw_packets)
+    if not primaries:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "OpenPGP key block contains no primary Public-Key packet (Tag 6).",
+        )
+    if len(primaries) > 1:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "OpenPGP key block contains multiple primary Public-Key packets (Tag 6).",
+        )
+    return primaries[0]
 
 
 def compute_v4_fingerprint_from_body(body: bytes) -> str:

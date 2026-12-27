@@ -62,6 +62,9 @@ clean_scope_dir() {
     "${dir}"/.agents/.cache/.session_checkpoint.*.tmp "${dir}"/.agents/.active_task.*.tmp \
     "${dir}"/*.tsbuildinfo "${dir}"/sinfallas-mcp-qa-11x-*.tgz "${dir}/karate.jar" "${dir}"/karate-*.jar 2>/dev/null || true
 
+  local has_obj=false
+  [ -d "${dir}/obj" ] && has_obj=true
+
   rm -rf \
     "${dir}/.pnpm-store" "${dir}/.turbo" "${dir}/.pytest_cache" "${dir}/.mypy_cache" "${dir}/.ruff_cache" \
     "${dir}/.hypothesis" "${dir}/.schemathesis" "${dir}/.tox" "${dir}/.nox" "${dir}/.uv" "${dir}/.eggs" \
@@ -79,7 +82,7 @@ clean_scope_dir() {
     "${dir}/.gocache" "${dir}/.golangci-cache" 2>/dev/null || true
 
   if [ -n "${dir}" ] && [ -d "${dir}/bin" ] && [ ! -L "${dir}/bin" ]; then
-    if [ -d "${dir}/obj" ] || compgen -G "${dir}/*.csproj" >/dev/null 2>&1 || compgen -G "${dir}/*.sln" >/dev/null 2>&1; then
+    if [ "${has_obj}" = true ] || compgen -G "${dir}/*.csproj" >/dev/null 2>&1 || compgen -G "${dir}/*.sln" >/dev/null 2>&1; then
       rm -rf "${dir:?}/bin" 2>/dev/null || true
     fi
   fi
@@ -168,7 +171,7 @@ ${meta}
 EOF
     case "${wdir}" in
       "" | "<no value>") continue ;;
-      "${REPO_ROOT}"* | "${HOME}/.cache/qa_mcp_cleanroom_"* | /tmp/qa_mcp_cleanroom_* | "${TMPDIR:-/tmp}/qa_mcp_cleanroom_"* | /tmp/qa-11x-* | "${TMPDIR:-/tmp}/qa-11x-"* | /tmp/qa11x-* | "${TMPDIR:-/tmp}/qa11x-"*)
+      "${REPO_ROOT}" | "${REPO_ROOT}/"* | "${HOME}/.cache/qa_mcp_cleanroom_"* | /tmp/qa_mcp_cleanroom_* | "${TMPDIR:-/tmp}/qa_mcp_cleanroom_"* | /tmp/qa-11x-* | "${TMPDIR:-/tmp}/qa-11x-"* | /tmp/qa11x-* | "${TMPDIR:-/tmp}/qa11x-"*)
         if [ "${cstatus}" = "restarting" ]; then
           docker update --restart=no "${cid}" >/dev/null 2>&1 || true
         fi

@@ -1,25 +1,28 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
-"""Hardened stdlib HTTP fetch, retry, HEAD probe, and Range streaming helpers."""
+"""Hardened stdlib HTTP fetch, retry, HEAD probe, and bounded Range streaming helpers."""
 
 from __future__ import annotations
 
+import http.client
 import ssl
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from myapt import __version__
 from myapt.errors import ExitCode, MyAptError, redact_secrets
 from myapt.net_guard import DnsResolver, NetPolicy, build_safe_opener, validate_url
 
 RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
 MAX_BACKOFF_SEC = 10.0
 STREAM_CHUNK_BYTES = 65536
-_USER_AGENT = "myapt/0.1.0 (Python-stdlib; Ops-11X)"
+MAX_FETCH_BYTES = 2 * 1024 * 1024
+_USER_AGENT = f"myapt/{__version__} (Python-stdlib; Ops-11X)"
 
 
 @dataclass(frozen=True)
@@ -33,9 +36,23 @@ class HttpRequestOptions:
     resolver: DnsResolver | None = None
     ssl_context: ssl.SSLContext | None = None
     sleep_fn: Callable[[float], None] = time.sleep
+    max_bytes: int | None = None
 
 
-def _backoff_delay(attempt: int) -> float:
+def _parse_retry_after(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        return None
+    return min(MAX_BACKOFF_SEC, parsed) if parsed >= 0 else None
+
+
+def _backoff_delay(attempt: int, retry_after: str | None = None) -> float:
+    from_header = _parse_retry_after(retry_after)
+    if from_header is not None:
+        return from_header
     return min(MAX_BACKOFF_SEC, float(0.5 * (2**attempt)))
 
 
@@ -53,11 +70,45 @@ def _make_request(
     )
 
 
+def _check_deadline(deadline: float, timeout_sec: int) -> None:
+    if time.monotonic() > deadline:
+        raise TimeoutError(f"HTTP request exceeded total timeout of {timeout_sec}s")
+
+
+def _read_bounded_bytes(
+    resp: Any,
+    max_bytes: int,
+    deadline: float,
+    timeout_sec: int,
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        _check_deadline(deadline, timeout_sec)
+        chunk = resp.read(min(STREAM_CHUNK_BYTES, max_bytes - total + 1))
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > max_bytes:
+            raise MyAptError(
+                ExitCode.NETWORK_INTEGRITY_ERROR,
+                f"HTTP response exceeded maximum allowed size ({max_bytes} bytes).",
+            )
+        chunks.append(chunk)
+
+
 def _open_once(
     req: urllib.request.Request,
     opts: HttpRequestOptions,
 ) -> tuple[int, dict[str, str], bytes]:
-    validate_url(req.full_url, opts.policy, resolver=opts.resolver)
+    deadline = time.monotonic() + opts.timeout_sec
+    limit = MAX_FETCH_BYTES if opts.max_bytes is None else opts.max_bytes
+    validate_url(
+        req.full_url,
+        opts.policy,
+        resolver=opts.resolver,
+        skip_dns_for_proxy=bool(opts.proxy_url),
+    )
     opener = build_safe_opener(
         opts.policy,
         proxy_url=opts.proxy_url,
@@ -67,7 +118,11 @@ def _open_once(
     with opener.open(req, timeout=opts.timeout_sec) as resp:  # nosec B310
         status = int(getattr(resp, "status", 200))
         headers = {k.lower(): v for k, v in resp.headers.items()}
-        body = b"" if req.get_method() == "HEAD" else resp.read()
+        body = (
+            b""
+            if req.get_method() == "HEAD"
+            else _read_bounded_bytes(resp, limit, deadline, opts.timeout_sec)
+        )
         return status, headers, body
 
 
@@ -80,10 +135,11 @@ def _handle_fetch_http_error(
     opts: HttpRequestOptions,
     attempt: int,
 ) -> tuple[int, dict[str, str], bytes] | None:
+    headers = {k.lower(): v for k, v in exc.headers.items()}
     if _should_retry_http(exc.code, attempt, opts.retries):
-        opts.sleep_fn(_backoff_delay(attempt))
+        opts.sleep_fn(_backoff_delay(attempt, headers.get("retry-after")))
         return None
-    return int(exc.code), {k.lower(): v for k, v in exc.headers.items()}, b""
+    return int(exc.code), headers, b""
 
 
 def _fetch_attempt(
@@ -95,7 +151,12 @@ def _fetch_attempt(
         return _open_once(req, opts)
     except urllib.error.HTTPError as exc:
         return _handle_fetch_http_error(exc, opts, attempt)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+    ) as exc:
         if attempt < opts.retries:
             opts.sleep_fn(_backoff_delay(attempt))
             return None
@@ -113,7 +174,7 @@ def fetch_bytes(
     method: str = "GET",
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
-    """Execute validated HTTP(S) request with bounded retries on 429/502/503/504."""
+    """Execute validated HTTP(S) request with bounded retries and size limit."""
     req = _make_request(url, method=method, extra_headers=extra_headers)
     for attempt in range(opts.retries + 1):
         result = _fetch_attempt(req, opts, attempt)
@@ -125,24 +186,72 @@ def fetch_bytes(
     )
 
 
-def _stream_response_to_file(resp: Any, dest: Path) -> int:
+def _write_chunk_local(handle: Any, chunk: bytes, dest: Path) -> None:
+    try:
+        handle.write(chunk)
+    except OSError as exc:
+        raise MyAptError(
+            ExitCode.GENERIC_ERROR,
+            f"Local disk write failed for '{dest}': {exc}",
+            hints=(
+                "Free disk space or inspect permissions on the APT cache directory.",
+            ),
+        ) from exc
+
+
+def _open_local_dest(dest: Path) -> Any:
+    try:
+        return dest.open("wb")
+    except OSError as exc:
+        raise MyAptError(
+            ExitCode.GENERIC_ERROR,
+            f"Unable to open local staging file '{dest}': {exc}",
+            hints=(
+                "Free disk space or inspect permissions on the APT cache directory.",
+            ),
+        ) from exc
+
+
+@dataclass(frozen=True)
+class _StreamLimits:
+    max_bytes: int | None
+    deadline: float
+    timeout_sec: int
+
+
+def _stream_response_to_file(
+    resp: Any,
+    dest: Path,
+    limits: _StreamLimits,
+) -> int:
     total = 0
-    with dest.open("wb") as handle:
+    with _open_local_dest(dest) as handle:
         while True:
+            _check_deadline(limits.deadline, limits.timeout_sec)
             chunk = resp.read(STREAM_CHUNK_BYTES)
             if not chunk:
-                break
-            handle.write(chunk)
+                return total
             total += len(chunk)
-    return total
+            if limits.max_bytes is not None and total > limits.max_bytes:
+                raise MyAptError(
+                    ExitCode.NETWORK_INTEGRITY_ERROR,
+                    f"Download exceeded expected size ({limits.max_bytes} bytes).",
+                )
+            _write_chunk_local(handle, chunk, dest)
 
 
 def _stream_once(
     req: urllib.request.Request,
     dest: Path,
     opts: HttpRequestOptions,
-) -> tuple[int, int]:
-    validate_url(req.full_url, opts.policy, resolver=opts.resolver)
+) -> tuple[int, int, dict[str, str]]:
+    deadline = time.monotonic() + opts.timeout_sec
+    validate_url(
+        req.full_url,
+        opts.policy,
+        resolver=opts.resolver,
+        skip_dns_for_proxy=bool(opts.proxy_url),
+    )
     opener = build_safe_opener(
         opts.policy,
         proxy_url=opts.proxy_url,
@@ -151,8 +260,41 @@ def _stream_once(
     )
     with opener.open(req, timeout=opts.timeout_sec) as resp:  # nosec B310
         status = int(getattr(resp, "status", 200))
-        written = _stream_response_to_file(resp, dest)
-        return status, written
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+        limits = _StreamLimits(opts.max_bytes, deadline, opts.timeout_sec)
+        written = _stream_response_to_file(resp, dest, limits)
+        return status, written, headers
+
+
+def _handle_stream_http_error(
+    exc: urllib.error.HTTPError,
+    safe_url: str,
+    opts: HttpRequestOptions,
+    attempt: int,
+) -> None:
+    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+    if _should_retry_http(exc.code, attempt, opts.retries):
+        opts.sleep_fn(_backoff_delay(attempt, retry_after))
+        return
+    raise MyAptError(
+        ExitCode.NETWORK_INTEGRITY_ERROR,
+        f"HTTP {exc.code} downloading {safe_url}.",
+    ) from exc
+
+
+def _handle_stream_net_error(
+    exc: Exception,
+    safe_url: str,
+    opts: HttpRequestOptions,
+    attempt: int,
+) -> None:
+    if attempt < opts.retries:
+        opts.sleep_fn(_backoff_delay(attempt))
+        return
+    raise MyAptError(
+        ExitCode.NETWORK_INTEGRITY_ERROR,
+        f"Network error downloading {safe_url}: {exc}",
+    ) from exc
 
 
 def _stream_attempt(
@@ -160,38 +302,36 @@ def _stream_attempt(
     dest: Path,
     opts: HttpRequestOptions,
     attempt: int,
-) -> tuple[int, int] | None:
+) -> tuple[int, int, dict[str, str]] | None:
     safe_url = redact_secrets(req.full_url)
     try:
         return _stream_once(req, dest, opts)
+    except MyAptError:
+        dest.unlink(missing_ok=True)
+        raise
     except urllib.error.HTTPError as exc:
         dest.unlink(missing_ok=True)
-        if _should_retry_http(exc.code, attempt, opts.retries):
-            opts.sleep_fn(_backoff_delay(attempt))
-            return None
-        raise MyAptError(
-            ExitCode.NETWORK_INTEGRITY_ERROR,
-            f"HTTP {exc.code} downloading {safe_url}.",
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        _handle_stream_http_error(exc, safe_url, opts, attempt)
+        return None
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+    ) as exc:
         dest.unlink(missing_ok=True)
-        if attempt < opts.retries:
-            opts.sleep_fn(_backoff_delay(attempt))
-            return None
-        raise MyAptError(
-            ExitCode.NETWORK_INTEGRITY_ERROR,
-            f"Network error downloading {safe_url}: {exc}",
-        ) from exc
+        _handle_stream_net_error(exc, safe_url, opts, attempt)
+        return None
 
 
-def stream_to_file(
+def stream_to_file_with_headers(
     url: str,
     dest: Path,
     opts: HttpRequestOptions,
     *,
     byte_range: tuple[int, int] | None = None,
-) -> tuple[int, int]:
-    """Stream an HTTP(S) GET (or Range GET) directly into `dest` with retries."""
+) -> tuple[int, int, dict[str, str]]:
+    """Stream HTTP(S) response into `dest` and return `(status, written, headers)`."""
     headers = (
         {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"}
         if byte_range is not None
@@ -206,6 +346,27 @@ def stream_to_file(
         ExitCode.NETWORK_INTEGRITY_ERROR,
         f"Exhausted retries downloading {redact_secrets(url)}.",
     )
+
+
+def stream_to_file(
+    url: str,
+    dest: Path,
+    opts: HttpRequestOptions,
+    *,
+    byte_range: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    """Stream an HTTP(S) GET (or Range GET) into `dest` with retries and size cap."""
+    status, written, _ = stream_to_file_with_headers(
+        url, dest, opts, byte_range=byte_range
+    )
+    return status, written
+
+
+def with_max_bytes(
+    opts: HttpRequestOptions, max_bytes: int | None
+) -> HttpRequestOptions:
+    """Return a copy of `opts` with updated `max_bytes` bound."""
+    return replace(opts, max_bytes=max_bytes)
 
 
 def _headers_confirm_range(headers: dict[str, str], expected_size: int) -> bool:

@@ -17,17 +17,23 @@ _MIN_ZSTD_DPKG = (1, 21, 18)
 SysRunner = Callable[[AptCommandSpec], subprocess.CompletedProcess[str]]
 
 
-def read_os_release(path: Path) -> tuple[str, str]:
-    """Parse ID and VERSION_CODENAME from an os-release file."""
+def read_os_release_fields(path: Path) -> dict[str, str]:
+    """Parse key=value entries from an os-release file."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return "unknown", "unknown"
+        return {}
     values: dict[str, str] = {}
     for line in text.splitlines():
         if "=" in line and not line.startswith("#"):
             key, val = line.split("=", 1)
             values[key.strip()] = val.strip().strip('"').strip("'")
+    return values
+
+
+def read_os_release(path: Path) -> tuple[str, str]:
+    """Parse ID and VERSION_CODENAME from an os-release file."""
+    values = read_os_release_fields(path)
     return values.get("ID", "unknown"), values.get("VERSION_CODENAME", "unknown")
 
 

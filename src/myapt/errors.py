@@ -9,11 +9,16 @@ from enum import IntEnum
 from typing import Any
 
 _URL_CREDS_RE = re.compile(
-    r"(https?://)([^/\s:@]+(?::[^/\s@]*)?)@",
+    r"([a-z][a-z0-9+.-]*://)([^/\s]+)@",
     re.IGNORECASE,
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?im)\b((?:Proxy-)?Authorization\s*:\s*)(?:(?:Basic|Bearer|Digest|Token)\s+)?[^\r\n]+",
+    r"(?im)\b((?:Proxy-)?Authorization\s*:\s*|Cookie\s*:\s*|Set-Cookie\s*:\s*)"
+    r"(?:(?:Basic|Bearer|Digest|Token)\s+)?[^\r\n]+",
+)
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:token|access_token|api_key|apikey|password|passwd|secret|auth)=)[^&\s#]+",
+    re.IGNORECASE,
 )
 
 
@@ -47,8 +52,9 @@ class MyAptError(Exception):
 
 
 def redact_secrets(text: str) -> str:
-    """Redact credentials embedded in HTTP(S) URLs and authorization headers."""
+    """Redact credentials embedded in URLs, query parameters, cookies, and auth headers."""
     masked = _URL_CREDS_RE.sub(r"\1***:***@", text)
+    masked = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", masked)
     return _AUTH_HEADER_RE.sub(r"\1[REDACTED]", masked)
 
 

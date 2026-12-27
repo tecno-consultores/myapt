@@ -221,12 +221,55 @@ def test_req010_ppa_add_ubuntu_and_debian_probe_and_remove(tmp_path: Path) -> No
         assert dry["dry_run"] is True
         assert not Path(dry["sources_file"]).exists()
 
+        # Ubuntu derivative (Linux Mint with UBUNTU_CODENAME=noble) selects noble, NOT focal (E-14)
+        env_mint = _make_repo_env(
+            tmp_path / "mint",
+            base,
+            os_release="ID=linuxmint\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME=noble\n",
+            zstd_supported=True,
+        )
+        res_mint = add_ppa(
+            PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=env_mint
+        )
+        assert res_mint["suite"] == "noble"
+        assert res_mint["suite_source"] == "ubuntu_derivative_autodetect"
+
+        # E-15: PPA slug collision (a-b/c vs a/b-c) & '+' sanitization
+        env_col = _make_repo_env(tmp_path / "col", base)
+        r1 = add_ppa(PpaAddRequest("a-b/c"), MyAptConfig(), env=env_col)
+        r2 = add_ppa(PpaAddRequest("a/b-c"), MyAptConfig(), env=env_col)
+        assert r1["sources_file"] != r2["sources_file"]
+        remove_ppa("a/b-c", env=env_col)
+        assert Path(r1["sources_file"]).exists()
+        assert not Path(r2["sources_file"]).exists()
+
+        r_plus = add_ppa(PpaAddRequest("owner/gcc+14"), MyAptConfig(), env=env_col)
+        assert "+" not in Path(r_plus["sources_file"]).name
+        assert remove_ppa("owner/gcc+14", env=env_col)["key_removed"] is True
+
+        # OMI-01: Conflicting unmanaged PPA with different Signed-By is rejected
+        env_conf = _make_repo_env(tmp_path / "conf", base)
+        env_conf.sources_dir.mkdir(parents=True, exist_ok=True)
+        (env_conf.sources_dir / "ubuntu-ppa.sources").write_text(
+            "Types: deb\nURIs: https://ppa.launchpadcontent.net/sinfallas/stuff/ubuntu\n"
+            "Suites: noble\nComponents: main\nSigned-By: /etc/apt/keyrings/other.gpg\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(MyAptError) as exc_conf:
+            add_ppa(PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=env_conf)
+        assert exc_conf.value.exit_code == ExitCode.USAGE_ERROR
+
+        # BUG-15: dry_run remove reports key_removed=False when keyring file is absent
         res_ub = add_ppa(PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=env_ub)
         assert res_ub["suite"] == "noble"
         assert res_ub["suite_source"] == "ubuntu_autodetect"
+        Path(res_ub["keyring_file"]).unlink()
+        assert (
+            remove_ppa("sinfallas/stuff", dry_run=True, env=env_ub)["key_removed"]
+            is False
+        )
         rm_all = remove_ppa("sinfallas/stuff", keep_key=False, env=env_ub)
-        assert rm_all["key_removed"] is True
-        assert not Path(res_ub["keyring_file"]).exists()
+        assert rm_all["key_removed"] is False
 
 
 def test_req011_ppa_fail_closed_zero_files_written(tmp_path: Path) -> None:
@@ -366,11 +409,64 @@ def test_req012_custom_repo_add_and_remove_and_cli_wiring(
             remove_repo("pgdg", env=env)
         assert exc_miss.value.exit_code == ExitCode.PARTIAL_OR_MISSING
 
-        # CLI dispatch wiring for ppa/repo mutations under root + dry-run
+        # H-01 & E-23: DEB822 injection via newline/space or credentials in --uri rejected
+        for bad_uri in (
+            f"{base}/repo\nTrusted: yes",
+            f"{base}/repo {base}/other",
+            "http://user:dummy-pass-9@127.0.0.1:9/repo",
+        ):
+            with pytest.raises(MyAptError) as exc_uri:
+                add_repo(
+                    RepoAddRequest(
+                        name="bad-uri",
+                        uri=bad_uri,
+                        suite="noble",
+                        components=("main",),
+                        key_file=str(local_key),
+                    ),
+                    env=env,
+                )
+            assert exc_uri.value.exit_code in (
+                ExitCode.USAGE_ERROR,
+                ExitCode.NETWORK_INTEGRITY_ERROR,
+            )
+
+        # H-02: Keyserver smuggling a second armored key block is rejected with 0 files written
+        rogue_armored, _ = _make_valid_v4_key(0x55)
+        with _upstream_stub_server(
+            published_suites=set(),
+            api_fingerprint=fpr,
+            key_payload=(armored + rogue_armored).encode("utf-8"),
+        ) as smuggle_base:
+            env_sm = _make_repo_env(tmp_path / "smuggle", smuggle_base)
+            with pytest.raises(MyAptError) as exc_sm:
+                add_repo(
+                    RepoAddRequest(
+                        name="smuggled",
+                        uri=f"{smuggle_base}/repo",
+                        suite="noble",
+                        components=("main",),
+                        key_url=f"{smuggle_base}/repo.asc",
+                        key_fingerprint=fpr,
+                    ),
+                    env=env_sm,
+                )
+            assert exc_sm.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+            assert not env_sm.keyrings_dir.exists()
+
+        # Hermetic CLI dispatch wiring for repo add + partial update failure (exit 5) + remove
+        cfg = tmp_path / "cfg.toml"
+        cfg.write_text("[defaults]\nmax_bytes = 4096\n", encoding="utf-8")
+        cfg.chmod(0o644)
         monkeypatch.setattr("myapt.cli.RepoEnv", lambda: env)
+        monkeypatch.setattr(
+            "myapt.config._check_root_owner_and_group", lambda *_a: None
+        )
         monkeypatch.setattr("os.geteuid", lambda: 0)
         rc = main(
             [
+                "--config",
+                str(cfg),
                 "repo",
                 "add",
                 "cli-repo",
@@ -389,3 +485,167 @@ def test_req012_custom_repo_add_and_remove_and_cli_wiring(
         )
         assert rc == 0
         assert json.loads(capsys.readouterr().out)["data"]["name"] == "cli-repo"
+
+        # E-36: If post-add op_update fails, CLI returns exit 5 with added repo data
+        def fail_update(*_a: object, **_k: object) -> dict[str, object]:
+            raise MyAptError(ExitCode.GENERIC_ERROR, "apt update failed")
+
+        monkeypatch.setattr("myapt.cli.op_update", fail_update)
+        rc_part = main(
+            [
+                "--config",
+                str(cfg),
+                "repo",
+                "add",
+                "cli-live",
+                "--uri",
+                f"{base}/cli",
+                "--suite",
+                "noble",
+                "--components",
+                "main",
+                "--key-file",
+                str(local_key),
+                "--json",
+            ],
+            env={},
+        )
+        assert rc_part == ExitCode.PARTIAL_OR_MISSING
+        part_doc = json.loads(capsys.readouterr().out)
+        assert part_doc["data"]["updated"] is False
+        assert part_doc["data"]["name"] == "cli-live"
+
+        rc_rm_cli = main(
+            [
+                "--config",
+                str(cfg),
+                "repo",
+                "remove",
+                "cli-live",
+                "--keep-key",
+                "--json",
+            ],
+            env={},
+        )
+        assert rc_rm_cli == 0
+        assert json.loads(capsys.readouterr().out)["data"]["key_removed"] is False
+
+
+def test_req010_req012_deb822_io_and_upstream_edge_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover DEB822 rollback, symlink refusal, local key bounds, and malformed upstream JSON."""
+    from myapt._deb822_io import (
+        Deb822Spec,
+        ensure_single_line_field,
+        read_local_key_nofollow,
+        render_deb822,
+        stage_temp_0644,
+        write_key_and_sources,
+    )
+    from myapt.repos import _parse_launchpad_fingerprint
+
+    with pytest.raises(MyAptError) as exc_nl:
+        ensure_single_line_field("URIs", "https://example.com\nTrusted: yes")
+    assert exc_nl.value.exit_code == ExitCode.USAGE_ERROR
+
+    assert "Signed-By:" in render_deb822(
+        Deb822Spec("https://example.com", "noble", ("main",), Path("/k.asc"))
+    )
+
+    sym_dst = tmp_path / "sym.sources"
+    sym_dst.symlink_to(tmp_path / "missing")
+    with pytest.raises(MyAptError) as exc_sym:
+        stage_temp_0644(sym_dst, "Types: deb\n")
+    assert exc_sym.value.exit_code == ExitCode.USAGE_ERROR
+
+    # E-33: Rollback restores previous keyring when sources os.replace fails
+    armored, fpr = _make_valid_v4_key(0x21)
+    armored2, _ = _make_valid_v4_key(0x22)
+    kp = tmp_path / "k.asc"
+    sp = tmp_path / "r.sources"
+    write_key_and_sources(kp, armored, sp, "Types: deb\n")
+    orig_replace = Path.replace
+    _ = orig_replace
+    real_os_replace = __import__("os").replace
+    call_n = {"n": 0}
+
+    def fail_second_replace(src: Path, dst: Path) -> None:
+        call_n["n"] += 1
+        if call_n["n"] == 2:
+            raise OSError("simulated-disk-full")
+        real_os_replace(src, dst)
+
+    monkeypatch.setattr("myapt._deb822_io.os.replace", fail_second_replace)
+    with pytest.raises(MyAptError) as exc_rb:
+        write_key_and_sources(kp, armored2, sp, "Types: deb\n")
+    assert exc_rb.value.exit_code == ExitCode.GENERIC_ERROR
+    assert kp.read_text(encoding="utf-8") == armored
+
+    # Local key size cap, bad UTF-8, missing file
+    huge_key = tmp_path / "huge.asc"
+    huge_key.write_bytes(b"A" * (2 * 1024 * 1024 + 5))
+    with pytest.raises(MyAptError) as exc_hk:
+        read_local_key_nofollow(huge_key)
+    assert exc_hk.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    bad_utf = tmp_path / "bad.asc"
+    bad_utf.write_bytes(b"\xff\xfe")
+    with pytest.raises(MyAptError) as exc_bu:
+        read_local_key_nofollow(bad_utf)
+    assert exc_bu.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    with pytest.raises(MyAptError) as exc_mk:
+        read_local_key_nofollow(tmp_path / "absent.asc")
+    assert exc_mk.value.exit_code == ExitCode.USAGE_ERROR
+
+    # Upstream Launchpad API error branches (non-JSON, non-dict, missing fpr, bad fpr)
+    for bad_body in (b"{bad", b"[1,2]", b"{}", b'{"signing_key_fingerprint":"bad"}'):
+        with pytest.raises(MyAptError) as exc_lp:
+            _parse_launchpad_fingerprint(bad_body, "owner/ppa")
+        assert exc_lp.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # add_repo validation edge cases (both key sources, bad suite/components/arch, key_file+fpr)
+    local_k = tmp_path / "local.asc"
+    local_k.write_text(armored, encoding="utf-8")
+    env_val = _make_repo_env(tmp_path / "val", "http://127.0.0.1:9")
+    for bad_req in (
+        RepoAddRequest(
+            "r", "http://127.0.0.1:9", "BAD SUITE", ("main",), key_file=str(local_k)
+        ),
+        RepoAddRequest("r", "http://127.0.0.1:9", "noble", (), key_file=str(local_k)),
+        RepoAddRequest(
+            "r",
+            "http://127.0.0.1:9",
+            "noble",
+            ("main",),
+            arch="BAD!",
+            key_file=str(local_k),
+        ),
+        RepoAddRequest(
+            "r",
+            "http://127.0.0.1:9",
+            "noble",
+            ("main",),
+            key_url="http://127.0.0.1:9/k",
+            key_file=str(local_k),
+        ),
+    ):
+        with pytest.raises(MyAptError) as exc_vr:
+            add_repo(bad_req, env=env_val)
+        assert exc_vr.value.exit_code == ExitCode.USAGE_ERROR
+
+    ok_k = add_repo(
+        RepoAddRequest(
+            "pinned-local",
+            "http://127.0.0.1:9/repo",
+            "noble",
+            ("main",),
+            key_file=str(local_k),
+            key_fingerprint=fpr,
+            dry_run=True,
+        ),
+        env=env_val,
+    )
+    assert ok_k["fingerprint"] == fpr

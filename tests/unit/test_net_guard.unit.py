@@ -78,16 +78,23 @@ def _redirect_server() -> Iterator[str]:
         "169.254.0.1",
         "fe80::1",
         "::ffff:169.254.169.254",
+        "64:ff9b::a9fe:a9fe",
+        "2002:a9fe:a9fe::1",
         "0.0.0.0",  # noqa: S104
         "224.0.0.1",
     ],
 )
 def test_req009_metadata_and_link_local_always_blocked(ip_str: str) -> None:
-    """REQ-009: Cloud metadata and link-local IPs are blocked under every NetPolicy."""
+    """REQ-009: Cloud metadata and link-local IPs (incl. NAT64/6to4) are always blocked."""
     permissive_lan = NetPolicy(
         require_https=False, allow_private_lan=True, allow_loopback=True
     )
-    expected_ip = "169.254.169.254" if ip_str == "::ffff:169.254.169.254" else ip_str
+    embedded_meta = {
+        "::ffff:169.254.169.254",
+        "64:ff9b::a9fe:a9fe",
+        "2002:a9fe:a9fe::1",
+    }
+    expected_ip = "169.254.169.254" if ip_str in embedded_meta else ip_str
     for policy in (GLOBAL_HTTPS_POLICY, permissive_lan):
         with pytest.raises(MyAptError) as exc:
             validate_ip_address(ip_str, policy)
@@ -192,6 +199,9 @@ def test_req009_url_validation_scheme_host_port_dns(
         "ftp://deb.debian.org/file",
         "https:///nohost",
         "https://host:badport/",
+        "https://example.com/x\nTrusted: yes",
+        "https://example.com/x https://10.0.0.1/y",
+        "https://example.com/x\x00y",
     ):
         with pytest.raises(MyAptError) as exc_bad:
             validate_url(
@@ -274,3 +284,53 @@ def test_req009_safe_redirect_blocks_ssrf_and_loops() -> None:
         resolver=lambda _h, _p: ["10.0.0.5"],
     )
     assert isinstance(opener_lan, urllib.request.OpenerDirector)
+
+    # E-05: Local loopback apt-cacher-ng proxy allowed when allow_private_lan=True
+    opener_lo_proxy = build_safe_opener(
+        NetPolicy(require_https=False, allow_private_lan=True, allow_loopback=False),
+        proxy_url="http://127.0.0.1:3142",
+        resolver=lambda _h, _p: ["127.0.0.1"],
+    )
+    assert isinstance(opener_lo_proxy, urllib.request.OpenerDirector)
+
+    # E-21: IPv6 ULA and CGNAT blocked on global policy, allowed on LAN policy
+    for priv_ip in ("fd00::1", "100.64.0.5"):
+        with pytest.raises(MyAptError) as exc_priv:
+            validate_ip_address(priv_ip, GLOBAL_HTTPS_POLICY)
+        assert exc_priv.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        validate_ip_address(
+            priv_ip, NetPolicy(require_https=False, allow_private_lan=True)
+        )
+
+    # E-17: DNS rebinding blocked at connect() time via pinned socket validation
+    with _redirect_server() as base:
+        port = int(base.rsplit(":", 1)[1])
+        calls = {"n": 0}
+
+        def rebinding_resolver(_h: str, _p: int) -> list[str]:
+            calls["n"] += 1
+            return ["127.0.0.1"] if calls["n"] == 1 else ["169.254.169.254"]
+
+        validate_url(
+            f"http://rebind.test:{port}/ok", loop_policy, resolver=rebinding_resolver
+        )
+        opener_reb = build_safe_opener(loop_policy, resolver=rebinding_resolver)
+        with pytest.raises(MyAptError) as exc_reb:
+            opener_reb.open(f"http://rebind.test:{port}/ok", timeout=5)
+        assert exc_reb.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # Proxy skip-DNS still blocks literal metadata IPs while allowing external hostnames
+    host_p, ips_p = validate_url(
+        "http://deb.debian.org/debian",
+        NetPolicy(require_https=False, allow_private_lan=True),
+        skip_dns_for_proxy=True,
+    )
+    assert host_p == "deb.debian.org"
+    assert ips_p == []
+    with pytest.raises(MyAptError) as exc_lit:
+        validate_url(
+            "http://169.254.169.254/meta",
+            NetPolicy(require_https=False, allow_private_lan=True),
+            skip_dns_for_proxy=True,
+        )
+    assert exc_lit.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR

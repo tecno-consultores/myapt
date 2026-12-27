@@ -25,8 +25,11 @@ from myapt.models import AptCommandSpec, LoggingConfig, MyAptConfig
 
 
 def test_req022_rotated_log_0640_redaction_and_pruning(tmp_path: Path) -> None:
-    """REQ-022: Logs are 0640, redact proxy credentials, cap size, and rotate <= max_log_files."""
+    """REQ-022 / H-05: Logs are 0640, redact secrets, cap size, rotate own logs, preserve foreign logs."""
     log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True)
+    foreign_log = log_dir / "syslog.log"
+    foreign_log.write_text("system log must survive\n", encoding="utf-8")
     cfg = LoggingConfig(dir=str(log_dir), max_log_files=3, max_file_bytes=200)
     paths: list[Path] = []
     for idx in range(5):
@@ -35,8 +38,9 @@ def test_req022_rotated_log_0640_redaction_and_pruning(tmp_path: Path) -> None:
         )
         written = Path(write_rotated_log("install", body, cfg))
         paths.append(written)
-    remaining = sorted(log_dir.glob("*.log"))
-    assert len(remaining) == 3
+    assert foreign_log.exists()
+    own_remaining = [p for p in log_dir.glob("*.log") if p != foreign_log]
+    assert len(own_remaining) == 3
     newest = paths[-1]
     assert (newest.stat().st_mode & 0o777) == 0o640
     content = newest.read_text(encoding="utf-8")
@@ -164,17 +168,83 @@ def test_req014_req019_execute_apt_timeout_lock_and_failure(tmp_path: Path) -> N
     assert exc_fail.value.data["stage"] == "dpkg"
     assert exc_fail.value.data["log_path"] == fail_out.log_path
 
-    # Timeout and missing binary
+    # E-12: Waiting progress line followed by real error must NOT misclassify as lock error
+    wait_env = RunnerEnv(
+        runner=lambda s: subprocess.CompletedProcess(
+            list(s.args),
+            100,
+            "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend\n",
+            "E: Unable to locate package ghost-pkg\n",
+        ),
+        proc_root=proc_root,
+        lock_paths=(lock_file,),
+        log_dir_override=tmp_path / "logs",
+    )
+    wait_out = execute_apt(
+        AptExecCall(("apt-get", "install"), "install", 30), cfg, env=wait_env
+    )
+    with pytest.raises(MyAptError) as exc_wait:
+        raise_on_apt_failure(wait_out, cfg, stage="install", env=wait_env)
+    assert "Unable to locate package ghost-pkg" in exc_wait.value.message
+
+    # E-12: dpkg frontend lock error triggers /proc inspection
+    dpkg_lock_env = RunnerEnv(
+        runner=lambda s: subprocess.CompletedProcess(
+            list(s.args),
+            2,
+            "",
+            "dpkg: error: dpkg frontend lock was locked by another process with pid 777\n",
+        ),
+        proc_root=proc_root,
+        lock_paths=(lock_file,),
+        log_dir_override=tmp_path / "logs",
+    )
+    dpkg_lock_out = execute_apt(
+        AptExecCall(("dpkg", "--configure", "-a"), "fix-dpkg", 30),
+        cfg,
+        env=dpkg_lock_env,
+    )
+    with pytest.raises(MyAptError) as exc_dlock:
+        raise_on_apt_failure(dpkg_lock_out, cfg, stage="dpkg", env=dpkg_lock_env)
+    assert "777" in exc_dlock.value.message
+
+    # Timeout preserves partial output in log and diagnoses active lock if present (E-13)
     def raise_timeout(s: AptCommandSpec) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(list(s.args), s.timeout_sec)
+        raise subprocess.TimeoutExpired(
+            list(s.args),
+            s.timeout_sec,
+            output="partial stdout\n",
+            stderr="partial err\n",
+        )
 
     with pytest.raises(MyAptError) as exc_to:
         execute_apt(
             AptExecCall(("apt-get", "update"), "update", 5),
             cfg,
-            env=RunnerEnv(runner=raise_timeout, log_dir_override=tmp_path / "logs"),
+            env=RunnerEnv(
+                runner=raise_timeout,
+                proc_root=tmp_path / "no-proc",
+                lock_paths=(),
+                log_dir_override=tmp_path / "logs",
+            ),
         )
     assert exc_to.value.exit_code == ExitCode.GENERIC_ERROR
+    assert "partial stdout" in Path(exc_to.value.data["log_path"]).read_text(
+        encoding="utf-8"
+    )
+
+    with pytest.raises(MyAptError) as exc_to_lock:
+        execute_apt(
+            AptExecCall(("apt-get", "update"), "update", 5),
+            cfg,
+            env=RunnerEnv(
+                runner=raise_timeout,
+                proc_root=proc_root,
+                lock_paths=(lock_file,),
+                log_dir_override=tmp_path / "logs",
+            ),
+        )
+    assert "777" in exc_to_lock.value.message
 
     def raise_missing(_s: AptCommandSpec) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError("apt-get")
@@ -186,3 +256,46 @@ def test_req014_req019_execute_apt_timeout_lock_and_failure(tmp_path: Path) -> N
             env=RunnerEnv(runner=raise_missing, log_dir_override=tmp_path / "logs"),
         )
     assert exc_nf.value.exit_code == ExitCode.GENERIC_ERROR
+
+
+def test_req004_default_subprocess_runner_real_execution_and_timeout(
+    tmp_path: Path,
+) -> None:
+    """REQ-004 / E-13: Real default_subprocess_runner runs shell=False and kills timed-out pgroup."""
+    import sys
+
+    from myapt.apt_runner import build_noninteractive_env, default_subprocess_runner
+
+    ok_spec = AptCommandSpec(
+        args=(sys.executable, "-c", "print('runner-ok')"),
+        timeout_sec=5,
+        env=build_noninteractive_env(),
+    )
+    proc = default_subprocess_runner(ok_spec)
+    assert proc.returncode == 0
+    assert proc.stdout.strip() == "runner-ok"
+
+    slow_spec = AptCommandSpec(
+        args=(
+            sys.executable,
+            "-c",
+            "import sys, time; print('partial-before-timeout', flush=True); time.sleep(10)",
+        ),
+        timeout_sec=1,
+        env=build_noninteractive_env(),
+    )
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "timeout-logs")))
+    with pytest.raises(MyAptError) as exc_real_to:
+        execute_apt(
+            AptExecCall(slow_spec.args, "real-slow", 1),
+            cfg,
+            env=RunnerEnv(
+                proc_root=tmp_path / "no-proc",
+                lock_paths=(),
+                log_dir_override=tmp_path / "timeout-logs",
+            ),
+        )
+    assert exc_real_to.value.exit_code == ExitCode.GENERIC_ERROR
+    assert exc_real_to.value.data["timed_out"] is True
+    log_txt = Path(exc_real_to.value.data["log_path"]).read_text(encoding="utf-8")
+    assert "partial-before-timeout" in log_txt
