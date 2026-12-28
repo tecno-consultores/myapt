@@ -1047,3 +1047,23 @@ def test_req010_req012_repos_probe_stem_conflict_fingerprint_and_symlink_remove(
     assert removed_sym["key_removed"] is True
     assert not dangling_src.is_symlink()
     assert not dangling_key.is_symlink()
+
+
+def test_req009_req010_d01_add_ppa_ignores_private_download_proxy(
+    tmp_path: Path,
+) -> None:
+    """REQ-009 / D-01 OPT-B: add_ppa ignores [download].proxy (no private proxy inheritance)."""
+    from myapt.models import DownloadConfig
+
+    armored, fpr = _make_valid_v4_key(0x5A)
+    with _upstream_stub_server(
+        published_suites={"noble"},
+        api_fingerprint=fpr,
+        key_payload=armored.encode("utf-8"),
+    ) as base:
+        env = _make_repo_env(tmp_path / "d01-optb", base)
+        cfg = MyAptConfig(download=DownloadConfig(proxy="http://192.168.1.10:3142"))
+        result = add_ppa(PpaAddRequest("sinfallas/stuff", dry_run=True), cfg, env=env)
+        assert result["ppa"] == "sinfallas/stuff"
+        assert result["suite"] == "noble"
+        assert result["fingerprint"] == fpr

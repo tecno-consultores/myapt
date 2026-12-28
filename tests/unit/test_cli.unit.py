@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from myapt import __version__
 from myapt.cli import main
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import AptCommandSpec, PpaAddRequest, RepoAddRequest
@@ -84,12 +85,12 @@ def test_req001_help_and_version_fast_english(
     with pytest.raises(SystemExit) as exc_ver:
         main(["--version"], env={})
     assert exc_ver.value.code == 0
-    assert "myapt 0.1.0" in capsys.readouterr().out
+    assert f"myapt {__version__}" in capsys.readouterr().out
 
     with pytest.raises(SystemExit) as exc_sub_ver:
         main(["context", "--version"], env={})
     assert exc_sub_ver.value.code == 0
-    assert "myapt 0.1.0" in capsys.readouterr().out
+    assert f"myapt {__version__}" in capsys.readouterr().out
 
 
 def test_req003_req015_readonly_subcommands_dual_ux(

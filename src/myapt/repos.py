@@ -10,7 +10,7 @@ import ssl
 import time
 import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -315,14 +315,6 @@ def _check_foreign_ppa_conflict(
             )
 
 
-def _resolve_ppa_env(config: MyAptConfig, env: RepoEnv | None) -> RepoEnv:
-    active_env = RepoEnv() if env is None else env
-    proxy_url = active_env.proxy_url or config.download.proxy.strip()
-    if proxy_url and not active_env.proxy_url:
-        return replace(active_env, proxy_url=proxy_url)
-    return active_env
-
-
 def add_ppa(
     request: PpaAddRequest,
     config: MyAptConfig,
@@ -330,7 +322,7 @@ def add_ppa(
     env: RepoEnv | None = None,
 ) -> dict[str, Any]:
     """Probe Release + zstd, verify OpenPGP v4 key, and write DEB822 PPA files."""
-    active_env = _resolve_ppa_env(config, env)
+    active_env = RepoEnv() if env is None else env
     owner, ppa = validate_ppa_slug(request.slug)
     slug = f"{owner}/{ppa}"
     candidates, suite_source = _candidate_ppa_suites(request.suite, config, active_env)

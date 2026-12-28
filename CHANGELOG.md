@@ -4,7 +4,10 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
 ### Security
+- **Curia `D-01` Human Decision (`OPT-B`, No Private Proxy on Repo Onboarding):** Removed `[download].proxy` inheritance in `add_ppa()` (`repos.py`) so both `ppa add` and `repo add` connect strictly to global HTTPS origins while keeping RFC1918/loopback LAN proxies scoped exclusively to `downloader.py` and `apt-get` (`REQ-009`).
 - **Convergence Round 1 & 2 Critical & High Security Hardening:**
   - Fixed Python 3.12+ fail-open `is_hostgrid_enrolled()` (`safety.py`) by replacing `Path.exists()` with `os.stat()` (verified via real `chmod 0o000` directory test).
   - Enforced `[safety].read_only = true` on `myapt init` / `myapt init --force` (`cli.py`, `REQ-016`) by loading valid existing config before defaulting.

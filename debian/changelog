@@ -1,3 +1,18 @@
+myapt (0.1.1-1) unstable; urgency=medium
+
+  * New upstream release 0.1.1 with QA-11X convergence hardening across core
+    safety, CLI/reporting, network SSRF/proxy/redirect guards, OpenPGP armor
+    & packet parsing, APT config & DEB822 atomic I/O, parallel downloader,
+    APT/dpkg runner, planner/ops, and repository management.
+  * Apply D-01 (OPT-B): ppa add and repo add connect directly to global HTTPS
+    origins only without inheriting private [download].proxy settings.
+  * Harden Debian packaging: add python3-wheel Build-Depend, enforce 0750
+    /var/log/myapt via execute_after_dh_fixperms and dpkg-statoverride with
+    ${DPKG_ROOT:-} and symlink (! -L) guards in postinst/postrm, and update
+    myapt(1) manpage coverage and escaped hyphens.
+
+ -- Jesus Palencia <sinfallas@gmail.com>  Mon, 28 Dec 2026 17:32:00 +0000
+
 myapt (0.1.0-2) unstable; urgency=medium
 
   * Harden DEB822/URL anti-injection, single-block/single-key OpenPGP v4
