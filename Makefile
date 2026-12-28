@@ -65,7 +65,7 @@ qa-mutation:
 		bash -euo pipefail -c 'ulimit -c 0 && mkdir -p /tmp/mut_work && cp -r /app/pyproject.toml /app/mutmut_gates.py /app/src /app/tests /app/config /app/debian /app/architecture /app/.github /app/scripts /app/specs /app/.qa-11x.json /app/README.md /app/TESTING.md /app/Makefile /app/CHANGELOG.md /app/docker-compose.qa.yml /tmp/mut_work/ && cd /tmp/mut_work && python3 mutmut_gates.py'
 
 qa-lab:
-	@echo "🔬 [11X] Running external myapt-lab Ground-Truth Harness (32/32 offline scenarios)..."
+	@echo "🔬 [11X] Running external myapt-lab Ground-Truth Harness (35/35 offline scenarios)..."
 	@if [ -x "$(PROJECT_DIR)/../myapt-lab/harness/run-lab.sh" ]; then \
 		"$(PROJECT_DIR)/../myapt-lab/harness/run-lab.sh" --json all; \
 	else \

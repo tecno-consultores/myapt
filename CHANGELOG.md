@@ -4,6 +4,9 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 
 ## [Unreleased]
 
+### Changed
+- Synced `myapt-lab` Ground-Truth harness references across `AGENTS.md`, `README.md`, `TESTING.md`, `specs/05-qa-11x-test-pyramid-and-lab.md`, and `Makefile` from `32/32` to `35/35` (`myapt-lab` `v0.2.0@4edacf2`).
+
 ### Fixed
 - Increased ephemeral Trivy container limits in `scripts/auditar-infra.sh` (`--tmpfs '/tmp:size=512M,...'` and `--memory=2g`, up from `64M`/`1g`) so cold GitHub Actions runners can download and unpack `trivy-db:2` (~150 MiB tarball) without hitting `ENOSPC` or OOM (`exit 137`), with a regression guard in `tests/unit/test_infra_contracts.unit.py`.
 

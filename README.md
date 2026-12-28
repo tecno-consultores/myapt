@@ -25,7 +25,7 @@ Distributed exclusively as an `Architecture: all` Debian `.deb` package via Laun
 - [specs/02-architecture-and-modules.md](specs/02-architecture-and-modules.md) — Module architecture, pure-stdlib parallel/Range downloader, OpenPGP v4 verifier, `config.toml`, and layer boundaries.
 - [specs/03-cli-and-json-contracts.md](specs/03-cli-and-json-contracts.md) — Complete CLI catalog, Dual-UX/JSON envelopes, semantic exit codes, and AI Agent Playbook.
 - [specs/04-security-hostgrid-and-packaging.md](specs/04-security-hostgrid-and-packaging.md) — STIG/OWASP threat model, anti-SSRF policy, HostGrid Day-2 contract, and Launchpad PPA Guard `G5`.
-- [specs/05-qa-11x-test-pyramid-and-lab.md](specs/05-qa-11x-test-pyramid-and-lab.md) — QA-11X Rule Zero test pyramid, `myapt-lab` (`32/32` offline scenarios), and Waves 0–4 roadmap.
+- [specs/05-qa-11x-test-pyramid-and-lab.md](specs/05-qa-11x-test-pyramid-and-lab.md) — QA-11X Rule Zero test pyramid, `myapt-lab` (`35/35` offline scenarios), and Waves 0–4 roadmap.
 
 ## Governance & License
 
