@@ -502,3 +502,60 @@ def test_req003_reporting_utf8_string_trim_and_quiet_ok_boundaries() -> None:
     )
     assert len(err_capped.encode("utf-8")) <= 155
     assert json.loads(err_capped)["errors"][0] == ("E" * 45) + "..."
+
+
+@pytest.mark.parametrize("key", ["items", "sources", "ppas"])
+def test_req003_truncated_count_synced_minified_and_pretty(key: str) -> None:
+    """REQ-003: data['count'] matches truncated list length in minified and --pretty JSON."""
+    entries = [{"name": f"entry-{i:03d}", "detail": "payload-text"} for i in range(60)]
+    env = CommandEnvelope(
+        command="search",
+        ok=True,
+        exit_code=ExitCode.OK,
+        data={"count": 60, "total": 60, key: entries},
+    )
+
+    out_min = serialize_json(
+        env, GlobalOptions(json_output=True, pretty=False, max_bytes=350)
+    )
+    assert len(out_min.encode("utf-8")) <= 350
+    doc_min = json.loads(out_min)
+    assert doc_min["data"]["truncated"] is True
+    assert doc_min["data"]["count"] == len(doc_min["data"][key])
+    assert doc_min["data"]["count"] < 60
+
+    out_pretty = serialize_json(
+        env, GlobalOptions(json_output=True, pretty=True, max_bytes=450)
+    )
+    assert len(out_pretty.encode("utf-8")) <= 450
+    assert "\n  " in out_pretty
+    doc_pretty = json.loads(out_pretty)
+    assert doc_pretty["data"]["truncated"] is True
+    assert doc_pretty["data"]["count"] == len(doc_pretty["data"][key])
+    assert doc_pretty["data"]["count"] < 60
+    assert doc_pretty["data"]["count"] >= 1
+
+
+def test_req003_truncated_count_unchanged_for_non_synced_keys() -> None:
+    """REQ-003: Non-counted list keys leave unrelated data['count'] untouched."""
+    env = CommandEnvelope(
+        command="install",
+        ok=True,
+        exit_code=ExitCode.OK,
+        data={"count": 99, "packages": [f"pkg-{i:03d}" for i in range(60)]},
+    )
+    out_min = serialize_json(
+        env, GlobalOptions(json_output=True, pretty=False, max_bytes=260)
+    )
+    assert len(out_min.encode("utf-8")) <= 260
+    doc_min = json.loads(out_min)
+    assert doc_min["data"]["truncated"] is True
+    assert doc_min["data"]["count"] == 99
+
+    out_pretty = serialize_json(
+        env, GlobalOptions(json_output=True, pretty=True, max_bytes=360)
+    )
+    assert len(out_pretty.encode("utf-8")) <= 360
+    doc_pretty = json.loads(out_pretty)
+    assert doc_pretty["data"]["truncated"] is True
+    assert doc_pretty["data"]["count"] == 99

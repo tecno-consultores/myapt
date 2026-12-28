@@ -79,11 +79,20 @@ if ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
   docker pull -q "${IMAGE_NAME}" >/dev/null 2>&1 || true
 fi
 
+ACTIVE_LOG_FILE=""
+cleanup_tmp() {
+  if [ -n "${ACTIVE_LOG_FILE}" ]; then
+    rm -f "${ACTIVE_LOG_FILE}"
+    ACTIVE_LOG_FILE=""
+  fi
+}
+trap cleanup_tmp EXIT
+
 extract_graph_in_dir() {
   local target_dir="$1"
   local log_file=""
-  log_file="$(mktemp /tmp/graphify_ast.XXXXXX.log)"
-  trap 'rm -f "${log_file}"' RETURN
+  log_file="$(mktemp "${TMPDIR:-/tmp}/graphify_ast.XXXXXX.log")"
+  ACTIVE_LOG_FILE="${log_file}"
   if ! docker run --rm --restart=no --network none --read-only --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     --memory=1g --pids-limit=256 \
@@ -98,8 +107,12 @@ extract_graph_in_dir() {
     sh -c "graphify extract . --code-only --allow-dedup-shrink && graphify cluster-only ." >"${log_file}" 2>&1; then
     echo "❌ [Graphify AST] Error al extraer el grafo en '${target_dir}':" >&2
     cat "${log_file}" >&2
+    rm -f "${log_file}"
+    ACTIVE_LOG_FILE=""
     return 1
   fi
+  rm -f "${log_file}"
+  ACTIVE_LOG_FILE=""
   docker run --rm --restart=no --network none --read-only --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     --memory=1g --pids-limit=256 \
@@ -123,7 +136,7 @@ stack_needs_update() {
   # 1. Revisar si existen archivos de código más recientes que graph.json
   local newer_files
   newer_files=$(find "${target_dir}" -maxdepth 7 \
-    \( -name node_modules -o -name .git -o -name dist -o -name coverage -o -name graphify-out -o -name .venv -o -name vendor -o -name .next -o -name .nuxt -o -name .svelte-kit -o -name .angular \) -prune \
+    \( -name node_modules -o -name .git -o -name dist -o -name coverage -o -name graphify-out -o -name .venv -o -name venv -o -name vendor -o -name mutants -o -name .pybuild -o -name build -o -name __pycache__ -o -path '*/debian/myapt' -o -name .next -o -name .nuxt -o -name .svelte-kit -o -name .angular \) -prune \
     -o -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.jsx' -o -name '*.py' -o -name '*.vue' -o -name '*.svelte' -o -name '*.php' -o -name '*.sh' -o -name '*.cs' -o -name '*.java' -o -name '*.kt' -o -name '*.go' -o -name '*.dart' -o -name '*.rs' \) \
     -newer "${graph_file}" -print -quit 2>/dev/null || true)
   if [ -n "${newer_files}" ]; then

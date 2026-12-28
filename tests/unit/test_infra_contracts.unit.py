@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -19,6 +20,7 @@ from typing import Any
 import pytest
 
 from myapt import __version__
+from myapt._catalog import GLOBAL_FLAGS, SUBCOMMANDS
 from myapt._cli_parser import build_parser
 from myapt.config import render_default_toml
 from myapt.errors import ExitCode
@@ -61,6 +63,8 @@ def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
     assert "tests/integration/*.int.py suites are required" in mk
     assert "tests/scripts/*.bats suites are required" in mk
     assert "QA_DEB_IMAGE ?= ubuntu:24.04" not in mk
+    assert "qa-static-infra:" in mk
+    assert "qa-static-infra" in mk.split("qa-ci:", 1)[1].splitlines()[0]
     assert "qa-deb:" in mk
     assert "qa-lab:" in mk
 
@@ -70,6 +74,8 @@ def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
     assert "--network none" in qa_deb_section
     assert '-u "$(QA_UID):$(QA_GID)"' in qa_deb_section
     assert "--exclude=.git" in qa_deb_section
+    assert "dpkg-shims" in qa_deb_section
+    assert "py3compile" in qa_deb_section
     assert "if command -v lintian" not in qa_deb_section
     assert "lintian --fail-on error" in qa_deb_section
     assert "dpkg --root=/tmp/rootfs" in qa_deb_section
@@ -80,6 +86,8 @@ def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
     assert "concurrency:" in wf
     assert "qa-deb-packaging:" in wf
     assert "ubuntu-24.04" in wf
+    assert "python3-all" in wf
+    assert "dpkg-dev" in wf
     assert "lintian --fail-on error" in wf
     assert "dpkg --purge myapt" in wf
     assert "qa-trivy-audit:" in wf
@@ -274,4 +282,108 @@ def test_infra_mutmut_gate_counts_all_unkilled_statuses(
     assert re.search(
         r"export LC_ALL=C", Path("scripts/verificar-secretos.sh").read_text()
     )
-    _ = subprocess  # keep import for explicit check parity
+
+
+def test_infra_mutmut_scope_and_also_copy_parity() -> None:
+    """[tool.mutmut].only_mutate (13 modules) agrees with CALM, TESTING.md, spec 05, and Makefile."""
+    pyproj = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    mutmut_cfg = pyproj["tool"]["mutmut"]
+    only_mutate: list[str] = mutmut_cfg["only_mutate"]
+    also_copy: list[str] = mutmut_cfg["also_copy"]
+
+    assert len(only_mutate) == 13
+    assert ".agents" not in also_copy
+    assert "omit" not in pyproj["tool"]["coverage"]["run"]
+
+    calm = json.loads(Path("architecture/myapt.calm.json").read_text(encoding="utf-8"))
+    rule_zero = calm["controls"]["rule-zero-ephemeral-docker"]["description"]
+    assert f"{len(only_mutate)} modules" in rule_zero
+
+    testing_md = Path("TESTING.md").read_text(encoding="utf-8")
+    spec_05 = Path("specs/05-qa-11x-test-pyramid-and-lab.md").read_text(
+        encoding="utf-8"
+    )
+    assert f"`{len(only_mutate)}` security-core modules" in testing_md
+    assert f"`{len(only_mutate)}` módulos núcleo de seguridad" in spec_05
+    for mod_path in only_mutate:
+        mod_name = Path(mod_path).name
+        assert Path(mod_path).is_file(), f"Missing mutated module: {mod_path}"
+        assert mod_name in testing_md, f"{mod_name} missing from TESTING.md"
+        assert mod_name in spec_05, f"{mod_name} missing from spec 05"
+
+    mk = Path("Makefile").read_text(encoding="utf-8")
+    qa_mut_section = mk.split("qa-mutation:", 1)[1].split("qa-lab:", 1)[0]
+    assert "/app/.agents" not in qa_mut_section
+
+
+def test_infra_mutmut_run_strips_pythonpath_and_disables_core_dumps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_mutmut strips PYTHONPATH, invokes exact mutmut args, and sets RLIMIT_CORE=(0, 0)."""
+    mg = _load_mutmut_gates()
+    monkeypatch.setenv("PYTHONPATH", "/var/empty/leaked-pythonpath")
+    rlimit_calls: list[tuple[int, tuple[int, int]]] = []
+    monkeypatch.setattr(
+        mg.resource, "setrlimit", lambda res, lim: rlimit_calls.append((res, lim))
+    )
+    recorded: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded.append((cmd, kwargs))
+        stdout = "m.1: killed\n" if "results" in cmd else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(mg.subprocess, "run", _fake_run)
+    run_rc, res_rc, out, err = mg._run_mutmut("/usr/local/bin/mutmut")
+    assert run_rc == 0
+    assert res_rc == 0
+    assert out == "m.1: killed\n"
+    assert err == ""
+    assert rlimit_calls == [(mg.resource.RLIMIT_CORE, (0, 0))]
+    assert [cmd for cmd, _ in recorded] == [
+        ["/usr/local/bin/mutmut", "run", "--max-children", "2"],
+        ["/usr/local/bin/mutmut", "results", "--all", "true"],
+    ]
+    for _cmd, kwargs in recorded:
+        assert "PYTHONPATH" not in kwargs["env"]
+        assert kwargs["check"] is False
+
+
+def _extract_subparser_choices(
+    parser: argparse.ArgumentParser,
+) -> dict[str, argparse.ArgumentParser]:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def _parser_option_strings(parser: argparse.ArgumentParser) -> set[str]:
+    return {opt for action in parser._actions for opt in action.option_strings}
+
+
+def _resolve_catalog_parser(
+    root_choices: dict[str, argparse.ArgumentParser],
+    entry_name: str,
+) -> argparse.ArgumentParser:
+    parts = entry_name.split()
+    cmd_parser = root_choices[parts[0]]
+    if len(parts) == 2 and not parts[1].startswith("-"):
+        return _extract_subparser_choices(cmd_parser)[parts[1]]
+    return cmd_parser
+
+
+def test_infra_catalog_subcommands_match_cli_parser() -> None:
+    """Every subcommand and flag in myapt._catalog is registered in build_parser()."""
+    parser = build_parser()
+    root_choices = _extract_subparser_choices(parser)
+    assert set(GLOBAL_FLAGS) <= _parser_option_strings(parser)
+
+    catalog_roots: set[str] = set()
+    for entry in SUBCOMMANDS:
+        name = str(entry["name"])
+        catalog_roots.add(name.split()[0])
+        cmd_parser = _resolve_catalog_parser(root_choices, name)
+        missing = set(entry["flags"]) - _parser_option_strings(cmd_parser)
+        assert not missing, f"Missing parser flags for '{name}': {sorted(missing)}"
+    assert catalog_roots == set(root_choices)

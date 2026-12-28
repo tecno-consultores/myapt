@@ -50,7 +50,7 @@ teardown() {
   [ "${status}" -ne 0 ]
 }
 
-@test "verificar-secretos.sh blocks world-readable .env (0644) and path traversal" {
+@test "verificar-secretos.sh blocks world-readable .env (0644), path traversal, and scans tracked+untracked union" {
   printf '.env\n' >"${TEST_WORK}/.gitignore"
   printf 'APP_MODE=test\n' >"${TEST_WORK}/.env"
   chmod 0644 "${TEST_WORK}/.env"
@@ -62,6 +62,17 @@ teardown() {
   chmod 0600 "${TEST_WORK}/.env"
   run bash -c "cd '${TEST_WORK}' && ./scripts/verificar-secretos.sh"
   [ "${status}" -eq 0 ]
+
+  local pfx="ghp_"
+  local tail="A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+  printf 'TOKEN=%s%s\n' "${pfx}" "${tail}" >"${TEST_WORK}/tracked_leak.txt"
+  git -C "${TEST_WORK}" add .gitignore ok.txt tracked_leak.txt
+  git -C "${TEST_WORK}" commit -qm "seed tracked leak"
+  printf 'clean_untracked = true\n' >"${TEST_WORK}/untracked_clean.txt"
+  run bash -c "cd '${TEST_WORK}' && ./scripts/verificar-secretos.sh"
+  [ "${status}" -ne 0 ]
+  git -C "${TEST_WORK}" rm -qf tracked_leak.txt
+  rm -f "${TEST_WORK}/untracked_clean.txt"
 
   run bash -c "cd '${TEST_WORK}' && ./scripts/verificar-secretos.sh ../etc/passwd"
   [ "${status}" -ne 0 ]
@@ -93,19 +104,65 @@ teardown() {
   [[ "${output}" == *"QA-MAKE-CURDIR-01"* ]]
 }
 
-@test "limpieza.sh --help works and container scope does not match sibling -lab repo" {
+@test "auditar-infra.sh detects QA-DOCKER-LOOP-01 for restart: always and unbounded compose --wait" {
+  printf 'services:\n  qa:\n    image: alpine:3.21\n    restart: always\n' >"${TEST_WORK}/docker-compose.qa.yml"
+  run "${TEST_WORK}/scripts/auditar-infra.sh" --static-only
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"QA-DOCKER-LOOP-01"* ]]
+  rm -f "${TEST_WORK}/docker-compose.qa.yml"
+
+  printf 'up:\n\tdocker compose up -d --wait\n' >"${TEST_WORK}/Makefile"
+  run "${TEST_WORK}/scripts/auditar-infra.sh" --static-only
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"QA-DOCKER-LOOP-01"* ]]
+  rm -f "${TEST_WORK}/Makefile"
+
+  printf '#!/usr/bin/env bash\ndocker compose -f docker-compose.qa.yml up --wait\n' >"${TEST_WORK}/ci.sh"
+  run "${TEST_WORK}/scripts/auditar-infra.sh" --static-only
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"QA-DOCKER-LOOP-01"* ]]
+}
+
+@test "limpieza.sh --help works and container cleanup strictly isolates sibling -lab repo" {
   run /repo/scripts/limpieza.sh --help
   [ "${status}" -eq 0 ]
 
-  run grep -F '"${REPO_ROOT}" | "${REPO_ROOT}/"*' /repo/scripts/limpieza.sh
+  local stub_bin="${TEST_WORK}/stub-bin"
+  local docker_log="${TEST_WORK}/docker-calls.log"
+  local test_root=""
+  test_root="$(cd "${TEST_WORK}" && pwd -P)"
+  mkdir -p "${stub_bin}"
+  cat >"${stub_bin}/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${DOCKER_LOG}"
+case "${1:-}" in
+  ps)
+    printf 'cid-root\ncid-sub\ncid-lab\n'
+    ;;
+  inspect)
+    case "${4:-}" in
+      cid-root) printf '%s|proj-root|exited\n' "${STUB_ROOT}" ;;
+      cid-sub) printf '%s/sub|proj-sub|restarting\n' "${STUB_ROOT}" ;;
+      cid-lab) printf '%s-lab|proj-lab|exited\n' "${STUB_ROOT}" ;;
+    esac
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+STUB
+  chmod 0755 "${stub_bin}/docker"
+
+  run env PATH="${stub_bin}:${PATH}" DOCKER_LOG="${docker_log}" STUB_ROOT="${test_root}" "${TEST_WORK}/scripts/limpieza.sh"
   [ "${status}" -eq 0 ]
-  run grep -F '"${REPO_ROOT}"*' /repo/scripts/limpieza.sh
-  [ "${status}" -ne 0 ]
-  run grep -F 'qa_mcp_cleanroom_' /repo/scripts/limpieza.sh
-  [ "${status}" -ne 0 ]
+  grep -qx 'rm -fv cid-root' "${docker_log}"
+  grep -qx 'rm -fv cid-sub' "${docker_log}"
+  grep -qx 'update --restart=no cid-sub' "${docker_log}"
+  ! grep -q 'rm -fv cid-lab' "${docker_log}"
+  ! grep -q 'proj-lab' "${docker_log}"
 }
 
-@test "limpieza.sh cleans L1 caches, preserves L2 reports and graphify-out, and enforces flags" {
+@test "limpieza.sh cleans L1 caches, preserves L2 reports, enforces --deep build/ and refuses 0666 local hook" {
   local safe_bin="${TEST_WORK}/safe-bin"
   mkdir -p "${safe_bin}"
   local cmd="" resolved=""
@@ -117,9 +174,21 @@ teardown() {
   done
 
   mkdir -p "${TEST_WORK}/.pytest_cache" "${TEST_WORK}/pkg/__pycache__" \
+    "${TEST_WORK}/.pybuild" "${TEST_WORK}/debian/.debhelper" "${TEST_WORK}/debian/myapt" \
+    "${TEST_WORK}/build" "${TEST_WORK}/.agents" \
     "${TEST_WORK}/htmlcov" "${TEST_WORK}/graphify-out/cache"
   printf 'cache\n' >"${TEST_WORK}/.pytest_cache/v"
   printf 'pyc\n' >"${TEST_WORK}/pkg/__pycache__/a.pyc"
+  printf 'pyb\n' >"${TEST_WORK}/.pybuild/stamp"
+  printf 'dh\n' >"${TEST_WORK}/debian/.debhelper/log"
+  printf 'pkg\n' >"${TEST_WORK}/debian/myapt/bin"
+  printf 'files\n' >"${TEST_WORK}/debian/files"
+  printf 'dhlog\n' >"${TEST_WORK}/debian/myapt.debhelper.log"
+  printf 'sv\n' >"${TEST_WORK}/debian/myapt.substvars"
+  printf 'stamp\n' >"${TEST_WORK}/debian/debhelper-build-stamp"
+  printf 'artifact\n' >"${TEST_WORK}/build/out.bin"
+  printf ': >"%s/hook-ran"\n' "${TEST_WORK}" >"${TEST_WORK}/.agents/limpieza.local.sh"
+  chmod 0666 "${TEST_WORK}/.agents/limpieza.local.sh"
   printf '<html/>\n' >"${TEST_WORK}/htmlcov/index.html"
   printf '<cov/>\n' >"${TEST_WORK}/coverage.xml"
   printf '{"nodes":[]}\n' >"${TEST_WORK}/graphify-out/graph.json"
@@ -136,17 +205,34 @@ teardown() {
   [ "${status}" -eq 0 ]
   [ ! -d "${TEST_WORK}/.pytest_cache" ]
   [ ! -d "${TEST_WORK}/pkg/__pycache__" ]
+  [ ! -d "${TEST_WORK}/.pybuild" ]
+  [ ! -d "${TEST_WORK}/debian/.debhelper" ]
+  [ ! -d "${TEST_WORK}/debian/myapt" ]
+  [ ! -e "${TEST_WORK}/debian/files" ]
+  [ ! -e "${TEST_WORK}/debian/myapt.debhelper.log" ]
+  [ ! -e "${TEST_WORK}/debian/myapt.substvars" ]
+  [ ! -e "${TEST_WORK}/debian/debhelper-build-stamp" ]
+  [ -d "${TEST_WORK}/build" ]
   [ -f "${TEST_WORK}/coverage.xml" ]
   [ -f "${TEST_WORK}/htmlcov/index.html" ]
   [ -f "${TEST_WORK}/graphify-out/graph.json" ]
   [ -f "${TEST_WORK}/graphify-out/GRAPH_REPORT.md" ]
   [ ! -d "${TEST_WORK}/graphify-out/cache" ]
+  [ ! -e "${TEST_WORK}/hook-ran" ]
+  [[ "${output}" == *"permisos inseguros"* ]]
 
   run env PATH="${safe_bin}" "${TEST_WORK}/scripts/limpieza.sh" --include-reports
   [ "${status}" -eq 0 ]
   [ ! -f "${TEST_WORK}/coverage.xml" ]
   [ ! -d "${TEST_WORK}/htmlcov" ]
   [ -f "${TEST_WORK}/graphify-out/graph.json" ]
+  [ -d "${TEST_WORK}/build" ]
+
+  run env PATH="${safe_bin}" "${TEST_WORK}/scripts/limpieza.sh" --deep
+  [ "${status}" -eq 0 ]
+  [ ! -d "${TEST_WORK}/build" ]
+  [ ! -e "${TEST_WORK}/hook-ran" ]
+  [[ "${output}" == *"permisos inseguros"* ]]
 }
 
 @test "actualizar-grafos-graphify.sh validates flags, traversal, and symlink escape before Docker" {

@@ -60,6 +60,8 @@ clean_scope_dir() {
     "${dir}/.pnp" "${dir}/.pnp.js" "${dir}/.pnp.cjs" "${dir}/.pnp.loader.mjs" \
     "${dir}/.task_scratchpad.md" "${dir}"/.agents/*.scratchpad.md \
     "${dir}"/.agents/.cache/.session_checkpoint.*.tmp "${dir}"/.agents/.active_task.*.tmp \
+    "${dir}/debian/files" "${dir}"/debian/*.debhelper.log "${dir}"/debian/*.substvars \
+    "${dir}/debian/debhelper-build-stamp" \
     "${dir}"/*.tsbuildinfo "${dir}"/sinfallas-mcp-qa-11x-*.tgz "${dir}/karate.jar" "${dir}"/karate-*.jar 2>/dev/null || true
 
   local has_obj=false
@@ -68,6 +70,7 @@ clean_scope_dir() {
   rm -rf \
     "${dir}/.pnpm-store" "${dir}/.turbo" "${dir}/.pytest_cache" "${dir}/.mypy_cache" "${dir}/.ruff_cache" \
     "${dir}/.hypothesis" "${dir}/.schemathesis" "${dir}/.tox" "${dir}/.nox" "${dir}/.uv" "${dir}/.eggs" \
+    "${dir}/.pybuild" "${dir}/debian/.debhelper" "${dir}/debian/myapt" \
     "${dir}/.benchmarks" "${dir}/.pdm-build" "${dir}/pip-wheel-metadata" \
     "${dir}/.phpunit.cache" "${dir}/.psalm" "${dir}/.bats-battery" \
     "${dir}/mutants" "${dir}/.mutmut-cache" "${dir}/.trivycache" \
@@ -127,7 +130,7 @@ clean_scope_dir() {
   fi
 
   if [ "${DEEP_CLEAN}" = true ]; then
-    rm -rf "${dir}/prometheus_data" 2>/dev/null || true
+    rm -rf "${dir}/prometheus_data" "${dir}/build" 2>/dev/null || true
     if [ "${preserve_dist}" != "true" ]; then
       rm -rf "${dir}/dist" 2>/dev/null || true
     fi
@@ -247,6 +250,9 @@ if command -v docker >/dev/null 2>&1; then
            /workspace/mcp-server/example/backend/.venv /workspace/mcp-server/example/backend/venv \
            /workspace/.pytest_cache /workspace/.mypy_cache /workspace/.ruff_cache \
            /workspace/.hypothesis /workspace/.schemathesis /workspace/.tox /workspace/.nox /workspace/.uv /workspace/.eggs \
+           /workspace/.pybuild /workspace/debian/.debhelper /workspace/debian/myapt \
+           /workspace/debian/files /workspace/debian/*.debhelper.log /workspace/debian/*.substvars \
+           /workspace/debian/debhelper-build-stamp \
            /workspace/.phpunit.cache /workspace/.psalm /workspace/.bats-battery \
            /workspace/mutants /workspace/.mutmut-cache \
            /workspace/karate.jar /workspace/karate-*.jar /workspace/.trivycache \
@@ -295,7 +301,7 @@ if command -v docker >/dev/null 2>&1; then
              /workspace/rust/coverage /workspace/rust/target 2>/dev/null || true
     fi
     if [ "$4" = "true" ]; then
-      rm -rf /workspace/prometheus_data /workspace/*/prometheus_data \
+      rm -rf /workspace/prometheus_data /workspace/*/prometheus_data /workspace/build \
              /workspace/frontend/dist /workspace/vue3/dist /workspace/react-frontend/dist \
              /workspace/node-backend/dist /workspace/python/dist 2>/dev/null || true
     fi

@@ -275,3 +275,29 @@ def test_req002_write_default_config_atomic_and_guards(tmp_path: Path) -> None:
     with pytest.raises(MyAptError) as exc_sym:
         write_default_config(symlink_target, force=True)
     assert exc_sym.value.exit_code == ExitCode.USAGE_ERROR
+
+
+def test_req002_reject_dangling_symlinks_at_system_and_user_paths(
+    tmp_path: Path,
+) -> None:
+    """REQ-002: Dangling symlinks at system_path or user config fail closed with exit 2."""
+    dangling_sys = tmp_path / "dangling-system.toml"
+    dangling_sys.symlink_to(tmp_path / "nonexistent-system-target.toml")
+    with pytest.raises(MyAptError) as exc_sys:
+        load_config(env={}, system_path=dangling_sys, euid=1000)
+    assert exc_sys.value.exit_code == ExitCode.USAGE_ERROR
+    assert "symlink" in exc_sys.value.message.lower()
+
+    fake_home = tmp_path / "home-dangling"
+    user_cfg_dir = fake_home / ".config" / "myapt"
+    user_cfg_dir.mkdir(parents=True)
+    dangling_user = user_cfg_dir / "config.toml"
+    dangling_user.symlink_to(tmp_path / "nonexistent-user-target.toml")
+    with pytest.raises(MyAptError) as exc_user:
+        load_config(
+            env={"HOME": str(fake_home)},
+            system_path=tmp_path / "missing-system.toml",
+            euid=1000,
+        )
+    assert exc_user.value.exit_code == ExitCode.USAGE_ERROR
+    assert "symlink" in exc_user.value.message.lower()

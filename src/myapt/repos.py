@@ -41,6 +41,7 @@ SUITE_RE = re.compile(
 COMPONENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
 ARCH_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
 _PRE_ZSTD_SUITES: frozenset[str] = frozenset({"trusty", "xenial", "bionic", "focal"})
+_UNPUBLISHED_SUITE_CODES: frozenset[int] = frozenset({404, 410})
 
 LAUNCHPAD_API_BASE = "https://api.launchpad.net"
 PPA_ARCHIVE_BASE = "https://ppa.launchpadcontent.net"
@@ -52,6 +53,7 @@ class RepoEnv:
     """Injectable OS, filesystem, and upstream endpoints for hermetic testing."""
 
     os_release_path: Path = Path("/etc/os-release")
+    sources_list_path: Path = Path("/etc/apt/sources.list")
     sources_dir: Path = Path("/etc/apt/sources.list.d")
     keyrings_dir: Path = Path("/etc/apt/keyrings")
     policy: NetPolicy = GLOBAL_HTTPS_POLICY
@@ -145,6 +147,12 @@ def _probe_ppa_suite(
         status, _, _ = fetch_bytes(release_url, opts, method="HEAD")
         if status == 200:
             return suite
+        if status not in _UNPUBLISHED_SUITE_CODES:
+            raise MyAptError(
+                ExitCode.NETWORK_INTEGRITY_ERROR,
+                f"PPA probe for '{owner}/{ppa}' ({suite}) returned unexpected HTTP {status}.",
+                data={"ppa": f"{owner}/{ppa}", "suite": suite, "http_status": status},
+            )
     tried = ", ".join(candidates)
     raise MyAptError(
         ExitCode.USAGE_ERROR,
@@ -230,26 +238,39 @@ def _sanitize_slug_part(part: str) -> str:
     return part.replace("+", "_plus_")
 
 
-def _sources_belongs_to_other_ppa(sources_path: Path, slug: str) -> bool:
+def _read_sources_text(sources_path: Path) -> str | None:
     if not sources_path.is_file():
-        return False
+        return None
     try:
-        text = sources_path.read_text(encoding="utf-8", errors="replace")
+        return sources_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
-    if "URIs:" not in text:
-        return False
-    return f"/{slug}/ubuntu" not in text
+        return None
+
+
+def _sources_belongs_to_ppa(sources_path: Path, slug: str) -> bool:
+    text = _read_sources_text(sources_path)
+    return text is not None and "URIs:" in text and f"/{slug}/ubuntu" in text
+
+
+def _sources_belongs_to_other_ppa(sources_path: Path, slug: str) -> bool:
+    text = _read_sources_text(sources_path)
+    return text is not None and "URIs:" in text and f"/{slug}/ubuntu" not in text
+
+
+def _path_present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
 
 
 def _resolve_ppa_stem_for_add(owner: str, ppa: str, env: RepoEnv) -> str:
     safe_owner = _sanitize_slug_part(owner)
     safe_ppa = _sanitize_slug_part(ppa)
+    slug = f"{owner}/{ppa}"
+    disambig = f"myapt-ppa-{safe_owner}_{safe_ppa}"
+    if _sources_belongs_to_ppa(env.sources_dir / f"{disambig}.sources", slug):
+        return disambig
     default = f"myapt-ppa-{safe_owner}-{safe_ppa}"
-    if _sources_belongs_to_other_ppa(
-        env.sources_dir / f"{default}.sources", f"{owner}/{ppa}"
-    ):
-        return f"myapt-ppa-{safe_owner}_{safe_ppa}"
+    if _sources_belongs_to_other_ppa(env.sources_dir / f"{default}.sources", slug):
+        return disambig
     return default
 
 
@@ -257,7 +278,7 @@ def _resolve_ppa_stem_for_remove(owner: str, ppa: str, env: RepoEnv) -> str:
     safe_owner = _sanitize_slug_part(owner)
     safe_ppa = _sanitize_slug_part(ppa)
     disambig = f"myapt-ppa-{safe_owner}_{safe_ppa}"
-    if (env.sources_dir / f"{disambig}.sources").exists():
+    if _path_present(env.sources_dir / f"{disambig}.sources"):
         return disambig
     default = f"myapt-ppa-{safe_owner}-{safe_ppa}"
     default_path = env.sources_dir / f"{default}.sources"
@@ -282,9 +303,7 @@ def _check_foreign_ppa_conflict(
     keyring_path: Path,
     env: RepoEnv,
 ) -> None:
-    if not env.sources_dir.is_dir():
-        return
-    for entry in collect_apt_sources(Path("/nonexistent"), env.sources_dir):
+    for entry in collect_apt_sources(env.sources_list_path, env.sources_dir):
         if _is_conflicting_ppa_entry(entry, slug, keyring_path):
             raise MyAptError(
                 ExitCode.USAGE_ERROR,
@@ -437,9 +456,19 @@ def add_repo(
         "sources_file": str(sources_path),
         "keyring_file": str(keyring_path),
         "fingerprint": verified_fpr,
-        "fingerprint_verified": True,
+        "fingerprint_verified": bool(request.key_fingerprint),
         "dry_run": request.dry_run,
     }
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError as exc:
+        raise MyAptError(
+            ExitCode.GENERIC_ERROR,
+            f"Failed removing managed APT file '{path}': {exc}",
+        ) from exc
 
 
 def _unlink_managed_pair(
@@ -448,10 +477,10 @@ def _unlink_managed_pair(
     *,
     keep_key: bool,
 ) -> bool:
-    sources_path.unlink()
-    if keep_key or not keyring_path.exists():
+    _safe_unlink(sources_path)
+    if keep_key or not _path_present(keyring_path):
         return False
-    keyring_path.unlink()
+    _safe_unlink(keyring_path)
     return True
 
 
@@ -464,7 +493,7 @@ def _remove_managed_pair(
 ) -> dict[str, Any]:
     sources_path = env.sources_dir / f"{prefix_stem}.sources"
     keyring_path = env.keyrings_dir / f"{prefix_stem}.asc"
-    if not sources_path.exists():
+    if not _path_present(sources_path):
         raise MyAptError(
             ExitCode.PARTIAL_OR_MISSING,
             f"Managed source file not found: {sources_path}",
@@ -473,7 +502,7 @@ def _remove_managed_pair(
             ),
         )
     key_removed = (
-        (not keep_key and keyring_path.exists())
+        (not keep_key and _path_present(keyring_path))
         if dry_run
         else _unlink_managed_pair(sources_path, keyring_path, keep_key=keep_key)
     )

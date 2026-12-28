@@ -16,6 +16,7 @@ QUIET_OK_MAX_BYTES = 512
 _QUIET_PRESERVED_LIST_KEYS: frozenset[str] = frozenset(
     {"services_to_restart", "active_locks"}
 )
+_COUNT_SYNC_KEYS: frozenset[str] = frozenset({"items", "sources", "ppas"})
 _TRUNCATABLE_KEYS: tuple[str, ...] = (
     "items",
     "packages",
@@ -111,11 +112,17 @@ def _find_largest_list_key(data: dict[str, Any]) -> tuple[str | None, int]:
     return best_key, best_len
 
 
+def _sync_truncated_count(data: dict[str, Any], key: str) -> None:
+    if key in _COUNT_SYNC_KEYS and isinstance(data.get("count"), int):
+        data["count"] = len(data[key])
+
+
 def _trim_largest_list(data: dict[str, Any]) -> bool:
     best_key, best_len = _find_largest_list_key(data)
     if best_key is None:
         return False
     data[best_key] = list(data[best_key])[: best_len // 2]
+    _sync_truncated_count(data, best_key)
     data["truncated"] = True
     return True
 
@@ -261,12 +268,14 @@ def _binary_fit_prefix(
             break
         mid = (lo + hi) // 2
         data[key] = orig[:mid]
+        _sync_truncated_count(data, key)
         if len(dump_fn(payload).encode("utf-8")) <= limit:
             best = mid
             lo = mid + 1
         else:
             hi = mid - 1
     data[key] = orig[:best]
+    _sync_truncated_count(data, key)
     return best < len(orig)
 
 

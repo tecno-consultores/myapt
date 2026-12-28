@@ -83,6 +83,7 @@ __all__ = [
     "build_apt_base_args",
     "build_noninteractive_env",
     "build_simulation_cmd",
+    "enrich_plan_download_bytes",
     "parse_print_uris",
     "parse_simulation_output",
     "parse_size_to_bytes",
@@ -239,6 +240,10 @@ def _collect_inst_remv(
     return to_install, to_upgrade, to_remove
 
 
+def _is_protected_pkg(pkg: str, protected: frozenset[str]) -> bool:
+    return pkg in protected or pkg.split(":", 1)[0] in protected
+
+
 def parse_simulation_output(
     request: PlanRequest,
     stdout: str,
@@ -254,7 +259,9 @@ def parse_simulation_output(
     kept_back = _parse_kept_back(lines)
     download_bytes, disk_delta_bytes = _parse_sizes(stdout)
     conflicts = _extract_conflicts(stdout, stderr)
-    guarded = tuple(sorted(pkg for pkg in to_remove if pkg in protected))
+    guarded = tuple(
+        sorted(pkg for pkg in to_remove if _is_protected_pkg(pkg, protected))
+    )
     return PlanResult(
         operation=request.operation,
         to_install=tuple(to_install),
@@ -322,11 +329,12 @@ def _probe_download_bytes(
     return sum(item.size for item in parse_print_uris(proc.stdout))
 
 
-def _enrich_plan_download_bytes(
+def enrich_plan_download_bytes(
     result: PlanResult,
     spec: AptCommandSpec,
     exec_fn: CommandRunner,
 ) -> PlanResult:
+    """Populate `download_bytes` via read-only `--print-uris` when `apt-get -s` omits it."""
     if result.download_bytes > 0 or not (result.to_install or result.to_upgrade):
         return result
     probed = _probe_download_bytes(spec, exec_fn)
@@ -409,7 +417,7 @@ def _simulate_security_upgrade(
     exact_req = PlanRequest(operation="upgrade", packages=initial.to_upgrade)
     exact = _execute_and_parse_sim(exact_req, exact_spec, protected, exec_fn)
     merged_kept = tuple(dict.fromkeys((*initial.kept_back, *exact.kept_back)))
-    enriched = _enrich_plan_download_bytes(exact, exact_spec, exec_fn)
+    enriched = enrich_plan_download_bytes(exact, exact_spec, exec_fn)
     return replace(enriched, kept_back=merged_kept)
 
 
@@ -426,4 +434,4 @@ def simulate_plan(
     result = _execute_and_parse_sim(request, spec, protected, exec_fn)
     if request.operation == "upgrade" and request.security_only:
         return _simulate_security_upgrade(result, config, protected, exec_fn)
-    return _enrich_plan_download_bytes(result, spec, exec_fn)
+    return enrich_plan_download_bytes(result, spec, exec_fn)

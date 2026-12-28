@@ -17,7 +17,7 @@ from myapt.planner import PlanRequest, parse_simulation_output
 from myapt.safety import validate_package_specs
 
 ProbeRunner = Callable[[AptCommandSpec], subprocess.CompletedProcess[str]]
-_PRIORITY_LINE_RE = re.compile(r"^-?\d+\s+\S+")
+_PRIORITY_LINE_RE = re.compile(r"^ {8,}-?\d+\s+\S+")
 _MAX_QUERY_LIMIT = 10000
 
 
@@ -191,12 +191,13 @@ def _normalize_policy_val(line: str) -> str | None:
     return None if raw == "(none)" else raw
 
 
-def _apply_policy_line(state: dict[str, Any], stripped: str) -> None:
+def _apply_policy_line(state: dict[str, Any], raw_line: str) -> None:
+    stripped = raw_line.strip()
     if stripped.startswith("Installed:"):
         state["installed"] = _normalize_policy_val(stripped)
     elif stripped.startswith("Candidate:"):
         state["candidate"] = _normalize_policy_val(stripped)
-    elif state["origin"] is None and _PRIORITY_LINE_RE.match(stripped):
+    elif state["origin"] is None and _PRIORITY_LINE_RE.match(raw_line):
         state["origin"] = stripped
 
 
@@ -210,7 +211,7 @@ def _parse_policy_block(lines: Sequence[str]) -> dict[str, Any] | None:
         "origin": None,
     }
     for line in lines[1:]:
-        _apply_policy_line(state, line.strip())
+        _apply_policy_line(state, line)
     return state
 
 

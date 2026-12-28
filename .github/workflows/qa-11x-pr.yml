@@ -70,7 +70,9 @@ jobs:
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             debhelper \
             dh-python \
+            dpkg-dev \
             pybuild-plugin-pyproject \
+            python3-all \
             python3-setuptools \
             python3-wheel \
             lintian
@@ -85,9 +87,12 @@ jobs:
           deb="${deb_files[0]}"
           lintian --fail-on error "${deb}"
           sudo dpkg -i "${deb}"
+          test -f /etc/myapt/config.toml
+          [ "$(stat -c '%a' /var/log/myapt)" = "750" ]
           /usr/bin/myapt --version
           /usr/bin/myapt context --json >/dev/null
           sudo dpkg --purge myapt
+          test ! -e /var/log/myapt && test ! -e /etc/myapt/config.toml
 
   qa-trivy-audit:
     runs-on: ubuntu-24.04

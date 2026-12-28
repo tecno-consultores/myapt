@@ -206,7 +206,7 @@ def _read_old_format_length(
     return int.from_bytes(data[offset : offset + width]), offset + width
 
 
-def _parse_next_packet(data: bytes, offset: int) -> tuple[int, bytes, int]:
+def _decode_packet_header(data: bytes, offset: int) -> tuple[int, int, int]:
     ptag = data[offset]
     if not (ptag & 0x80):
         raise MyAptError(
@@ -219,6 +219,16 @@ def _parse_next_packet(data: bytes, offset: int) -> tuple[int, bytes, int]:
     else:
         tag = (ptag >> 2) & 0x0F
         body_len, body_start = _read_old_format_length(data, offset + 1, ptag & 0x03)
+    return tag, body_len, body_start
+
+
+def _parse_next_packet(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    tag, body_len, body_start = _decode_packet_header(data, offset)
+    if tag == 0:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "Invalid OpenPGP packet tag 0 (reserved by RFC 4880).",
+        )
     body_end = body_start + body_len
     if body_end > len(data):
         raise MyAptError(
@@ -233,10 +243,13 @@ def _collect_primary_public_keys(raw_packets: bytes) -> list[bytes]:
     primaries: list[bytes] = []
     while offset < len(raw_packets):
         tag, body, next_offset = _parse_next_packet(raw_packets, offset)
+        if offset == 0 and tag != _TAG_PUBLIC_KEY:
+            raise MyAptError(
+                ExitCode.NETWORK_INTEGRITY_ERROR,
+                "OpenPGP key block must start with a primary Public-Key packet (Tag 6).",
+            )
         if tag == _TAG_PUBLIC_KEY:
             primaries.append(body)
-        if next_offset <= offset:
-            break
         offset = next_offset
     return primaries
 

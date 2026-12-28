@@ -9,6 +9,7 @@ import hmac
 import os
 import shutil
 import ssl
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -35,7 +36,7 @@ from myapt._range_fetch import (
     download_with_ranges,
 )
 from myapt._range_fetch import content_range_matches as _content_range_matches
-from myapt.errors import ExitCode, MyAptError
+from myapt.errors import ExitCode, MyAptError, redact_secrets
 from myapt.models import DownloadConfig, DownloadItem, DownloadReport, MyAptConfig
 from myapt.net_guard import DnsResolver, NetPolicy, validate_url
 
@@ -91,16 +92,38 @@ def _has_strong_digest(item: DownloadItem) -> bool:
     return bool(item.checksum) and item.checksum_type.upper() in STRONG_DIGEST_ALGOS
 
 
+def _parse_download_url(url: str) -> urllib.parse.SplitResult:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.hostname
+    except ValueError as exc:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Malformed download URL: {redact_secrets(url)}",
+        ) from exc
+    return parsed
+
+
+def _url_has_credentials(parsed: urllib.parse.SplitResult) -> bool:
+    return parsed.username is not None or parsed.password is not None
+
+
+def _is_auth_host(parsed: urllib.parse.SplitResult, auth_hosts: set[str]) -> bool:
+    host = parsed.hostname
+    return host is not None and host.lower() in auth_hosts
+
+
 def _item_fallback_reason(item: DownloadItem, auth_hosts: set[str]) -> str:
-    parsed = urllib.parse.urlsplit(item.url)
+    parsed = _parse_download_url(item.url)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         return f"unsupported_scheme:{scheme}"
-    if not _has_strong_digest(item):
-        return "missing_strong_checksum"
-    if (parsed.hostname or "").lower() in auth_hosts:
-        return "apt_auth_conf_host"
-    return ""
+    reasons = (
+        (_url_has_credentials(parsed), "url_credentials"),
+        (not _has_strong_digest(item), "missing_strong_checksum"),
+        (_is_auth_host(parsed, auth_hosts), "apt_auth_conf_host"),
+    )
+    return next((reason for cond, reason in reasons if cond), "")
 
 
 def check_apt_native_fallback(
@@ -184,7 +207,7 @@ _REEXPORTS = (compute_byte_ranges, _content_range_matches)
 
 
 def _scheme_proxy(url: str, proxies: dict[str, str]) -> str:
-    return proxies.get(urllib.parse.urlsplit(url).scheme.lower(), "")
+    return proxies.get(_parse_download_url(url).scheme.lower(), "")
 
 
 class _WorkerContext:
@@ -292,6 +315,32 @@ def _fetch_verify_and_promote(
     return item.size, used_range
 
 
+def _items_conflict(first: DownloadItem, second: DownloadItem) -> bool:
+    return (
+        first.size != second.size
+        or first.checksum_type.upper() != second.checksum_type.upper()
+        or not hmac.compare_digest(first.checksum.lower(), second.checksum.lower())
+    )
+
+
+def _deduplicate_items(items: Sequence[DownloadItem]) -> list[DownloadItem]:
+    seen: dict[str, DownloadItem] = {}
+    unique: list[DownloadItem] = []
+    for item in items:
+        validate_safe_filename(item.filename)
+        prev = seen.get(item.filename)
+        if prev is None:
+            seen[item.filename] = item
+            unique.append(item)
+        elif _items_conflict(prev, item):
+            raise MyAptError(
+                ExitCode.NETWORK_INTEGRITY_ERROR,
+                f"Conflicting duplicate artifact entry for '{item.filename}'.",
+                data={"filename": item.filename},
+            )
+    return unique
+
+
 def _partition_cached_items(
     items: Sequence[DownloadItem],
     cache_dir: Path,
@@ -299,8 +348,7 @@ def _partition_cached_items(
     pending: list[DownloadItem] = []
     cached_count = 0
     cached_bytes = 0
-    for item in items:
-        validate_safe_filename(item.filename)
+    for item in _deduplicate_items(items):
         if verify_file_integrity(cache_dir / item.filename, item):
             cached_count += 1
             cached_bytes += item.size
@@ -312,10 +360,12 @@ def _partition_cached_items(
 def _create_staging_dir(cache_dir: Path) -> Path:
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        staging_dir = cache_dir / f".myapt-staging-{os.getpid()}"
-        staging_dir.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(staging_dir, 0o700)
-        return staging_dir
+        return Path(
+            tempfile.mkdtemp(
+                prefix=f".myapt-staging-{os.getpid()}-",
+                dir=str(cache_dir),
+            )
+        )
     except OSError as exc:
         raise MyAptError(
             ExitCode.GENERIC_ERROR,

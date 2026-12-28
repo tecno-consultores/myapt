@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,7 +108,8 @@ def _read_backup_bytes(path: Path) -> bytes | None:
 
 def _restore_or_unlink(target: Path, backup: bytes | None) -> None:
     if backup is None:
-        target.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
         return
     restored: Path | None = None
     try:
@@ -114,7 +117,8 @@ def _restore_or_unlink(target: Path, backup: bytes | None) -> None:
         os.replace(restored, target)
     except (MyAptError, OSError):
         if restored is not None:
-            restored.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                restored.unlink(missing_ok=True)
 
 
 def write_key_and_sources(
@@ -132,23 +136,25 @@ def write_key_and_sources(
         key_tmp.unlink(missing_ok=True)
         raise
     prev_key = _read_backup_bytes(keyring_path)
+    key_replaced = False
     try:
         os.replace(key_tmp, keyring_path)
+        key_replaced = True
         os.replace(src_tmp, sources_path)
     except OSError as exc:
         key_tmp.unlink(missing_ok=True)
         src_tmp.unlink(missing_ok=True)
-        _restore_or_unlink(keyring_path, prev_key)
+        if key_replaced:
+            _restore_or_unlink(keyring_path, prev_key)
         raise MyAptError(
             ExitCode.GENERIC_ERROR, f"Failed installing APT files: {exc}"
         ) from exc
 
 
-def read_local_key_nofollow(key_file: Path) -> str:
-    """Read a local ASCII-armored key strictly with `O_NOFOLLOW | O_NONBLOCK` and size cap."""
+def _open_regular_nofollow(key_file: Path) -> int:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(key_file, flags)
+        return os.open(key_file, flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise MyAptError(
@@ -157,8 +163,39 @@ def read_local_key_nofollow(key_file: Path) -> str:
         raise MyAptError(
             ExitCode.USAGE_ERROR, f"Unable to open key file '{key_file}': {exc}"
         ) from exc
-    with os.fdopen(fd, "rb") as handle:
-        raw = handle.read(_MAX_LOCAL_KEY_BYTES + 1)
+
+
+def _assert_regular_fd(fd: int, key_file: Path) -> None:
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise MyAptError(
+            ExitCode.USAGE_ERROR, f"Unable to stat key file '{key_file}': {exc}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            f"Key file must be a regular file: {key_file}",
+        )
+
+
+def _read_regular_fd(fd: int, key_file: Path) -> bytes:
+    _assert_regular_fd(fd, key_file)
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            return handle.read(_MAX_LOCAL_KEY_BYTES + 1)
+    except OSError as exc:
+        raise MyAptError(
+            ExitCode.USAGE_ERROR, f"Unable to read key file '{key_file}': {exc}"
+        ) from exc
+
+
+def read_local_key_nofollow(key_file: Path) -> str:
+    """Read a local ASCII-armored key strictly with `O_NOFOLLOW | O_NONBLOCK` and size cap."""
+    fd = _open_regular_nofollow(key_file)
+    raw = _read_regular_fd(fd, key_file)
     if len(raw) > _MAX_LOCAL_KEY_BYTES:
         raise MyAptError(
             ExitCode.NETWORK_INTEGRITY_ERROR,

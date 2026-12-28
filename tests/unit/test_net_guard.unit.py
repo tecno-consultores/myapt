@@ -47,6 +47,7 @@ class _RedirectHandler(http.server.BaseHTTPRequestHandler):
             return
         routes = {
             "/to-meta": "http://169.254.169.254/latest/meta-data",
+            "/to-rfc1918": "http://192.168.1.50/secret",
             "/hop": f"http://127.0.0.1:{port}/ok",
         }
         if self.path in routes:
@@ -533,3 +534,183 @@ def test_req009_pinned_socket_multi_ip_fallback_and_nat64_dialing(
     monkeypatch.setattr("socket.create_connection", always_fail)
     with pytest.raises(OSError, match="all candidates unreachable"):
         _connect_pinned_socket("dual.example.com", 443, 5.0, ctx)
+
+
+class _StubResp:
+    def __init__(self, body: bytes) -> None:
+        self.status = 200
+        self.code = 200
+        self.msg = "OK"
+        self.headers: dict[str, str] = {}
+        self._chunks = [body, b""]
+
+    def info(self) -> dict[str, str]:
+        return self.headers
+
+    def read1(self, _n: int = -1) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def read(self, n: int = -1) -> bytes:
+        return self.read1(n)
+
+    def __enter__(self) -> _StubResp:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+def test_req009_proxied_https_retry_and_https_proxy_no_double_tunnel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-009: Proxied HTTPS retry keeps https+selector; http via https proxy never self-tunnels."""
+    import email.message
+    import urllib.error
+
+    from myapt._http_fetch import HttpRequestOptions, fetch_bytes
+    from myapt.net_guard import _SafeHTTPHandler, _SafeHTTPSHandler
+
+    seen_https: list[tuple[str, str, str, str | None]] = []
+
+    def fail_plaintext(_self: object, _req: urllib.request.Request) -> object:
+        raise AssertionError("Proxied HTTPS downgraded to plaintext HTTP")
+
+    def fake_https_retry(
+        _self: object,
+        req: urllib.request.Request,
+    ) -> _StubResp:
+        seen_https.append(
+            (req.type, req.selector, req.host, getattr(req, "_tunnel_host", None))
+        )
+        if len(seen_https) == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 503, "Unavailable", email.message.Message(), None
+            )
+        return _StubResp(b"ok-https")
+
+    monkeypatch.setattr(_SafeHTTPHandler, "http_open", fail_plaintext)
+    monkeypatch.setattr(_SafeHTTPSHandler, "https_open", fake_https_retry)
+
+    opts = HttpRequestOptions(
+        policy=GLOBAL_HTTPS_POLICY,
+        retries=2,
+        proxy_url="http://93.184.216.34:3142",
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        sleep_fn=lambda _s: None,
+    )
+    status, _, body = fetch_bytes("https://deb.debian.org/debian/Release", opts)
+    assert status == 200
+    assert body == b"ok-https"
+    assert seen_https == [
+        ("https", "/debian/Release", "93.184.216.34:3142", "deb.debian.org"),
+        ("https", "/debian/Release", "93.184.216.34:3142", "deb.debian.org"),
+    ]
+
+    # http:// target through https:// proxy dispatches once with _tunnel_host is None
+    dispatched: list[tuple[str, str, str, str | None, bool]] = []
+
+    def fake_https_proxy(
+        _self: object,
+        req: urllib.request.Request,
+    ) -> _StubResp:
+        dispatched.append(
+            (
+                req.type,
+                req.host,
+                req.selector,
+                getattr(req, "_tunnel_host", None),
+                req.has_proxy(),
+            )
+        )
+        return _StubResp(b"via-https-proxy")
+
+    monkeypatch.setattr(_SafeHTTPSHandler, "https_open", fake_https_proxy)
+    opener = build_safe_opener(
+        NetPolicy(require_https=False, allow_private_lan=True),
+        proxy_url="https://10.0.0.5:3142",
+        resolver=lambda _h, _p: ["10.0.0.5"],
+    )
+    with opener.open("http://deb.debian.org/debian/pkg.deb", timeout=5) as resp:
+        assert resp.read() == b"via-https-proxy"
+    assert dispatched == [
+        (
+            "https",
+            "10.0.0.5:3142",
+            "http://deb.debian.org/debian/pkg.deb",
+            None,
+            True,
+        )
+    ]
+
+
+def test_req009_redirect_blocks_https_downgrade_and_rfc1918() -> None:
+    """REQ-009: Redirects reject HTTPS->HTTP downgrade and RFC 1918 private IP targets."""
+    from myapt.net_guard import SafeRedirectHandler
+
+    redir = SafeRedirectHandler(
+        GLOBAL_HTTPS_POLICY,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+    )
+    orig = urllib.request.Request("https://deb.debian.org/debian/Release")
+    with pytest.raises(MyAptError) as exc_down:
+        redir.redirect_request(
+            orig, None, 302, "Found", {}, "http://deb.debian.org/debian/Release"
+        )
+    assert exc_down.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert "HTTPS is required" in exc_down.value.message
+
+    redir_lan = SafeRedirectHandler(
+        GLOBAL_HTTPS_POLICY,
+        resolver=lambda _h, _p: ["10.0.0.5"],
+    )
+    with pytest.raises(MyAptError) as exc_priv:
+        redir_lan.redirect_request(
+            orig, None, 302, "Found", {}, "https://internal.example.com/secret"
+        )
+    assert exc_priv.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert "Blocked non-global target IP" in exc_priv.value.message
+
+    no_lan_policy = NetPolicy(
+        require_https=False, allow_private_lan=False, allow_loopback=True
+    )
+    with _redirect_server() as base:
+        opener = build_safe_opener(no_lan_policy)
+        with pytest.raises(MyAptError) as exc_live_lan:
+            opener.open(f"{base}/to-rfc1918", timeout=5)
+        assert exc_live_lan.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://[::1/",
+        "https://[bad/",
+        "http://[127.0.0.1]/",
+        "http://0xa9fea9fe/latest/meta-data",
+        "http://2852039166/latest/meta-data",
+        "http://0251.0376.0251.0376/latest/meta-data",
+        "http://169.254.43518/latest/meta-data",
+        "http://127.1/secret",
+        "http://127.0.0.1./secret",
+        "http://169.254.169.254./latest/meta-data",
+    ],
+)
+def test_req009_malformed_ipv6_and_noncanonical_ipv4_literals(bad_url: str) -> None:
+    """REQ-009: Malformed IPv6 URLs and non-canonical IPv4 literals fail closed even with proxy skip."""
+    lan_policy = NetPolicy(
+        require_https=False, allow_private_lan=True, allow_loopback=False
+    )
+    with pytest.raises(MyAptError) as exc:
+        validate_url(bad_url, lan_policy, skip_dns_for_proxy=True)
+    assert exc.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+
+def test_req009_global_ip_literal_allowed_with_skip_dns_for_proxy() -> None:
+    """REQ-009: Global IP literal validates canonical IP cleanly under skip_dns_for_proxy."""
+    host, ips = validate_url(
+        "https://93.184.216.34/repo",
+        GLOBAL_HTTPS_POLICY,
+        skip_dns_for_proxy=True,
+    )
+    assert host == "93.184.216.34"
+    assert ips == ["93.184.216.34"]

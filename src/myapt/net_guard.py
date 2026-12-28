@@ -208,6 +208,10 @@ def _attach_proxy_auth(
         req.add_unredirected_header("Proxy-authorization", auth)
 
 
+def _is_already_proxied(req: urllib.request.Request) -> bool:
+    return req.has_proxy() or bool(getattr(req, "_tunnel_host", None))
+
+
 class _StrictProxyHandler(urllib.request.ProxyHandler):
     """ProxyHandler ignoring env `no_proxy` and keeping proxy credentials unredirected."""
 
@@ -218,12 +222,14 @@ class _StrictProxyHandler(urllib.request.ProxyHandler):
         type: str,
     ) -> Any:
         _ = type
+        if _is_already_proxied(req):
+            return None
         orig_type = req.type
         parsed = urllib.parse.urlsplit(proxy)
         proxy_type = parsed.scheme.lower() or orig_type
         _attach_proxy_auth(req, parsed)
         req.set_proxy(urllib.parse.unquote(_proxy_hostport(parsed)), proxy_type)
-        if orig_type == proxy_type or orig_type == "https":
+        if orig_type in {proxy_type, "https"}:
             return None
         timeout: Any = getattr(req, "timeout", socket.getdefaulttimeout())
         return self.parent.open(req, timeout=timeout)

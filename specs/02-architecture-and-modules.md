@@ -136,10 +136,10 @@ sequenceDiagram
 ## 4. Verificador OpenPGP v4, Sonda de Suites y Detección `zstd` (`openpgp.py` / `repos.py`)
 
 1. **Sonda de suite + compatibilidad `zstd` (antes de escribir nada):**
-   - En Ubuntu (`ID=ubuntu`): usa `VERSION_CODENAME` (o `--suite` explícito).
-   - En Debian/Proxmox (`ID!=ubuntu`): si no se pasa `--suite`, prueba en orden `[ppa].non_ubuntu_suite_order` (`["focal", "jammy", "noble"]`).
+   - En Ubuntu y derivados Ubuntu (`ID=ubuntu` o `UBUNTU_CODENAME` en `/etc/os-release`): usa `UBUNTU_CODENAME`/`VERSION_CODENAME` (o `--suite` explícito).
+   - En Debian/Proxmox y otras distribuciones sin `UBUNTU_CODENAME`: si no se pasa `--suite`, prueba en orden `[ppa].non_ubuntu_suite_order` (`["focal", "jammy", "noble"]`).
    - Para cada candidata ejecuta `HEAD https://ppa.launchpadcontent.net/<owner>/<ppa>/ubuntu/dists/<suite>/Release` (exigiendo `200 OK`, anti-SSRF global).
-   - Detecta soporte `zstd` local (`dpkg --version` >= `1.21.18` o `dpkg-deb --help` contiene `zstd`). Si la suite seleccionada es `!= focal` y el `dpkg` local no soporta `zstd`, aborta fail-closed con código `2` y hint explícito.
+   - Detecta soporte `zstd` local (`dpkg --version` >= `1.21.18` o `dpkg-deb --help` contiene `zstd`). Si la suite seleccionada es `!= focal/bionic/xenial/trusty` y el `dpkg` local no soporta `zstd`, aborta fail-closed con código `2` y hint explícito.
 2. **Decodificación RFC 4880 (Sección 6) y Fingerprint v4 (Sección 4.2 & 12.2):**
    - Exige un único bloque `-----BEGIN PGP PUBLIC KEY BLOCK-----` .. `-----END PGP PUBLIC KEY BLOCK-----` (sin bloques adicionales ni texto posterior), valida el **CRC-24** (`init = 0xB704CE`, `poly = 0x1864CFB`), escanea todos los paquetes exigiendo **exactamente un paquete Tag 6** (clave primaria v4, rechazando claves intrusas concatenadas) y calcula `SHA-1(0x99 || len_u16be || body)`.
    - Comparación constante `hmac.compare_digest(computed, expected_fpr)`. Si falla → `exit 4`, `0` archivos escritos.

@@ -31,6 +31,7 @@
 | `myapt list` | `[--upgradable\|--installed\|--manual\|--security]`, `[--limit 50]` | Listado filtrado y acotado a `--max-bytes`. |
 | `myapt ppa list` | — | Lista PPAs DEB822 configurados (`owner/ppa`, `suite`, `key_file`, `managed_by_myapt`, `enabled`). |
 | `myapt repo list` | — | Lista fuentes APT (`.sources` + `.list`) con URI, suite, estado de firma y `signed_by`. |
+| `myapt agent-init` / `myapt agent-init --check` | `[--format agents-md\|claude\|cursor]`, `[--check]`, `[--check --write PATH]` | Emite en `stdout` o verifica (sin modificar archivos) el bloque compacto de instrucciones para agentes IA (`<= 2048 bytes`; `--check` devuelve `0` presente o `5` ausente). |
 
 ### 2.2 Comandos Mutantes (bloqueados bajo `MYAPT_READ_ONLY=1` con código `6`)
 
@@ -48,7 +49,7 @@
 | `myapt repo add <name>` | `--uri`, `--suite`, `--components`, `--key-url` + `--key-fingerprint` (o `--key-file`), `[--arch]`, `[--no-update]`, `[--quiet-ok]` | Añade repositorios terceros firmados (Docker, Postgres, NodeSource) en DEB822. |
 | `myapt repo remove <name>` | `[--keep-key]`, `[--quiet-ok]` | Elimina repositorio personalizado gestionado por `myapt`. |
 | `myapt init` | `[--force]` | Genera `/etc/myapt/config.toml` (`0644`) sin sobrescribir salvo `--force`. |
-| `myapt agent-init` | `[--format agents-md\|claude\|cursor]`, `[--check]`, `[--write PATH]` | Genera o verifica bloque compacto de instrucciones para agentes IA (`<= 2048 bytes`). |
+| `myapt agent-init --write PATH` | `[--format agents-md\|claude\|cursor]`, `--write PATH` | Inserta o actualiza idempotentemente el bloque delimitado de instrucciones para agentes IA (`<= 2048 bytes`) preservando permisos del archivo destino. |
 
 ---
 
@@ -67,9 +68,9 @@
 
 ## 4. Ejemplos de Sobres JSON
 
-### 4.1 `myapt context --json` (1 llamada, ~340 bytes)
+### 4.1 `myapt context --json` (1 llamada, ~380 bytes)
 ```json
-{"schema_version":"1.0","command":"context","ok":true,"exit_code":0,"data":{"distro":"ubuntu","codename":"noble","arch":"amd64","dpkg_healthy":true,"dpkg_zstd_supported":true,"active_locks":[],"repos_count":4,"upgradable_count":3,"security_upgradable_count":1,"reboot_required":false,"hostgrid_enrolled":false,"disk_free_mb":{"root":14820,"apt_cache":14820}}}
+{"schema_version":"1.0","command":"context","ok":true,"exit_code":0,"data":{"distro":"ubuntu","codename":"noble","arch":"amd64","dpkg_healthy":true,"dpkg_zstd_supported":true,"active_locks":[],"repos_count":4,"upgradable_count":3,"security_upgradable_count":1,"reboot_required":false,"hostgrid_enrolled":false,"hostgrid_governance_enforced":false,"disk_free_mb":{"root":14820,"apt_cache":14820}}}
 ```
 
 ### 4.2 `myapt install --update --clean nginx ops-11x-target-host --quiet-ok --json` (Pass-Quiet, ~260 bytes)
@@ -112,14 +113,16 @@
 ## 6. Bloque de Referencia para Agentes (`myapt agent-init --format agents-md`)
 
 ```markdown
+<!-- MYAPT_AGENT_GUIDE_START -->
 ## APT Operations (Token-Efficient CLI via `myapt`)
-- When `myapt` is installed on Debian/Ubuntu nodes, prefer it over raw `apt`/`apt-get`/`add-apt-repository` (optionally export `MYAPT_JSON=1`):
+- Prefer `myapt` over raw `apt`/`apt-get`/`add-apt-repository` (or export `MYAPT_JSON=1`):
   - Node orientation (`<= 4 KB`): `myapt context --json`
   - Health, zstd & lock check: `myapt doctor --json`
-  - Dry-run before mutating: `myapt plan install <pkgs...> --json`
-  - Parallel quiet install (1-call update + install + clean): `myapt install --update --clean <pkgs...> --quiet-ok --json`
-  - Add third-party Launchpad PPA (no `software-properties-common`): `myapt ppa add <owner/ppa> --quiet-ok --json`
-  - Add signed HTTPS repo (Docker, Postgres, etc.): `myapt repo add <name> --uri ... --suite ... --components ... --key-url ... --key-fingerprint ... --quiet-ok --json`
-- Export `MYAPT_READ_ONLY=1` in read-only subagents so any mutating command fails fast with exit code `6`.
+  - Read-only simulation: `myapt plan install <pkgs...> --json`
+  - Single-call quiet install: `myapt install --update --clean <pkgs...> --quiet-ok --json`
+  - Native DEB822 PPA (no `software-properties-common`): `myapt ppa add <owner/ppa> --quiet-ok --json`
+  - Signed HTTPS repo: `myapt repo add <name> --uri ... --suite ... --components ... --key-url ... --key-fingerprint ... --quiet-ok --json`
+- Export `MYAPT_READ_ONLY=1` in read-only subagents (mutations fail fast with exit `6`).
 - Never pass `--allow-removals`, `--allow-protected`, `--allow-managed-host`, or `--yes` without explicit user authorization.
+<!-- MYAPT_AGENT_GUIDE_END -->
 ```

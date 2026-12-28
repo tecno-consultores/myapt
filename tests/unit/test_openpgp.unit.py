@@ -97,9 +97,9 @@ def test_req010_old_format_packets_and_multikey_primary_selection(
     subkey_body = _sample_v4_body(40, seed=0x22)
     uid_pkt = _encode_old_packet(13, b"Test Maintainer <test@example.com>", 0)
     primary_pkt = _encode_old_packet(6, primary_body, length_type)
-    raw = uid_pkt + primary_pkt
+    raw = primary_pkt
     if length_type != 3:
-        raw += _encode_old_packet(14, subkey_body, 0)
+        raw += uid_pkt + _encode_old_packet(14, subkey_body, 0)
     armored = _armor_packets(raw)
     expected = _expected_v4_fpr(primary_body)
     assert verify_armored_key_fingerprint(armored, expected) == expected
@@ -191,7 +191,7 @@ def test_req011_fail_closed_on_crc_fingerprint_armor_and_version_errors() -> Non
         (b"\xc6\x10\x04\x01", "Truncated OpenPGP packet body."),
         (
             _encode_new_packet(13, b"only-uid-no-tag-6"),
-            "OpenPGP key block contains no primary Public-Key packet (Tag 6).",
+            "OpenPGP key block must start with a primary Public-Key packet (Tag 6).",
         ),
         (
             _encode_new_packet(6, b"\x03" + b"\x01" * 20),
@@ -316,3 +316,38 @@ def test_req011_strict_rfc4880_armor_headers_and_blank_lines() -> None:
         "-----END PGP PUBLIC KEY BLOCK-----\r\n\r\n"
     )
     assert extract_v4_fingerprint(headerless_crlf) == _expected_v4_fpr(body)
+
+
+def test_req011_rejects_tag0_and_non_first_primary_key() -> None:
+    """REQ-010 / REQ-011: Reject RFC 4880 reserved Tag 0, non-first Tag 6, and empty blocks."""
+    from myapt.openpgp import _find_primary_public_key_body
+
+    body = _sample_v4_body(32, seed=0x71)
+    cases = [
+        (
+            _encode_new_packet(0, b"reserved"),
+            "Invalid OpenPGP packet tag 0 (reserved by RFC 4880).",
+        ),
+        (
+            _encode_old_packet(0, b"reserved", 0),
+            "Invalid OpenPGP packet tag 0 (reserved by RFC 4880).",
+        ),
+        (
+            _encode_old_packet(13, b"uid-before-primary", 0)
+            + _encode_new_packet(6, body),
+            "OpenPGP key block must start with a primary Public-Key packet (Tag 6).",
+        ),
+    ]
+    for raw_packets, expected_msg in cases:
+        with pytest.raises(MyAptError) as exc:
+            extract_v4_fingerprint(_armor_packets(raw_packets))
+        assert exc.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert exc.value.message == expected_msg
+
+    with pytest.raises(MyAptError) as exc_empty:
+        _find_primary_public_key_body(b"")
+    assert exc_empty.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert (
+        exc_empty.value.message
+        == "OpenPGP key block contains no primary Public-Key packet (Tag 6)."
+    )

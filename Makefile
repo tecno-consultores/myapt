@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
 
-.PHONY: qa-lint qa-shell-lint qa-scripts-test qa-unit qa-integration qa-mutation qa-lab qa-deb qa-ci qa-all sbom graph clean-cache clean qa-clean
+.PHONY: qa-static-infra qa-lint qa-shell-lint qa-scripts-test qa-unit qa-integration qa-mutation qa-lab qa-deb qa-ci qa-all sbom graph clean-cache clean qa-clean
 
 COMPOSE_FILE ?= docker-compose.qa.yml
 SERVICE_NAME ?= qa-backend
@@ -11,6 +11,10 @@ QA_GID ?= $(shell id -g)
 QA_BASH_IMAGE ?= sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d
 QA_DEB_IMAGE ?=
 export QA_UID QA_GID
+
+qa-static-infra:
+	@echo "🛡️ [11X] Running static IaC & CI guardrails (QA-CI-ESCAPE-01 / QA-MAKE-CURDIR-01 / QA-DOCKER-LOOP-01)..."
+	@./scripts/auditar-infra.sh --static-only
 
 qa-shell-lint:
 	@echo "🐚 [11X] Running Secret Scan, ShellCheck, and shfmt in non-root offline Docker..."
@@ -58,7 +62,7 @@ qa-integration:
 qa-mutation:
 	@echo "🧬 [11X] Running blocking Mutation Testing gate (mutmut MSI >= 85%)..."
 	@docker compose --project-directory "$(PROJECT_DIR)" -f "$(COMPOSE_FILE)" run --rm -T -u "$(QA_UID):$(QA_GID)" $(SERVICE_NAME) \
-		bash -euo pipefail -c 'ulimit -c 0 && mkdir -p /tmp/mut_work && cp -r /app/pyproject.toml /app/mutmut_gates.py /app/src /app/tests /app/config /app/debian /app/architecture /app/.agents /app/.github /app/scripts /app/specs /app/.qa-11x.json /app/README.md /app/Makefile /app/CHANGELOG.md /app/docker-compose.qa.yml /tmp/mut_work/ && cd /tmp/mut_work && python3 mutmut_gates.py'
+		bash -euo pipefail -c 'ulimit -c 0 && mkdir -p /tmp/mut_work && cp -r /app/pyproject.toml /app/mutmut_gates.py /app/src /app/tests /app/config /app/debian /app/architecture /app/.github /app/scripts /app/specs /app/.qa-11x.json /app/README.md /app/TESTING.md /app/Makefile /app/CHANGELOG.md /app/docker-compose.qa.yml /tmp/mut_work/ && cd /tmp/mut_work && python3 mutmut_gates.py'
 
 qa-lab:
 	@echo "🔬 [11X] Running external myapt-lab Ground-Truth Harness (32/32 offline scenarios)..."
@@ -79,10 +83,10 @@ qa-deb:
 		-u "$(QA_UID):$(QA_GID)" -e HOME=/tmp \
 		-v "$(PROJECT_DIR):/src:ro" -w /tmp \
 		"$(QA_DEB_IMAGE)" \
-		bash -euo pipefail -c 'for tool in dpkg-buildpackage dh lintian; do command -v "$$tool" >/dev/null || { echo "❌ QA_DEB_IMAGE missing required tool: $$tool" >&2; exit 1; }; done; mkdir -p /tmp/myapt-pkg /tmp/rootfs/var/lib/dpkg/{info,updates,triggers} && : >/tmp/rootfs/var/lib/dpkg/status && tar -C /src --exclude=.git -cf - . | tar -C /tmp/myapt-pkg -xf - && cd /tmp/myapt-pkg && dpkg-buildpackage -us -uc -b && shopt -s nullglob && deb_files=(../myapt_*_all.deb) && (( $${#deb_files[@]} == 1 )) && deb="$${deb_files[0]}" && lintian --fail-on error "$$deb" && dpkg --root=/tmp/rootfs --admindir=/tmp/rootfs/var/lib/dpkg --force-not-root --force-depends --force-script-chrootless -i "$$deb" && PYTHONPATH=/tmp/rootfs/usr/lib/python3/dist-packages /tmp/rootfs/usr/bin/myapt --version && PYTHONPATH=/tmp/rootfs/usr/lib/python3/dist-packages /tmp/rootfs/usr/bin/myapt context --json >/dev/null && dpkg --root=/tmp/rootfs --admindir=/tmp/rootfs/var/lib/dpkg --force-not-root --force-depends --force-script-chrootless --purge myapt'
+		bash -euo pipefail -c 'for tool in dpkg-buildpackage dh lintian; do command -v "$$tool" >/dev/null || { echo "❌ QA_DEB_IMAGE missing required tool: $$tool" >&2; exit 1; }; done; mkdir -p /tmp/dpkg-shims /tmp/myapt-pkg /tmp/rootfs/var/lib/dpkg/{info,updates,triggers} && for shim in py3compile py3clean; do printf "#!/bin/sh\nif [ -n \"\$${DPKG_ROOT:-}\" ]; then exit 0; fi\nexec /usr/bin/%s \"\$$@\"\n" "$$shim" > "/tmp/dpkg-shims/$$shim" && chmod 0755 "/tmp/dpkg-shims/$$shim"; done && : >/tmp/rootfs/var/lib/dpkg/status && tar -C /src --exclude=.git -cf - . | tar -C /tmp/myapt-pkg -xf - && cd /tmp/myapt-pkg && dpkg-buildpackage -us -uc -b && shopt -s nullglob && deb_files=(../myapt_*_all.deb) && (( $${#deb_files[@]} == 1 )) && deb="$${deb_files[0]}" && lintian --fail-on error "$$deb" && PATH="/tmp/dpkg-shims:$$PATH" dpkg --root=/tmp/rootfs --admindir=/tmp/rootfs/var/lib/dpkg --force-not-root --force-depends --force-script-chrootless -i "$$deb" && [ "$$(stat -c %a /tmp/rootfs/var/log/myapt)" = "750" ] && [ -f /tmp/rootfs/etc/myapt/config.toml ] && PYTHONPATH=/tmp/rootfs/usr/lib/python3/dist-packages /tmp/rootfs/usr/bin/myapt --version && PYTHONPATH=/tmp/rootfs/usr/lib/python3/dist-packages /tmp/rootfs/usr/bin/myapt context --json >/dev/null && PATH="/tmp/dpkg-shims:$$PATH" dpkg --root=/tmp/rootfs --admindir=/tmp/rootfs/var/lib/dpkg --force-not-root --force-depends --force-script-chrootless --purge myapt && [ ! -e /tmp/rootfs/var/log/myapt ] && [ ! -e /tmp/rootfs/etc/myapt/config.toml ]'
 
-qa-ci: qa-lint qa-scripts-test qa-unit qa-integration
-	@echo "✅ [11X] Local Pre-Commit QA Parity (lint + scripts-test + unit + integration) passed."
+qa-ci: qa-static-infra qa-lint qa-scripts-test qa-unit qa-integration
+	@echo "✅ [11X] Local Pre-Commit QA Parity (static-infra + lint + scripts-test + unit + integration) passed."
 
 qa-all: qa-ci qa-mutation
 	@echo "✅ [11X] Full CI Parity QA pipeline (lint + scripts-test + unit + integration + mutation) completed."

@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.server
 import json
 import os
 import re
+import select
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -801,11 +804,15 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
     }
 
     def run_cli(
-        args: list[str], extra: dict[str, str] | None = None
+        args: list[str],
+        extra: dict[str, str] | None = None,
+        *,
+        stdin: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = {**base_env, **(extra or {})}
         return subprocess.run(
             [sys.executable, "-m", "myapt", *args],
+            stdin=stdin,
             capture_output=True,
             text=True,
             env=env,
@@ -842,10 +849,14 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
     assert pol_doc["data"]["items"][0]["package"] == "dpkg"
     assert pol_doc["data"]["missing"] == ["nonexistent-pkg-xyz-11x"]
 
-    # 3. Repair broken config via MYAPT_CONFIG + init --force; non-root update blocked (exit 6)
+    # 3. Broken 0666 config fails context (exit 2), repaired via init --force; non-root update blocked (exit 6)
     cfg_path = tmp_path / "broken.toml"
     cfg_path.write_text("invalid = [\n", encoding="utf-8")
     cfg_path.chmod(0o666)
+    bad_cfg = run_cli(["context", "--json"], {"MYAPT_CONFIG": str(cfg_path)})
+    assert bad_cfg.returncode == int(ExitCode.USAGE_ERROR)
+    assert json.loads(bad_cfg.stdout)["ok"] is False
+
     rep = run_cli(["init", "--force", "--json"], {"MYAPT_CONFIG": str(cfg_path)})
     assert rep.returncode == 0
     assert json.loads(rep.stdout)["data"]["written"] is True
@@ -856,7 +867,7 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
     assert upd_doc["command"] == "update"
     assert upd_doc["data"]["guardrail"] == "root_required"
 
-    # 4. Real HostGrid enrollment detection via subprocess config pointing to real file
+    # 4. Real HostGrid enrollment detection + Day-2 upgrade block (exit 6)
     hg_file = tmp_path / "hostgrid-agent.json"
     hg_file.write_text('{"enrolled":true}\n', encoding="utf-8")
     hg_cfg = tmp_path / "hg.toml"
@@ -868,7 +879,11 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
     assert hg_ctx.returncode == 0
     assert json.loads(hg_ctx.stdout)["data"]["hostgrid_enrolled"] is True
 
-    # 5. agent-init --write & --check --write under MYAPT_READ_ONLY=1
+    hg_upg = run_cli(["--config", str(hg_cfg), "upgrade", "--json"])
+    assert hg_upg.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+    assert json.loads(hg_upg.stdout)["data"]["guardrail"] == "hostgrid_managed_host"
+
+    # 5. agent-init --write & --check --write under MYAPT_READ_ONLY=1 (mutating write blocked exit 6)
     agents_md = tmp_path / "AGENTS.md"
     w_proc = run_cli(["agent-init", "--write", str(agents_md), "--json"])
     assert w_proc.returncode == 0
@@ -878,6 +893,35 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
     )
     assert chk_ro.returncode == 0
     assert json.loads(chk_ro.stdout)["data"]["present"] is True
+
+    ro_agents = tmp_path / "RO_AGENTS.md"
+    ro_agents.write_text("# sentinel\n", encoding="utf-8")
+    w_ro = run_cli(
+        ["agent-init", "--write", str(ro_agents), "--json"],
+        {"MYAPT_READ_ONLY": "1"},
+    )
+    assert w_ro.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+    assert json.loads(w_ro.stdout)["data"]["guardrail"] == "read_only"
+    assert ro_agents.read_text(encoding="utf-8") == "# sentinel\n"
+
+    # 6. Non-TTY remove without --yes blocked (exit 6) and flag-injected pkg in human mode (exit 2)
+    no_hg = tmp_path / "no-hg.json"
+    plain_cfg = tmp_path / "plain.toml"
+    plain_cfg.write_text(
+        f'[hostgrid]\nagent_config_path = "{no_hg}"\n', encoding="utf-8"
+    )
+    plain_cfg.chmod(0o644)
+    rm_ntty = run_cli(
+        ["--config", str(plain_cfg), "remove", "curl", "--json"],
+        stdin=subprocess.DEVNULL,
+    )
+    assert rm_ntty.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+    assert json.loads(rm_ntty.stdout)["data"]["guardrail"] == "non_tty_confirmation"
+
+    bad_pkg = run_cli(["install", "--", "-oBad=1"])
+    assert bad_pkg.returncode == int(ExitCode.USAGE_ERROR)
+    assert bad_pkg.stdout == ""
+    assert "[FAIL]" in bad_pkg.stderr
 
 
 @pytest.mark.integration
@@ -1077,6 +1121,8 @@ def test_e2e_real_http_timeout_and_retry_exhaustion_429_502(tmp_path: Path) -> N
                 env=env,
             )
         assert exc_to.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert not (env.cache_dir / "slow.deb").exists()
+        assert not list(env.cache_dir.glob(".myapt-staging-*"))
 
         retry_cfg = MyAptConfig(download=DownloadConfig(http_timeout_sec=5, retries=2))
         for path in ("/retry429.deb", "/retry502.deb"):
@@ -1096,6 +1142,7 @@ def test_e2e_real_http_timeout_and_retry_exhaustion_429_502(tmp_path: Path) -> N
                 )
             assert exc_retry.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
             assert srv.counts[path] == 3
+        assert not list(env.cache_dir.glob(".myapt-staging-*"))
         assert 0.0 in sleeps  # honored Retry-After: 0 on 429
     finally:
         srv.stop_event.set()
@@ -1399,8 +1446,6 @@ def test_e2e_real_http_active_stream_vs_stalled_and_trickle_metadata(
     tmp_path: Path,
 ) -> None:
     """REQ-006: Active stream survives past idle timeout; stalled stream & trickle metadata abort."""
-    import time
-
     from myapt._http_fetch import HttpRequestOptions, fetch_bytes, stream_to_file
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PacedHttpHandler)
@@ -1425,6 +1470,7 @@ def test_e2e_real_http_active_stream_vs_stalled_and_trickle_metadata(
         with pytest.raises(MyAptError) as exc_stall:
             stream_to_file(f"{base}/stalled.deb", tmp_path / "stalled.deb", opts)
         assert exc_stall.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert not (tmp_path / "stalled.deb").exists()
 
         started = time.monotonic()
         with pytest.raises(MyAptError) as exc_meta:
@@ -1435,3 +1481,283 @@ def test_e2e_real_http_active_stream_vs_stalled_and_trickle_metadata(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _forward_chunk(src: socket.socket, dst: socket.socket) -> bool:
+    try:
+        data = src.recv(65536)
+        if not data:
+            return False
+        dst.sendall(data)
+        return True
+    except OSError:
+        return False
+
+
+def _pump_ready(
+    readable: list[socket.socket],
+    peers: dict[socket.socket, socket.socket],
+) -> bool:
+    for sock in readable:
+        if not _forward_chunk(sock, peers[sock]):
+            return False
+    return True
+
+
+def _relay_bidirectional(left: socket.socket, right: socket.socket) -> None:
+    peers = {left: right, right: left}
+    active = [left, right]
+    while True:
+        readable, _, errored = select.select(active, [], active, 5.0)
+        if errored or not readable:
+            return
+        if not _pump_ready(readable, peers):
+            return
+
+
+class _ConnectProxyServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    expected_auth: str
+    expected_host: str
+    connect_hits: list[str]
+    auth_rejects: int
+    hits_lock: threading.Lock
+
+
+class _ConnectProxyHandler(http.server.BaseHTTPRequestHandler):
+    server: _ConnectProxyServer  # type: ignore[assignment]
+
+    def log_message(self, _fmt: str, *_args: object) -> None:
+        return
+
+    def _reject_407(self) -> None:
+        with self.server.hits_lock:
+            self.server.auth_rejects += 1
+        self.send_response(407, "Proxy Authentication Required")
+        self.send_header("Proxy-Authenticate", 'Basic realm="myapt-e2e"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        self.close_connection = True
+
+    def do_CONNECT(self) -> None:
+        if self.headers.get("Proxy-Authorization") != self.server.expected_auth:
+            self._reject_407()
+            return
+        host, port_s = self.path.rsplit(":", 1)
+        assert host == self.server.expected_host
+        with self.server.hits_lock:
+            self.server.connect_hits.append(self.path)
+        with socket.create_connection(("127.0.0.1", int(port_s)), timeout=5) as up:
+            self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            self.wfile.flush()
+            _relay_bidirectional(self.connection, up)
+        self.close_connection = True
+
+
+@contextmanager
+def _serve_connect_proxy(
+    *,
+    expected_auth: str,
+    expected_host: str,
+) -> Iterator[tuple[int, _ConnectProxyServer]]:
+    server = _ConnectProxyServer(("127.0.0.1", 0), _ConnectProxyHandler)
+    server.expected_auth = expected_auth
+    server.expected_host = expected_host
+    server.connect_hits = []
+    server.auth_rejects = 0
+    server.hits_lock = threading.Lock()
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        yield server.server_port, server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.integration
+def test_e2e_real_https_connect_proxy_auth_and_tls_sni(tmp_path: Path) -> None:
+    """REQ-006 / REQ-007: Real HTTPS CONNECT tunnel enforces Proxy-Authorization (407) and TLS SNI."""
+    srv_ctx, good_ctx, bad_ctx = _make_ephemeral_tls_contexts(tmp_path / "tls")
+    files_dir = tmp_path / "www"
+    files_dir.mkdir()
+    blob = b"https-connect-tunnel-payload" * 200
+    (files_dir / "tunneled.deb").write_bytes(blob)
+    token = base64.b64encode(b"puser:ppass").decode("ascii")
+    expected_auth = f"Basic {token}"
+    proxy_cm = _serve_connect_proxy(
+        expected_auth=expected_auth, expected_host="repo.myapt.test"
+    )
+
+    with (
+        _serve_dir(files_dir, ssl_ctx=srv_ctx) as (https_base, _tls_srv),
+        proxy_cm as (proxy_port, proxy_srv),
+    ):
+        tls_port = int(https_base.rsplit(":", 1)[1])
+        item = DownloadItem(
+            f"https://repo.myapt.test:{tls_port}/tunneled.deb",
+            "tunneled.deb",
+            len(blob),
+            "SHA256",
+            hashlib.sha256(blob).hexdigest(),
+        )
+        env_ok = DownloadEnv(
+            cache_dir=tmp_path / "cache-ok",
+            auth_conf_file=tmp_path / "no-auth",
+            auth_conf_dir=tmp_path / "no-auth.d",
+            apt_conf_file=tmp_path / "no-apt",
+            apt_conf_dir=tmp_path / "no-apt.d",
+            allow_loopback=False,
+            ssl_context=good_ctx,
+            sleep_fn=lambda _s: None,
+        )
+        cfg_noauth = MyAptConfig(
+            download=DownloadConfig(
+                proxy=f"http://127.0.0.1:{proxy_port}",
+                require_https=True,
+                range_min_bytes=1024,
+                range_chunks=4,
+                retries=0,
+            )
+        )
+        with pytest.raises(MyAptError) as exc_407:
+            fetch_all([item], cfg_noauth, env=env_ok)
+        assert exc_407.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert proxy_srv.auth_rejects >= 1
+        assert not (env_ok.cache_dir / "tunneled.deb").exists()
+
+        cfg_auth = MyAptConfig(
+            download=DownloadConfig(
+                proxy=f"http://puser:ppass@127.0.0.1:{proxy_port}",
+                require_https=True,
+                range_min_bytes=1024,
+                range_chunks=4,
+                retries=0,
+            )
+        )
+        rep = fetch_all([item], cfg_auth, env=env_ok)
+        assert rep.proxy_used is True
+        assert rep.range_used_count == 0
+        assert rep.downloaded_count == 1
+        assert f"repo.myapt.test:{tls_port}" in proxy_srv.connect_hits
+        assert (env_ok.cache_dir / "tunneled.deb").read_bytes() == blob
+
+        env_bad = DownloadEnv(
+            cache_dir=tmp_path / "cache-bad",
+            auth_conf_file=tmp_path / "no-auth",
+            auth_conf_dir=tmp_path / "no-auth.d",
+            apt_conf_file=tmp_path / "no-apt",
+            apt_conf_dir=tmp_path / "no-apt.d",
+            allow_loopback=False,
+            ssl_context=bad_ctx,
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(MyAptError) as exc_tls:
+            fetch_all([item], cfg_auth, env=env_bad)
+        assert exc_tls.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert not (env_bad.cache_dir / "tunneled.deb").exists()
+
+
+def _sign_release_with_existing_key(gpg_home: Path, release_file: Path) -> None:
+    env = {**os.environ, "GNUPGHOME": str(gpg_home)}
+    for flag, out_name in (("--clearsign", "InRelease"), ("-abs", "Release.gpg")):
+        out_path = release_file.parent / out_name
+        subprocess.run(
+            [
+                "gpg",
+                "--batch",
+                "--yes",
+                "--digest-algo",
+                "SHA256",
+                flag,
+                "-o",
+                str(out_path),
+                str(release_file),
+            ],
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        future = time.time() + 15.0
+        os.utime(out_path, (future, future))
+
+
+@pytest.mark.integration
+def test_e2e_real_apt_security_only_upgrade_filters_suites(tmp_path: Path) -> None:
+    """REQ-014 / REQ-016: Real APT --security-only plan & upgrade update only stable-security packages."""
+    repo_dir = tmp_path / "repo"
+    build_dir = tmp_path / "build"
+    gpg_home = tmp_path / "gnupg"
+    reg_v1 = _build_deb_with_payload(build_dir, name="pkg-regular", version="1.0.0")
+    sec_v1 = _build_deb_with_payload(build_dir, name="pkg-sec", version="1.0.0")
+    rel_stable = _write_apt_repo_dist(repo_dir, [reg_v1], suite="stable")
+    rel_sec = _write_apt_repo_dist(repo_dir, [sec_v1], suite="stable-security")
+    armored_key, real_fpr = _generate_real_gpg_key_and_sign(gpg_home, rel_stable)
+    _sign_release_with_existing_key(gpg_home, rel_sec)
+    (repo_dir / "repo.asc").write_text(armored_key, encoding="utf-8")
+
+    with _serve_dir(repo_dir) as (repo_url, _srv):
+        ops_env, rootfs, sources_dir, keyrings_dir, cfg = _create_strict_signed_apt_env(
+            tmp_path / "sys", allow_insecure=False
+        )
+        repo_env = RepoEnv(
+            sources_dir=sources_dir,
+            keyrings_dir=keyrings_dir,
+            policy=NetPolicy(require_https=False, allow_loopback=True),
+            sleep_fn=lambda _s: None,
+        )
+        for name, suite in (("e2e-stable", "stable"), ("e2e-sec", "stable-security")):
+            add_repo(
+                RepoAddRequest(
+                    name=name,
+                    uri=repo_url,
+                    suite=suite,
+                    components=("main",),
+                    key_url=f"{repo_url}/repo.asc",
+                    key_fingerprint=real_fpr,
+                ),
+                env=repo_env,
+            )
+        assert op_update(cfg, env=ops_env)["updated"] is True
+        inst = op_install(InstallRequest(("pkg-regular", "pkg-sec")), cfg, env=ops_env)
+        assert inst["installed"] == 2
+
+        reg_v2 = _build_deb_with_payload(build_dir, name="pkg-regular", version="2.0.0")
+        sec_v2 = _build_deb_with_payload(build_dir, name="pkg-sec", version="2.0.0")
+        rel_stable_v2 = _write_apt_repo_dist(repo_dir, [reg_v1, reg_v2], suite="stable")
+        rel_sec_v2 = _write_apt_repo_dist(
+            repo_dir, [sec_v1, sec_v2], suite="stable-security"
+        )
+        _sign_release_with_existing_key(gpg_home, rel_stable_v2)
+        _sign_release_with_existing_key(gpg_home, rel_sec_v2)
+        lists_dir = tmp_path / "sys" / "apt-state" / "lists"
+        for cached_file in lists_dir.glob("*InRelease*"):
+            cached_file.unlink()
+        upd2 = op_update(cfg, env=ops_env)
+        assert upd2["upgradable"] == 2
+        assert upd2["security_upgradable"] == 1
+
+        def _sim_runner(spec: Any) -> subprocess.CompletedProcess[str]:
+            patched = type(spec)(
+                args=(spec.args[0], *ops_env.extra_apt_args, *spec.args[1:]),
+                timeout_sec=spec.timeout_sec,
+                env=spec.env,
+            )
+            return ops_env.runner_env.runner(patched)
+
+        sec_plan = simulate_plan(
+            PlanRequest("upgrade", security_only=True), cfg, runner=_sim_runner
+        )
+        assert sec_plan.to_upgrade == ("pkg-sec",)
+        assert "pkg-regular" not in sec_plan.to_upgrade
+        assert sec_plan.download_bytes > 0
+
+        upg = op_upgrade(UpgradeRequest(security_only=True), cfg, env=ops_env)
+        assert upg["upgraded"] == 1
+        data_dir = rootfs / "usr" / "share" / "myapt-e2e"
+        sec_txt = (data_dir / "pkg-sec.txt").read_text(encoding="utf-8")
+        reg_txt = (data_dir / "pkg-regular.txt").read_text(encoding="utf-8")
+        assert sec_txt == "pkg-sec=2.0.0\n"
+        assert reg_txt == "pkg-regular=1.0.0\n"

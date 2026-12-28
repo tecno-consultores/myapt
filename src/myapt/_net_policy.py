@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import socket
 import urllib.parse
@@ -203,6 +204,20 @@ def _extract_valid_port(
         ) from exc
 
 
+def _split_url_host(
+    url: str,
+    safe_url: str,
+) -> tuple[urllib.parse.SplitResult, str | None]:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return parsed, parsed.hostname
+    except ValueError as exc:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Malformed URL syntax: {safe_url}",
+        ) from exc
+
+
 def _parse_host_port(url: str, policy: NetPolicy) -> tuple[str, int]:
     safe_url = redact_secrets(url)
     if not url or _has_forbidden_url_chars(url):
@@ -210,9 +225,8 @@ def _parse_host_port(url: str, policy: NetPolicy) -> tuple[str, int]:
             ExitCode.NETWORK_INTEGRITY_ERROR,
             f"URL contains forbidden whitespace or control characters: {safe_url}",
         )
-    parsed = urllib.parse.urlsplit(url)
+    parsed, host = _split_url_host(url, safe_url)
     default_port = _validate_scheme(parsed.scheme, policy, safe_url)
-    host = parsed.hostname
     if not host:
         raise MyAptError(
             ExitCode.NETWORK_INTEGRITY_ERROR,
@@ -221,12 +235,13 @@ def _parse_host_port(url: str, policy: NetPolicy) -> tuple[str, int]:
     return host, _extract_valid_port(parsed, default_port, safe_url)
 
 
-def _is_ip_literal(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return True
+def _parse_ip_literal(host: str) -> str | None:
+    stripped = host.rstrip(".")
+    with contextlib.suppress(ValueError):
+        return str(ipaddress.ip_address(stripped))
+    with contextlib.suppress(OSError):
+        return socket.inet_ntoa(socket.inet_aton(stripped))
+    return None
 
 
 def _resolve_and_validate_ips(
@@ -256,6 +271,10 @@ def validate_url(
 ) -> tuple[str, list[str]]:
     """Validate URL scheme, host, and every resolved IP against `NetPolicy`."""
     host, port = _parse_host_port(url, policy)
-    if skip_dns_for_proxy and not _is_ip_literal(host):
+    literal_ip = _parse_ip_literal(host)
+    if literal_ip is not None:
+        validate_ip_address(literal_ip, policy)
+        return host, [literal_ip]
+    if skip_dns_for_proxy:
         return host, []
     return host, _resolve_and_validate_ips(host, port, policy, resolver)

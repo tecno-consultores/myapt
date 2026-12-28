@@ -225,7 +225,7 @@ compute_iac_fingerprint() {
   local hasher="$1"
   local -a find_args=(
     "${REPO_ROOT}" -maxdepth 4
-    \( -name node_modules -o -name .git -o -name dist -o -name .venv -o -name vendor \) -prune
+    \( -name node_modules -o -name .git -o -name dist -o -name .venv -o -name venv -o -name vendor -o -name mutants -o -name .pybuild -o -name graphify-out -o -path '*/debian/myapt' \) -prune
     -o -type f \(
     -name 'docker-compose*.yml' -o -name 'docker-compose*.yaml'
     -o -name 'compose*.yml' -o -name 'compose*.yaml'
@@ -240,6 +240,7 @@ compute_iac_fingerprint() {
     -o -name 'packages.lock.json' -o -name '*.csproj'
     -o -name 'Makefile' -o -name 'Makefile.example' -o -name '*.tf' -o -name '*.tfvars' -o -name '*.example'
     -o -name '_headers' -o -name 'wrangler.toml' -o -name '.npmrc' -o -name 'pnpm-workspace.yaml'
+    -o -name 'lefthook.yml' -o -path '*/debian/*' -o -path '*/config/*.toml'
     -o -path '*/scripts/*.sh'
     -o -path '*/.github/workflows/*.yml' -o -path '*/.github/workflows/*.yaml'
     -o -path '*/.github/actions/*/action.yml' -o -path '*/.github/actions/*/action.yaml'

@@ -60,7 +60,6 @@ testpaths = ["tests"]
 [tool.coverage.run]
 branch = true
 source = ["src/myapt"]
-omit = ["src/myapt/__main__.py"]
 
 [tool.coverage.report]
 fail_under = 95
@@ -119,12 +118,12 @@ also_copy = [
     "config",
     "debian",
     "architecture",
-    ".agents",
     ".github",
     "scripts",
     "specs",
     ".qa-11x.json",
     "README.md",
+    "TESTING.md",
     "Makefile",
     "CHANGELOG.md",
     "docker-compose.qa.yml",

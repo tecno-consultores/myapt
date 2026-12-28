@@ -10,9 +10,16 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
-from myapt._cli_parser import build_parser
+from myapt._cli_parser import (
+    build_parser,
+    canonical_command,
+    early_json_options,
+    extract_options,
+    guess_command,
+    resolve_list_mode,
+)
 from myapt.agent_init import run_agent_init
 from myapt.config import (
     DEFAULT_SYSTEM_CONFIG,
@@ -46,7 +53,7 @@ from myapt.ops import (
     op_upgrade,
 )
 from myapt.planner import PlanRequest, simulate_plan
-from myapt.reporting import format_output, is_json_mode
+from myapt.reporting import format_output
 from myapt.repos import RepoEnv, add_ppa, add_repo, remove_ppa, remove_repo
 from myapt.safety import enforce_pre_mutation_guards, validate_package_specs
 from myapt.views import (
@@ -63,26 +70,6 @@ from myapt.views import (
 
 __all__ = ["build_parser", "main"]
 
-_MAX_BYTES_MIN = 256
-_MAX_BYTES_MAX = 1048576
-_VALUE_FLAGS: frozenset[str] = frozenset(
-    {
-        "--config",
-        "--max-bytes",
-        "--command",
-        "--limit",
-        "--suite",
-        "--uri",
-        "--components",
-        "--key-url",
-        "--key-fingerprint",
-        "--key-file",
-        "--arch",
-        "--format",
-        "--write",
-    }
-)
-
 
 @dataclass
 class _RunState:
@@ -90,52 +77,29 @@ class _RunState:
     options: GlobalOptions
 
 
-def _extract_options(
-    ns: argparse.Namespace,
-    config: MyAptConfig,
-    env: Mapping[str, str],
-) -> GlobalOptions:
-    raw_max = getattr(ns, "max_bytes", config.defaults.max_bytes)
-    if not (_MAX_BYTES_MIN <= raw_max <= _MAX_BYTES_MAX):
-        raise MyAptError(
-            ExitCode.USAGE_ERROR,
-            f"Invalid --max-bytes value: {raw_max} (valid range: {_MAX_BYTES_MIN}..{_MAX_BYTES_MAX}).",
-        )
-    return GlobalOptions(
-        config_path=getattr(ns, "config_path", None),
-        json_output=is_json_mode(bool(getattr(ns, "json_output", False)), env),
-        pretty=bool(getattr(ns, "pretty", False)),
-        quiet_ok=bool(getattr(ns, "quiet_ok", False)),
-        max_bytes=raw_max,
-        dry_run=bool(getattr(ns, "dry_run", False)),
-        no_color=bool(getattr(ns, "no_color", False)),
+def _format_failed_doctor_checks(data: dict[str, Any]) -> tuple[str, ...]:
+    failed = tuple(
+        f"{c['name']}: {c['detail']}"
+        for c in data.get("checks", [])
+        if c.get("status") == "FAIL"
     )
+    return failed or ("One or more doctor checks failed.",)
 
 
-def _is_agent_write_mode(ns: argparse.Namespace) -> bool:
-    return bool(getattr(ns, "write_path", None)) and not bool(
-        getattr(ns, "check", False)
+def _build_doctor_envelope(
+    data: dict[str, Any],
+    code: ExitCode,
+) -> CommandEnvelope:
+    if code == ExitCode.OK:
+        return CommandEnvelope("doctor", True, code, data)
+    return CommandEnvelope(
+        "doctor",
+        False,
+        code,
+        data,
+        errors=_format_failed_doctor_checks(data),
+        hints=("Inspect failed checks above and remediate before mutating packages.",),
     )
-
-
-def _canonical_command(ns: argparse.Namespace) -> str:
-    sub = str(getattr(ns, "subcommand", "") or "help")
-    nested = {"ppa": "ppa_action", "repo": "repo_action"}
-    if sub in nested:
-        return f"{sub} {getattr(ns, nested[sub], '')}".strip()
-    if sub == "agent-init" and _is_agent_write_mode(ns):
-        return "agent-init --write"
-    return sub
-
-
-def _resolve_list_mode(ns: argparse.Namespace) -> str:
-    if getattr(ns, "upgradable", False):
-        return "upgradable"
-    if getattr(ns, "manual", False):
-        return "manual"
-    if getattr(ns, "security", False):
-        return "security"
-    return "installed"
 
 
 def _dispatch_readonly(
@@ -143,7 +107,7 @@ def _dispatch_readonly(
     config: MyAptConfig,
     probe: SystemProbe,
 ) -> CommandEnvelope | None:
-    cmd = _canonical_command(ns)
+    cmd = canonical_command(ns)
     if cmd == "capabilities":
         data = view_capabilities(config, getattr(ns, "command_prefix", None))
         return CommandEnvelope(cmd, True, ExitCode.OK, data)
@@ -151,7 +115,7 @@ def _dispatch_readonly(
         return CommandEnvelope(cmd, True, ExitCode.OK, view_context(config, probe))
     if cmd == "doctor":
         data, code = view_doctor(config, probe)
-        return CommandEnvelope(cmd, code == ExitCode.OK, code, data)
+        return _build_doctor_envelope(data, code)
     return _dispatch_readonly_queries(ns, config, probe)
 
 
@@ -160,7 +124,7 @@ def _dispatch_readonly_queries(
     config: MyAptConfig,
     probe: SystemProbe,
 ) -> CommandEnvelope | None:
-    cmd = _canonical_command(ns)
+    cmd = canonical_command(ns)
     if cmd == "plan":
         req = PlanRequest(
             operation=str(ns.operation),
@@ -182,18 +146,22 @@ def _dispatch_readonly_queries(
     if cmd == "policy":
         data = view_policy(ns.packages, limit=int(ns.limit), probe=probe)
         return CommandEnvelope(cmd, True, ExitCode.OK, data)
-    return _dispatch_readonly_lists(ns, probe)
+    return _dispatch_readonly_lists(ns, config, probe)
 
 
 def _dispatch_readonly_lists(
     ns: argparse.Namespace,
+    config: MyAptConfig,
     probe: SystemProbe,
 ) -> CommandEnvelope | None:
-    cmd = _canonical_command(ns)
+    cmd = canonical_command(ns)
     if cmd == "list":
-        mode = _resolve_list_mode(ns)
+        mode = resolve_list_mode(ns)
         return CommandEnvelope(
-            cmd, True, ExitCode.OK, view_list(mode, limit=int(ns.limit), probe=probe)
+            cmd,
+            True,
+            ExitCode.OK,
+            view_list(mode, limit=int(ns.limit), probe=probe, config=config),
         )
     if cmd == "ppa list":
         return CommandEnvelope(cmd, True, ExitCode.OK, view_ppa_list(probe))
@@ -245,7 +213,7 @@ def _dispatch_repo_add_with_update(
     options: GlobalOptions,
     repo_env: RepoEnv,
 ) -> dict[str, Any]:
-    cmd = _canonical_command(ns)
+    cmd = canonical_command(ns)
     if cmd == "ppa add":
         data = add_ppa(
             PpaAddRequest(slug=str(ns.slug), suite=ns.suite, dry_run=options.dry_run),
@@ -265,7 +233,7 @@ def _dispatch_repo_mutations(
     options: GlobalOptions,
     repo_env: RepoEnv,
 ) -> CommandEnvelope | None:
-    cmd = _canonical_command(ns)
+    cmd = canonical_command(ns)
     handlers = {
         "ppa add": lambda: _dispatch_repo_add_with_update(
             ns, config, options, repo_env
@@ -321,7 +289,7 @@ def _dispatch_lifecycle(
     options: GlobalOptions,
     ops_env: OpsEnv,
 ) -> CommandEnvelope | None:
-    cmd = _canonical_command(ns)
+    cmd = canonical_command(ns)
     handlers = {
         "update": lambda: op_update(config, dry_run=options.dry_run, env=ops_env),
         "install": lambda: op_install(
@@ -393,13 +361,24 @@ def _dispatch_agent_init(
     ns: argparse.Namespace,
     options: GlobalOptions,
 ) -> CommandEnvelope:
+    cmd = canonical_command(ns)
     data, code = run_agent_init(
         str(ns.agent_format),
         check=bool(ns.check),
         write_path=ns.write_path,
         dry_run=options.dry_run,
     )
-    return CommandEnvelope("agent-init", code == ExitCode.OK, code, data)
+    if code == ExitCode.OK:
+        return CommandEnvelope(cmd, True, code, data)
+    target = str(data.get("path", "AGENTS.md"))
+    return CommandEnvelope(
+        cmd,
+        False,
+        code,
+        data,
+        errors=(f"MYAPT_AGENT_GUIDE markers not found in '{target}'.",),
+        hints=(f"Run 'myapt agent-init --write {target}' to install the guide.",),
+    )
 
 
 def _route_mutating_command(
@@ -408,7 +387,7 @@ def _route_mutating_command(
     options: GlobalOptions,
     env: Mapping[str, str],
 ) -> CommandEnvelope:
-    cmd = _canonical_command(ns)
+    cmd = canonical_command(ns)
     if cmd == "init":
         return _dispatch_init(ns, options, env)
     if cmd in {"agent-init", "agent-init --write"}:
@@ -435,7 +414,7 @@ def _dispatch_mutating(
     options: GlobalOptions,
     env: Mapping[str, str],
 ) -> CommandEnvelope:
-    cmd = _canonical_command(ns)
+    cmd = canonical_command(ns)
     if cmd in {"install", "remove"}:
         validate_package_specs(getattr(ns, "packages", ()))
     init_target = str(_resolve_init_target(options, env)) if cmd == "init" else None
@@ -453,42 +432,26 @@ def _dispatch_mutating(
     return _route_mutating_command(ns, config, options, env)
 
 
-def _extract_max_bytes_raw(argv: Sequence[str], idx: int) -> str | None:
-    tok = argv[idx]
-    if tok == "--max-bytes" and idx + 1 < len(argv):
-        return argv[idx + 1]
-    if tok.startswith("--max-bytes="):
-        return tok.split("=", 1)[1]
-    return None
+def _safe_print(text: str, *, file: TextIO | None = None) -> bool:
+    stream = sys.stdout if file is None else file
+    try:
+        print(text, file=stream)
+    except BrokenPipeError:
+        return False
+    return True
 
 
-def _valid_max_bytes_str(raw: str | None) -> int | None:
-    if raw is None or not raw.isdigit():
-        return None
-    val = int(raw)
-    return val if _MAX_BYTES_MIN <= val <= _MAX_BYTES_MAX else None
+def _output_stream(envelope: CommandEnvelope, options: GlobalOptions) -> TextIO:
+    if not envelope.ok and not options.json_output:
+        return sys.stderr
+    return sys.stdout
 
 
-def _parse_early_max_bytes(argv: Sequence[str]) -> int:
-    for idx in range(len(argv)):
-        parsed = _valid_max_bytes_str(_extract_max_bytes_raw(argv, idx))
-        if parsed is not None:
-            return parsed
-    return 4096
-
-
-def _early_json_options(
-    argv: Sequence[str],
-    env: Mapping[str, str],
-) -> GlobalOptions:
-    cli_json = "--json" in argv
-    return GlobalOptions(
-        json_output=is_json_mode(cli_json, env),
-        pretty="--pretty" in argv,
-        quiet_ok="--quiet-ok" in argv,
-        max_bytes=_parse_early_max_bytes(argv),
-        no_color="--no-color" in argv,
-    )
+def _emit_envelope(envelope: CommandEnvelope, options: GlobalOptions) -> int:
+    stream = _output_stream(envelope, options)
+    if not _safe_print(format_output(envelope, options), file=stream):
+        return int(ExitCode.OK)
+    return int(envelope.exit_code)
 
 
 def _emit_error(
@@ -504,9 +467,7 @@ def _emit_error(
         errors=(err.message,),
         hints=err.hints,
     )
-    stream = sys.stdout if options.json_output else sys.stderr
-    print(format_output(envelope, options), file=stream)
-    return int(err.exit_code)
+    return _emit_envelope(envelope, options)
 
 
 def _load_runtime_config(
@@ -514,7 +475,7 @@ def _load_runtime_config(
     env: Mapping[str, str],
 ) -> MyAptConfig:
     cfg_arg: str | None = getattr(ns, "config_path", None)
-    if _canonical_command(ns) == "init":
+    if canonical_command(ns) == "init":
         try:
             return load_config(cfg_arg, env=env)
         except MyAptError:
@@ -544,28 +505,14 @@ def _execute(
             return help_env, state.options
         parser.print_help()
         return None, state.options
-    state.command = _canonical_command(ns)
+    state.command = canonical_command(ns)
     config = _load_runtime_config(ns, env)
-    options = _extract_options(ns, config, env)
+    options = extract_options(ns, config, env)
     state.options = options
     ro_result = _dispatch_readonly(ns, config, probe)
     if ro_result is not None:
         return ro_result, options
     return _dispatch_mutating(ns, config, options, env), options
-
-
-def _guess_command(raw_argv: Sequence[str]) -> str:
-    skip_next = False
-    for token in raw_argv:
-        if skip_next:
-            skip_next = False
-            continue
-        if token in _VALUE_FLAGS:
-            skip_next = True
-            continue
-        if not token.startswith("-"):
-            return token
-    return "cli"
 
 
 def _resolve_runtime_inputs(
@@ -602,8 +549,8 @@ def main(
     """Entry point for `myapt` CLI returning semantic exit codes."""
     raw_argv, active_env, active_probe = _resolve_runtime_inputs(argv, env, probe)
     state = _RunState(
-        command=_guess_command(raw_argv),
-        options=_early_json_options(raw_argv, active_env),
+        command=guess_command(raw_argv),
+        options=early_json_options(raw_argv, active_env),
     )
     try:
         envelope, options = _execute(raw_argv, active_env, active_probe, state)
@@ -616,5 +563,4 @@ def main(
         )
     if envelope is None:
         return int(ExitCode.OK)
-    print(format_output(envelope, options))
-    return int(envelope.exit_code)
+    return _emit_envelope(envelope, options)

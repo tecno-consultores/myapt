@@ -84,13 +84,13 @@ Simulate, verify guardrails, and repair interrupted dpkg/APT state.
 .B ppa \fIlist|add|remove\fR [\fIOWNER/PPA\fR] [\-\-suite \fISUITE\fR] [\-\-no\-update] [\-\-keep\-key]
 Manage Launchpad PPAs natively in DEB822 format with OpenPGP v4 pinning.
 .TP
-.B repo \fIlist|add|remove\fR [\fINAME\fR] [\-\-uri \fIURL\fR] [\-\-suite \fISUITE\fR] [\-\-components \fIC1,C2\fR] [\-\-key\-url \fIURL\fR \-\-key\-fingerprint \fIFPR\fR|\-\-key\-file \fIPATH\fR] [\-\-arch \fIARCH\fR] [\-\-no\-update] [\-\-keep\-key]
+.B repo \fIlist|add|remove\fR [\fINAME\fR] [\-\-uri \fIURL\fR] [\-\-suite \fISUITE\fR] [\-\-components \fIC1,C2\fR] [\-\-key\-url \fIURL\fR \-\-key\-fingerprint \fIFPR\fR|\-\-key\-file \fIPATH\fR [\-\-key\-fingerprint \fIFPR\fR]] [\-\-arch \fIARCH\fR] [\-\-no\-update] [\-\-keep\-key]
 Manage signed HTTPS APT repositories in DEB822 format.
 .TP
 .B init [\-\-force]
 Write default configuration file (honors \fB\-\-config\fR and \fBMYAPT_CONFIG\fR; overwriting the system conffile \fI/etc/myapt/config.toml\fR requires \fB\-\-force\fR and root).
 .TP
-.B agent\-init [\-\-format \fIagents-md|claude|cursor\fR] [\-\-check] [\-\-write \fIPATH\fR]
+.B agent\-init [\-\-format \fIagents\-md|claude|cursor\fR] [\-\-check] [\-\-write \fIPATH\fR]
 Emit, check, or idempotently write AI agent governance instructions.
 .SH ENVIRONMENT
 .TP
@@ -116,13 +116,28 @@ Optional user fallback configuration when running as non-root.
 .I /var/log/myapt/
 Rotated credential-redacted execution logs (directory 0750, files 0640).
 .TP
+.I /var/cache/apt/archives/
+APT package archive cache used for same-filesystem atomic staging and verified .deb promotion.
+.TP
 .I /etc/hostgrid/agent.json
 HostGrid enrollment marker checked by Day-2 governance guardrails.
 .TP
-.I /etc/apt/keyrings/myapt-*.asc
+.I /etc/apt/apt.conf
+System APT configuration file inspected read-only for Acquire::http(s)::Proxy directives.
+.TP
+.I /etc/apt/apt.conf.d/*
+Drop-in APT configuration files inspected read-only for Acquire::http(s)::Proxy directives.
+.TP
+.I /etc/apt/auth.conf
+System APT credentials file inspected read-only (hostnames only) to trigger apt\-native download fallback.
+.TP
+.I /etc/apt/auth.conf.d/*
+Drop-in APT credentials files inspected read-only (hostnames only) to trigger apt\-native download fallback.
+.TP
+.I /etc/apt/keyrings/myapt\-*.asc
 Verified OpenPGP v4 ASCII-armored signing keyrings managed by \fBmyapt\fR.
 .TP
-.I /etc/apt/sources.list.d/myapt-*.sources
+.I /etc/apt/sources.list.d/myapt\-*.sources
 DEB822 repository definitions managed by \fBmyapt\fR.
 .SH EXIT STATUS
 .TP
@@ -136,15 +151,15 @@ Generic, APT/dpkg execution failure, or APT/dpkg lock timeout.
 CLI usage, configuration validation, package specifier, or incompatible PPA suite error.
 .TP
 .B 4
-Network, TLS, anti-SSRF, upstream API, SHA-256, or OpenPGP integrity error.
+Network, TLS, anti-SSRF, upstream API, SHA-256/SHA-512, or OpenPGP integrity error.
 .TP
 .B 5
-Partial failure (e.g., repo added but update failed), existing config without \fB\-\-force\fR, failed \fBdoctor\fR check, or missing target.
+Partial failure (e.g., repo added but update failed), existing config without \fB\-\-force\fR, failed \fBdoctor\fR check, \fBagent\-init \-\-check\fR when markers are absent, or missing target.
 .TP
 .B 6
 Blocked by safety guardrail (\fBMYAPT_READ_ONLY\fR, non-root, non-TTY without \fB\-\-yes\fR, unexpected/protected removals, or HostGrid Day-2 gate).
 .SH SEE ALSO
-.BR apt-get (8),
+.BR apt\-get (8),
 .BR dpkg (1),
 .BR apt_auth.conf (5),
 .BR sources.list (5)

@@ -10,7 +10,7 @@
 1. Implement `myapt` 100% clean-room under the `MIT` license (zero code copied from GPLv3 `apt-fast`) to stay aligned with the `ops-11x` license zone in `ops-11x-ecosystem/CONTRACTS.md`.
 2. Distribute exclusively as an `Architecture: all` `.deb` package via Launchpad PPA `ppa:sinfallas/stuff` (`bzr/myapt`, Guard `G5`), omitting PyPI (`myapt-cli`), standalone `.pyz` zipapps, and `aria2` backends.
 3. Enforce Standard QA-11X at tier `enterprise` (`.qa-11x.json` v3 with `specsDir: "specs"`, `requireFeatureSpecs: true`, Rule Zero non-root Docker, FINOS CALM `architecture/myapt.calm.json`, and Living Roadmap Policy).
-4. Coordinate with `HostGrid` (`GPL-3.0-only`) strictly via decoupled filesystem/DEB822 contracts (`Signed-By: /etc/apt/keyrings/myapt-*.asc` and read-only detection of `/etc/hostgrid/agent.json` blocking `upgrade`/`remove`/`autoremove` while permitting `install` and reads).
+4. Coordinate with `HostGrid` (`GPL-3.0-only`) strictly via decoupled filesystem/DEB822 contracts (`Signed-By: /etc/apt/keyrings/myapt-*.asc` and read-only detection of `/etc/hostgrid/agent.json` blocking `upgrade`/`remove`/`autoremove`/`fix` while permitting `install` and reads).
 5. Record subsequent irreversible architectural decisions as numbered ADRs under `docs/adr/`.
 
 ## Consequences

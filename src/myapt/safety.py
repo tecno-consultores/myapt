@@ -7,7 +7,6 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import MyAptConfig, PlanResult, SafetyContext
@@ -159,11 +158,16 @@ def _check_non_tty_confirm(ctx: SafetyContext) -> None:
     )
 
 
+def _is_etc_path(path: str) -> bool:
+    return path == "/etc" or path.startswith("/etc/")
+
+
 def _init_targets_user_path(ctx: SafetyContext) -> bool:
     if ctx.command != "init" or not ctx.target_path:
         return False
-    resolved = str(Path(ctx.target_path).expanduser())
-    return not resolved.startswith("/etc/")
+    norm = os.path.normpath(os.path.abspath(ctx.target_path))
+    real = os.path.realpath(ctx.target_path)
+    return not (_is_etc_path(norm) or _is_etc_path(real))
 
 
 def _needs_root_check(ctx: SafetyContext) -> bool:
@@ -202,7 +206,11 @@ def _find_protected_hits(
     protected_packages: tuple[str, ...],
 ) -> list[str]:
     protected_set = set(protected_packages)
-    return sorted(pkg for pkg in to_remove if pkg in protected_set)
+    return sorted(
+        pkg
+        for pkg in to_remove
+        if pkg in protected_set or pkg.split(":", 1)[0] in protected_set
+    )
 
 
 def _check_protected_removals(

@@ -10,18 +10,30 @@ from pathlib import Path
 from myapt.models import PpaEntry, RepoEntry
 
 _PPA_URI_RE = re.compile(
-    r"https?://ppa\.launchpad(?:content)?\.net/([^/\s]+)/([^/\s]+)/ubuntu",
+    r"^https?://ppa\.launchpad(?:content)?\.net/([^/\s]+)/([^/\s]+)/ubuntu/?\Z",
     re.IGNORECASE,
 )
+_LEGACY_LINE_RE = re.compile(r"^(?:deb|deb-src)\s+(.*)$")
 _LEGACY_OPTS_RE = re.compile(r"^\[([^\]]+)\]\s+(.*)$")
+_INLINE_PGP_MARKER = "-----BEGIN PGP PUBLIC KEY BLOCK-----"
+
+
+def _is_skippable_stanza_line(line: str) -> bool:
+    return not line or line.startswith("#")
+
+
+def _is_stanza_continuation(raw: str, last_key: str) -> bool:
+    return bool(last_key) and raw.startswith((" ", "\t"))
 
 
 def _apply_stanza_line(fields: dict[str, str], last_key: str, raw: str) -> str:
-    if raw.startswith((" ", "\t")) and last_key:
-        fields[last_key] = f"{fields[last_key]} {raw.strip()}".strip()
-        return last_key
     line = raw.strip()
-    if ":" in line and not line.startswith("#"):
+    if _is_skippable_stanza_line(line):
+        return last_key
+    if _is_stanza_continuation(raw, last_key):
+        fields[last_key] = f"{fields[last_key]} {line}".strip()
+        return last_key
+    if ":" in line:
         key, val = line.split(":", 1)
         clean_key = key.strip().lower()
         fields[clean_key] = val.strip()
@@ -37,6 +49,14 @@ def _parse_stanza_fields(stanza: str) -> dict[str, str]:
     return fields
 
 
+def _normalize_signed_by(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    if _INLINE_PGP_MARKER in raw:
+        return "(inline-pgp-key)"
+    return raw
+
+
 def parse_deb822_stanza(stanza: str, file_path: Path) -> RepoEntry | None:
     """Parse a single DEB822 stanza into a `RepoEntry`."""
     fields = _parse_stanza_fields(stanza)
@@ -48,7 +68,7 @@ def parse_deb822_stanza(stanza: str, file_path: Path) -> RepoEntry | None:
         uris=tuple(fields.get("uris", "").split()),
         suites=tuple(fields.get("suites", "").split()),
         components=tuple(fields.get("components", "").split()),
-        signed_by=fields.get("signed-by") or None,
+        signed_by=_normalize_signed_by(fields.get("signed-by")),
         trusted_yes=fields.get("trusted", "").lower() == "yes",
         enabled=fields.get("enabled", "yes").lower() != "no",
         managed_by_myapt=file_path.name.startswith("myapt-"),
@@ -83,10 +103,11 @@ def _split_legacy_options(rest: str) -> tuple[str, str]:
 
 def parse_legacy_line(line: str, file_path: Path) -> RepoEntry | None:
     """Parse a single legacy `deb`/`deb-src` line into a `RepoEntry`."""
-    stripped = line.strip()
-    if not stripped.startswith(("deb ", "deb-src ")):
+    cleaned = line.split("#", 1)[0].strip()
+    match = _LEGACY_LINE_RE.match(cleaned)
+    if not match:
         return None
-    opts_str, body = _split_legacy_options(stripped.split(None, 1)[1].strip())
+    opts_str, body = _split_legacy_options(match.group(1).strip())
     tokens = body.split()
     if len(tokens) < 2:
         return None
@@ -124,21 +145,29 @@ def _parse_sources_child(child: Path) -> list[RepoEntry]:
     return []
 
 
+def _list_sources_children(sources_dir: Path) -> list[Path]:
+    try:
+        if not sources_dir.is_dir():
+            return []
+        return sorted(sources_dir.iterdir())
+    except OSError:
+        return []
+
+
 def collect_apt_sources(sources_list: Path, sources_dir: Path) -> list[RepoEntry]:
     """Collect parsed APT entries from `sources.list` and `sources.list.d/`."""
     entries: list[RepoEntry] = []
     if sources_list.is_file():
         entries.extend(parse_legacy_file(sources_list))
-    if sources_dir.is_dir():
-        for child in sorted(sources_dir.iterdir()):
-            entries.extend(_parse_sources_child(child))
+    for child in _list_sources_children(sources_dir):
+        entries.extend(_parse_sources_child(child))
     return entries
 
 
 def repo_to_ppa(entry: RepoEntry) -> PpaEntry | None:
     """Convert a `RepoEntry` pointing at Launchpad into a `PpaEntry`."""
     for uri in entry.uris:
-        match = _PPA_URI_RE.search(uri)
+        match = _PPA_URI_RE.fullmatch(uri)
         if match:
             suite = entry.suites[0] if entry.suites else ""
             return PpaEntry(

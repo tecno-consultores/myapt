@@ -11,17 +11,6 @@ from pathlib import Path
 from myapt.models import MyAptConfig
 
 _APT_CONF_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
-_APT_CONF_IGNORE_SUFFIXES: tuple[str, ...] = (
-    ".dpkg-old",
-    ".dpkg-dist",
-    ".dpkg-new",
-    ".dpkg-tmp",
-    ".ucf-old",
-    ".ucf-dist",
-    ".bak",
-    ".save",
-    ".disabled",
-)
 _APT_TOKEN_RE = re.compile(
     r'"(?P<str>(?:\\.|[^"\\])*)"'
     r"|/\*[\s\S]*?\*/"
@@ -66,11 +55,18 @@ def parse_auth_hosts_text(text: str) -> set[str]:
     return hosts
 
 
+def _iterdir_sorted_safe(directory: Path) -> list[Path]:
+    try:
+        if not directory.is_dir():
+            return []
+        return sorted(directory.iterdir())
+    except OSError:
+        return []
+
+
 def _collect_auth_dir_hosts(auth_dir: Path) -> set[str]:
-    if not auth_dir.is_dir():
-        return set()
     hosts: set[str] = set()
-    for child in sorted(auth_dir.iterdir()):
+    for child in _iterdir_sorted_safe(auth_dir):
         if child.is_file() and child.suffix == ".conf":
             hosts.update(parse_auth_hosts_text(_read_text_safe(child)))
     return hosts
@@ -181,15 +177,11 @@ def _is_valid_apt_conf_child(path: Path) -> bool:
         return False
     if not _APT_CONF_NAME_RE.fullmatch(name):
         return False
-    return not name.endswith(_APT_CONF_IGNORE_SUFFIXES)
+    return path.suffix in {"", ".conf"}
 
 
 def _collect_apt_conf_files(apt_file: Path, apt_dir: Path) -> list[Path]:
-    files: list[Path] = []
-    if apt_dir.is_dir():
-        files.extend(
-            p for p in sorted(apt_dir.iterdir()) if _is_valid_apt_conf_child(p)
-        )
+    files = [p for p in _iterdir_sorted_safe(apt_dir) if _is_valid_apt_conf_child(p)]
     if apt_file.is_file():
         files.append(apt_file)
     return files

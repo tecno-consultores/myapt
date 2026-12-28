@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ssl
 import time
@@ -165,11 +166,17 @@ def _handle_fetch_http_error(
     opts: HttpRequestOptions,
     attempt: int,
 ) -> tuple[int, dict[str, str], bytes] | None:
-    headers = {k.lower(): v for k, v in exc.headers.items()}
+    raw_headers = exc.headers.items() if exc.headers else ()
+    headers = {k.lower(): v for k, v in raw_headers}
     if _should_retry_http(exc.code, attempt, opts.retries):
         opts.sleep_fn(_backoff_delay(attempt, headers.get("retry-after")))
         return None
     return int(exc.code), headers, b""
+
+
+def _close_http_error(exc: urllib.error.HTTPError) -> None:
+    with contextlib.suppress(AttributeError, OSError):
+        exc.close()
 
 
 def _fetch_attempt(
@@ -180,7 +187,10 @@ def _fetch_attempt(
     try:
         return _open_once(req, opts)
     except urllib.error.HTTPError as exc:
-        return _handle_fetch_http_error(exc, opts, attempt)
+        try:
+            return _handle_fetch_http_error(exc, opts, attempt)
+        finally:
+            _close_http_error(exc)
     except (
         urllib.error.URLError,
         http.client.HTTPException,
@@ -205,8 +215,8 @@ def fetch_bytes(
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Execute validated HTTP(S) request with bounded retries and size limit."""
-    req = _make_request(url, method=method, extra_headers=extra_headers)
     for attempt in range(opts.retries + 1):
+        req = _make_request(url, method=method, extra_headers=extra_headers)
         result = _fetch_attempt(req, opts, attempt)
         if result is not None:
             return result
@@ -346,9 +356,12 @@ def _stream_attempt(
         dest.unlink(missing_ok=True)
         raise
     except urllib.error.HTTPError as exc:
-        dest.unlink(missing_ok=True)
-        _handle_stream_http_error(exc, safe_url, opts, attempt)
-        return None
+        try:
+            dest.unlink(missing_ok=True)
+            _handle_stream_http_error(exc, safe_url, opts, attempt)
+            return None
+        finally:
+            _close_http_error(exc)
     except (
         urllib.error.URLError,
         http.client.HTTPException,
@@ -373,8 +386,8 @@ def stream_to_file_with_headers(
         if byte_range is not None
         else None
     )
-    req = _make_request(url, method="GET", extra_headers=headers)
     for attempt in range(opts.retries + 1):
+        req = _make_request(url, method="GET", extra_headers=headers)
         result = _stream_attempt(req, dest, opts, attempt)
         if result is not None:
             return result

@@ -5,12 +5,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from myapt._queries import run_list
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import (
     AptCommandSpec,
@@ -522,6 +522,192 @@ def test_req004_req015_list_upgradable_passes_mandatory_apt_options(
     assert args[-2:] == ("-s", "upgrade")
 
     custom_cfg = MyAptConfig(defaults=DefaultsConfig(lock_timeout_sec=15))
-    sec_res = run_list("security", recording_runner, config=custom_cfg)
+    sec_res = view_list("security", probe=probe, config=custom_cfg)
     assert sec_res["items"] == [{"name": "openssl"}]
     assert "DPkg::Lock::Timeout=15" in captured[1]
+
+
+def test_req015_policy_integer_version_not_misclassified_as_origin(
+    tmp_path: Path,
+) -> None:
+    """REQ-015: Integer version rows (5 spaces) are never misclassified as origin."""
+    policy_stdout = (
+        "ca-certificates:\n"
+        "  Installed: 20240203\n"
+        "  Candidate: 20240203\n"
+        "  Version table:\n"
+        "     20240203 500\n"
+        "        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages\n"
+    )
+    probe = _make_fake_probe(
+        tmp_path,
+        {
+            ("apt-cache", "policy"): subprocess.CompletedProcess(
+                [], 0, policy_stdout, ""
+            )
+        },
+    )
+    res = view_policy(["ca-certificates"], probe=probe)
+    assert res["count"] == 1
+    item = res["items"][0]
+    assert item["package"] == "ca-certificates"
+    assert item["installed"] == "20240203"
+    assert item["candidate"] == "20240203"
+    assert (
+        item["origin"]
+        == "500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages"
+    )
+
+
+def test_req015_sources_parser_hardening_and_disabled_stanza(
+    tmp_path: Path,
+) -> None:
+    """REQ-015: Inline PGP, indented comments, legacy tabs/comments, anchored PPA, Enabled: no."""
+    probe = _make_fake_probe(
+        tmp_path,
+        {
+            ("dpkg", "--print-architecture"): subprocess.CompletedProcess(
+                [], 0, "amd64\n", ""
+            ),
+            ("dpkg", "--version"): subprocess.CompletedProcess(
+                [], 0, "version 1.22.6", ""
+            ),
+            ("dpkg", "--audit"): subprocess.CompletedProcess([], 0, "", ""),
+            ("apt-get", "-s", "upgrade"): subprocess.CompletedProcess([], 0, "", ""),
+        },
+    )
+    inline_file = probe.sources_dir / "inline-pgp.sources"
+    inline_file.write_text(
+        "Types: deb\n"
+        "URIs: https://repo.example.com/apt\n"
+        "  # indented comment inside stanza\n"
+        "Suites: noble\n"
+        "Components: main\n"
+        "\t# tab-indented comment\n"
+        "Signed-By:\n"
+        " -----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+        " .\n"
+        " mQINBFExampleKeyData==\n"
+        " -----END PGP PUBLIC KEY BLOCK-----\n",
+        encoding="utf-8",
+    )
+    disabled_file = probe.sources_dir / "disabled.sources"
+    disabled_file.write_text(
+        "Types: deb\n"
+        "URIs: https://disabled.example.com/apt\n"
+        "Suites: noble\n"
+        "Components: main\n"
+        "Enabled: no\n",
+        encoding="utf-8",
+    )
+    ppa_file = probe.sources_dir / "ppa-check.sources"
+    ppa_file.write_text(
+        "Types: deb\n"
+        "URIs: https://ppa.launchpadcontent.net/good/ppa/ubuntu/\n"
+        "Suites: noble\n"
+        "Components: main\n"
+        "Signed-By: /etc/apt/keyrings/good.asc\n\n"
+        "Types: deb\n"
+        "URIs: https://evil.example.com/https://ppa.launchpadcontent.net/bad/a/ubuntu\n"
+        "Suites: noble\n"
+        "Components: main\n"
+        "Signed-By: /etc/apt/keyrings/evil.asc\n\n"
+        "Types: deb\n"
+        "URIs: https://ppa.launchpadcontent.net/bad/extra/ubuntu/pool\n"
+        "Suites: noble\n"
+        "Components: main\n"
+        "Signed-By: /etc/apt/keyrings/extra.asc\n",
+        encoding="utf-8",
+    )
+    probe.sources_list_path.write_text(
+        "deb\thttps://deb.debian.org/debian\tbookworm\tmain\n"
+        "deb-src https://deb.debian.org/debian bookworm main contrib # inline comment\n"
+        "deb # comment only should be ignored\n",
+        encoding="utf-8",
+    )
+
+    repos = view_repo_list(probe)
+    assert repos["count"] == 7
+    by_file = {item["file"]: item for item in repos["sources"]}
+    inline_entry = by_file[str(inline_file)]
+    assert inline_entry["uris"] == ["https://repo.example.com/apt"]
+    assert inline_entry["components"] == ["main"]
+    assert inline_entry["signed_by"] == "(inline-pgp-key)"
+    assert by_file[str(disabled_file)]["enabled"] is False
+
+    src_list = str(probe.sources_list_path)
+    legacy_entries = [item for item in repos["sources"] if item["file"] == src_list]
+    assert len(legacy_entries) == 2
+    assert legacy_entries[0]["uris"] == ["https://deb.debian.org/debian"]
+    assert legacy_entries[0]["suites"] == ["bookworm"]
+    assert legacy_entries[0]["components"] == ["main"]
+    assert legacy_entries[1]["components"] == ["main", "contrib"]
+
+    ppas = view_ppa_list(probe)
+    assert ppas["count"] == 1
+    assert ppas["ppas"][0]["ppa"] == "good/ppa"
+
+    ctx = view_context(MyAptConfig(), probe)
+    assert ctx["repos_count"] == 6
+
+    doc_data, doc_code = view_doctor(MyAptConfig(), probe)
+    assert doc_code == ExitCode.OK
+    checks = {c["name"]: c for c in doc_data["checks"]}
+    assert checks["unsigned_repos"]["status"] == "PASS"
+
+
+def test_req015_sources_iterdir_oserror_and_doctor_active_lock_warn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-015: Unreadable sources.list.d degrades safely and active locks emit WARN."""
+    base_probe = _make_fake_probe(
+        tmp_path,
+        {
+            ("dpkg", "--version"): subprocess.CompletedProcess(
+                [], 0, "version 1.22.6", ""
+            ),
+            ("dpkg", "--audit"): subprocess.CompletedProcess([], 0, "", ""),
+        },
+    )
+
+    def deny_iterdir(_self: Path) -> object:
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(Path, "iterdir", deny_iterdir)
+    assert view_repo_list(base_probe) == {"count": 0, "sources": []}
+    monkeypatch.undo()
+
+    lock_file = tmp_path / "lock-frontend"
+    lock_file.write_text("", encoding="utf-8")
+    st = os.stat(lock_file)
+    maj = f"{os.major(st.st_dev):02x}"
+    minor = f"{os.minor(st.st_dev):02x}"
+    proc_root = tmp_path / "proc"
+    (proc_root / "7777").mkdir(parents=True)
+    (proc_root / "7777" / "comm").write_text("apt-get\n", encoding="utf-8")
+    (proc_root / "locks").write_text(
+        f"1: POSIX  ADVISORY  WRITE 7777 {maj}:{minor}:{st.st_ino} 0 EOF\n",
+        encoding="utf-8",
+    )
+    lock_probe = SystemProbe(
+        os_release_path=base_probe.os_release_path,
+        sources_list_path=base_probe.sources_list_path,
+        sources_dir=base_probe.sources_dir,
+        keyrings_dir=base_probe.keyrings_dir,
+        reboot_required_path=base_probe.reboot_required_path,
+        apt_cache_dir=base_probe.apt_cache_dir,
+        apt_conf_file=base_probe.apt_conf_file,
+        apt_conf_dir=base_probe.apt_conf_dir,
+        root_dir=base_probe.root_dir,
+        proc_root=proc_root,
+        lock_paths=(lock_file,),
+        runner=base_probe.runner,
+        which=base_probe.which,
+        disk_free_bytes=base_probe.disk_free_bytes,
+    )
+    doc_data, doc_code = view_doctor(MyAptConfig(), lock_probe)
+    assert doc_code == ExitCode.OK
+    checks = {c["name"]: c for c in doc_data["checks"]}
+    assert checks["active_locks"]["status"] == "WARN"
+    assert "1 active lock(s) detected" in checks["active_locks"]["detail"]

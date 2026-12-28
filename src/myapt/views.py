@@ -321,10 +321,11 @@ def view_list(
     *,
     limit: int = 50,
     probe: SystemProbe | None = None,
+    config: MyAptConfig | None = None,
 ) -> dict[str, Any]:
     """List packages filtered by installed, manual, upgradable, or security."""
     p = SystemProbe() if probe is None else probe
-    return run_list(mode, p.runner, limit=limit)
+    return run_list(mode, p.runner, limit=limit, config=config)
 
 
 def view_repo_list(probe: SystemProbe | None = None) -> dict[str, Any]:

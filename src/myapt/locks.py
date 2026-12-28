@@ -15,6 +15,7 @@ DEFAULT_LOCK_PATHS: tuple[Path, ...] = (
     Path("/var/lib/dpkg/lock-frontend"),
     Path("/var/lib/dpkg/lock"),
     Path("/var/lib/apt/lists/lock"),
+    Path("/var/cache/apt/archives/lock"),
 )
 DEFAULT_PROC_ROOT = Path("/proc")
 

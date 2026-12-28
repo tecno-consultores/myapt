@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -14,13 +15,16 @@ from myapt.apt_runner import (
     AptExecCall,
     RunnerEnv,
     build_apt_base_args,
+    build_noninteractive_env,
     detect_reboot_required,
     detect_services_to_restart,
     execute_apt,
+    is_lock_error_output,
     raise_on_apt_failure,
 )
 from myapt.downloader import DownloadEnv, fetch_all
 from myapt.models import (
+    AptCommandSpec,
     AptRunOutcome,
     AutoremoveRequest,
     DownloadReport,
@@ -32,7 +36,12 @@ from myapt.models import (
     SafetyContext,
     UpgradeRequest,
 )
-from myapt.planner import PlanRequest, parse_print_uris, parse_simulation_output
+from myapt.planner import (
+    PlanRequest,
+    enrich_plan_download_bytes,
+    parse_print_uris,
+    parse_simulation_output,
+)
 from myapt.safety import enforce_plan_guards, validate_package_specs
 
 
@@ -249,6 +258,35 @@ def _maybe_pre_update(req: InstallRequest, config: MyAptConfig, env: OpsEnv) -> 
         op_update(config, env=env)
 
 
+def _enrich_dry_run_plan(
+    plan: PlanResult,
+    tail: Sequence[str],
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> PlanResult:
+    timeout = min(config.defaults.update_timeout_sec, 120)
+    spec = AptCommandSpec(
+        args=_apt_args(config, env, ["-s", *tail]),
+        timeout_sec=timeout,
+        env=build_noninteractive_env(),
+    )
+    return enrich_plan_download_bytes(plan, spec, env.runner_env.runner)
+
+
+def _finish_download_only(
+    tail: Sequence[str],
+    dl_report: DownloadReport,
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"download_only": True, **dl_report.to_dict()}
+    if dl_report.download_engine == "apt-native":
+        native_out = _execute_native_download_only(tail, config, env)
+        result["log_path"] = native_out.log_path
+        result["duration_ms"] = dl_report.duration_ms + native_out.duration_ms
+    return result
+
+
 def _finalize_install(
     req: InstallRequest,
     plan: PlanResult,
@@ -259,9 +297,7 @@ def _finalize_install(
     tail = _install_tail(req, config)
     dl_report = _resolve_and_fetch(tail, config, env)
     if req.download_only:
-        if dl_report.download_engine == "apt-native":
-            _execute_native_download_only(tail, config, env)
-        return {"download_only": True, **dl_report.to_dict()}
+        return _finish_download_only(tail, dl_report, config, env)
     outcome = _execute_downloaded_apt(tail, dl_report, config, env)
     metrics = _build_install_metrics(plan, dl_report, started, env)
     metrics["log_path"] = outcome.log_path
@@ -296,6 +332,7 @@ def op_install(
         ),
     )
     if req.dry_run:
+        plan = _enrich_dry_run_plan(plan, tail, config, active)
         return {"dry_run": True, **plan.to_dict()}
     return _finalize_install(req, plan, config, active)
 
@@ -408,7 +445,9 @@ def op_upgrade(
         ),
     )
     if req.dry_run:
-        return {"dry_run": True, **upgrade_plan.plan.to_dict()}
+        tail = _upgrade_tail(req, upgrade_plan.security_targets)
+        enriched = _enrich_dry_run_plan(upgrade_plan.plan, tail, config, active)
+        return {"dry_run": True, **enriched.to_dict()}
     return _apply_upgrade(req, upgrade_plan, config, active)
 
 
@@ -552,6 +591,24 @@ def _simulate_and_guard_fix(
     return plan
 
 
+_DPKG_NON_DEP_ERR_RE = re.compile(
+    r"(?mi)(?:post-installation|postinst|pre-installation|preinst|"
+    r"subprocess returned error|returned error exit status|no space left|"
+    r"^dpkg:\s*error processing[^\r\n]*(?:\r?\n(?!.*dependency problems)|\Z))"
+)
+
+
+def _is_dpkg_dep_only_failure(outcome: AptRunOutcome) -> bool:
+    if outcome.returncode == 0:
+        return False
+    combined = f"{outcome.stdout}\n{outcome.stderr}"
+    if "dependency problems prevent configuration" not in combined.lower():
+        return False
+    if is_lock_error_output(combined):
+        return False
+    return _DPKG_NON_DEP_ERR_RE.search(combined) is None
+
+
 def op_fix(
     config: MyAptConfig,
     *,
@@ -572,7 +629,8 @@ def op_fix(
         config.defaults.apt_timeout_sec,
     )
     dpkg_out = execute_apt(dpkg_call, config, env=active.runner_env)
-    raise_on_apt_failure(dpkg_out, config, stage="dpkg", env=active.runner_env)
+    if not _is_dpkg_dep_only_failure(dpkg_out):
+        raise_on_apt_failure(dpkg_out, config, stage="dpkg", env=active.runner_env)
     _simulate_and_guard_fix(eff, config, active)
     apt_call = AptExecCall(
         _apt_args(config, active, ["-y", "-f", "install"]),

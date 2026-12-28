@@ -385,3 +385,20 @@ def test_req013_simulate_plan_security_only_and_probe_error_paths() -> None:
         PlanRequest("install", ("hello",)), cfg, runner=probe_fail_runner
     )
     assert unchanged.download_bytes == 0
+
+
+def test_req017_parse_simulation_guards_multiarch_protected_packages() -> None:
+    """REQ-017: guarded_removals detects Multi-Arch qualified protected package names."""
+    stdout = (
+        "Remv libc6:amd64 [2.39-0ubuntu8]\n"
+        "Purg libstdc++6:i386 [14.2.0-4ubuntu2]\n"
+        "Remv libc6-dev [2.39-0ubuntu8]\n"
+    )
+    res = parse_simulation_output(
+        PlanRequest("remove", ("libc6:amd64",)),
+        stdout,
+        "",
+        frozenset({"libc6", "libstdc++6"}),
+    )
+    assert res.to_remove == ("libc6:amd64", "libstdc++6:i386", "libc6-dev")
+    assert res.guarded_removals == ("libc6:amd64", "libstdc++6:i386")

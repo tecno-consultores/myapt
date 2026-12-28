@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import runpy
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -280,7 +282,9 @@ def test_req016_req017_req018_mutating_guardrails_via_cli(
         probe=probe,
     )
     assert rc_agent == 0
-    assert json.loads(capsys.readouterr().out)["data"]["updated"] is True
+    agent_doc = json.loads(capsys.readouterr().out)
+    assert agent_doc["command"] == "agent-init --write"
+    assert agent_doc["data"]["updated"] is True
     assert agents_file.exists()
 
     rc_chk_ro = main(
@@ -297,7 +301,9 @@ def test_req016_req017_req018_mutating_guardrails_via_cli(
         probe=probe,
     )
     assert rc_chk_ro == 0
-    assert json.loads(capsys.readouterr().out)["data"]["present"] is True
+    chk_doc = json.loads(capsys.readouterr().out)
+    assert chk_doc["command"] == "agent-init"
+    assert chk_doc["data"]["present"] is True
 
     # Unexpected internal exception still produces valid JSON envelope (exit 1, no traceback)
     def boom(*_args: object, **_kwargs: object) -> object:
@@ -779,3 +785,177 @@ def test_req003_cli_human_stderr_pretty_no_color_and_interrupt(
     monkeypatch.setattr("myapt.cli.view_context", raise_pipe)
     rc_pipe = main(["--config", str(cfg), "context", "--json"], env={}, probe=probe)
     assert rc_pipe == ExitCode.OK
+
+
+def test_req004_req015_cli_list_security_forwards_custom_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """REQ-004 / REQ-015: CLI list --security forwards --config lock timeout to apt-get."""
+    cfg = tmp_path / "custom.toml"
+    cfg.write_text("[defaults]\nlock_timeout_sec = 15\n", encoding="utf-8")
+    cfg.chmod(0o644)
+
+    captured: list[tuple[str, ...]] = []
+
+    def recording_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        captured.append(spec.args)
+        return subprocess.CompletedProcess(
+            list(spec.args),
+            0,
+            "Inst openssl [1.0] (1.1 Debian:12/bookworm-security [amd64])\n",
+            "",
+        )
+
+    base = _probe_for_cli(tmp_path)
+    probe = SystemProbe(
+        os_release_path=base.os_release_path,
+        sources_list_path=base.sources_list_path,
+        sources_dir=base.sources_dir,
+        keyrings_dir=base.keyrings_dir,
+        reboot_required_path=base.reboot_required_path,
+        apt_cache_dir=base.apt_cache_dir,
+        root_dir=base.root_dir,
+        proc_root=base.proc_root,
+        lock_paths=(),
+        runner=recording_runner,
+        which=base.which,
+        disk_free_bytes=base.disk_free_bytes,
+    )
+    rc = main(
+        ["--config", str(cfg), "list", "--security", "--json"],
+        env={},
+        probe=probe,
+    )
+    assert rc == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["command"] == "list"
+    assert doc["data"]["items"] == [{"name": "openssl"}]
+    assert len(captured) == 1
+    assert "DPkg::Lock::Timeout=15" in captured[0]
+
+
+def test_req015_req020_exit5_doctor_and_agent_init_diagnostics(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """REQ-015 / REQ-020: Exit-5 doctor and agent-init --check emit errors, hints, and stderr."""
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text("[defaults]\nmax_bytes = 4096\n", encoding="utf-8")
+    cfg.chmod(0o644)
+
+    base = _probe_for_cli(tmp_path)
+    bad_probe = SystemProbe(
+        os_release_path=base.os_release_path,
+        sources_list_path=base.sources_list_path,
+        sources_dir=base.sources_dir,
+        keyrings_dir=base.keyrings_dir,
+        reboot_required_path=base.reboot_required_path,
+        apt_cache_dir=base.apt_cache_dir,
+        root_dir=base.root_dir,
+        proc_root=base.proc_root,
+        lock_paths=(),
+        runner=base.runner,
+        which=lambda _c: None,
+        disk_free_bytes=base.disk_free_bytes,
+    )
+
+    rc_doc_json = main(
+        ["--config", str(cfg), "doctor", "--json"], env={}, probe=bad_probe
+    )
+    assert rc_doc_json == ExitCode.PARTIAL_OR_MISSING
+    doc_payload = json.loads(capsys.readouterr().out)
+    assert doc_payload["ok"] is False
+    assert doc_payload["errors"]
+    assert "apt_get" in doc_payload["errors"][0]
+    assert doc_payload["hints"]
+
+    rc_doc_human = main(["--config", str(cfg), "doctor"], env={}, probe=bad_probe)
+    doc_cap = capsys.readouterr()
+    assert rc_doc_human == ExitCode.PARTIAL_OR_MISSING
+    assert doc_cap.out == ""
+    assert "[FAIL] myapt doctor (exit 5)" in doc_cap.err
+    assert "apt_get" in doc_cap.err
+    assert "hint:" in doc_cap.err
+
+    missing_md = tmp_path / "MISSING_AGENTS.md"
+    rc_chk_json = main(
+        [
+            "--config",
+            str(cfg),
+            "agent-init",
+            "--check",
+            "--write",
+            str(missing_md),
+            "--json",
+        ],
+        env={},
+        probe=base,
+    )
+    assert rc_chk_json == ExitCode.PARTIAL_OR_MISSING
+    chk_payload = json.loads(capsys.readouterr().out)
+    assert chk_payload["command"] == "agent-init"
+    assert chk_payload["ok"] is False
+    assert str(missing_md) in chk_payload["errors"][0]
+    assert f"myapt agent-init --write {missing_md}" in chk_payload["hints"][0]
+
+    rc_chk_human = main(
+        ["--config", str(cfg), "agent-init", "--check", "--write", str(missing_md)],
+        env={},
+        probe=base,
+    )
+    chk_cap = capsys.readouterr()
+    assert rc_chk_human == ExitCode.PARTIAL_OR_MISSING
+    assert chk_cap.out == ""
+    assert "[FAIL] myapt agent-init (exit 5)" in chk_cap.err
+    assert str(missing_md) in chk_cap.err
+    assert "myapt agent-init --write" in chk_cap.err
+
+    rc_emit = main(["--config", str(cfg), "agent-init", "--json"], env={}, probe=base)
+    assert rc_emit == 0
+    assert json.loads(capsys.readouterr().out)["command"] == "agent-init"
+
+
+def test_req003_cli_broken_pipe_on_stdout_write_returns_ok(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-003: BrokenPipeError raised during stdout write exits cleanly with 0."""
+    probe = _probe_for_cli(tmp_path)
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text("[defaults]\nmax_bytes = 4096\n", encoding="utf-8")
+    cfg.chmod(0o644)
+
+    class _BrokenPipeStream:
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError("broken pipe")
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stdout", _BrokenPipeStream())
+    rc_ok = main(["--config", str(cfg), "context", "--json"], env={}, probe=probe)
+    assert rc_ok == int(ExitCode.OK)
+
+    rc_err = main(
+        ["--config", str(cfg), "install", "--json", "--", "-oBad=1"],
+        env={},
+        probe=probe,
+    )
+    assert rc_err == int(ExitCode.OK)
+
+
+def test_req001_python_module_entrypoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """REQ-001: python -m myapt delegates sys.argv[1:] to myapt.cli.main and exits 0."""
+    seen: list[list[str]] = []
+
+    def fake_main(argv: list[str] | None = None) -> int:
+        seen.append(list(argv or []))
+        return 0
+
+    monkeypatch.setattr("myapt.cli.main", fake_main)
+    monkeypatch.setattr(sys, "argv", ["myapt", "context", "--json"])
+    with pytest.raises(SystemExit) as exc_info:
+        runpy.run_module("myapt", run_name="__main__")
+    assert exc_info.value.code == 0
+    assert seen == [["context", "--json"]]

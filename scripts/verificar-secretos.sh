@@ -120,20 +120,13 @@ fi
 
 if [ "${#TARGET_FILES[@]}" -eq 0 ]; then
   if command -v git >/dev/null 2>&1 && git -c safe.directory='*' rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git_dirty="$({
-      git -c safe.directory='*' -c core.quotePath=false diff --name-only --diff-filter=d HEAD 2>/dev/null || true
-      git -c safe.directory='*' -c core.quotePath=false diff --cached --name-only --diff-filter=d 2>/dev/null || true
+    git_all="$({
+      git -c safe.directory='*' -c core.quotePath=false ls-files 2>/dev/null || true
       git -c safe.directory='*' -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null || true
     } | sort -u)"
     while IFS= read -r line; do
       [ -n "${line}" ] && TARGET_FILES+=("${line}")
-    done <<<"${git_dirty}"
-    if [ "${#TARGET_FILES[@]}" -eq 0 ]; then
-      git_tracked="$(git -c safe.directory='*' -c core.quotePath=false ls-files 2>/dev/null || true)"
-      while IFS= read -r line; do
-        [ -n "${line}" ] && TARGET_FILES+=("${line}")
-      done <<<"${git_tracked}"
-    fi
+    done <<<"${git_all}"
   else
     non_git_files="$(find . \( -name .git -o -name node_modules -o -name dist -o -name .venv -o -name vendor -o -name target -o -name graphify-out -o -name .pytest_cache -o -name __pycache__ -o -name coverage -o -name .mypy_cache -o -name .ruff_cache \) -prune -o -type f -print 2>/dev/null | sort || true)"
     while IFS= read -r line; do

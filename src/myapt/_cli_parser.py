@@ -5,10 +5,33 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
 from myapt import __version__
 from myapt.errors import ExitCode, MyAptError
+from myapt.models import GlobalOptions, MyAptConfig
+from myapt.reporting import is_json_mode
+
+_MAX_BYTES_MIN = 256
+_MAX_BYTES_MAX = 1048576
+_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--config",
+        "--max-bytes",
+        "--command",
+        "--limit",
+        "--suite",
+        "--uri",
+        "--components",
+        "--key-url",
+        "--key-fingerprint",
+        "--key-file",
+        "--arch",
+        "--format",
+        "--write",
+    }
+)
 
 
 class _MyAptArgumentParser(argparse.ArgumentParser):
@@ -272,3 +295,110 @@ def build_parser() -> argparse.ArgumentParser:
     _add_pkg_lifecycle_subcommands(subparsers, parent)
     _add_maintenance_subcommands(subparsers, parent)
     return parser
+
+
+def extract_options(
+    ns: argparse.Namespace,
+    config: MyAptConfig,
+    env: Mapping[str, str],
+) -> GlobalOptions:
+    """Validate and extract normalized `GlobalOptions` from parsed CLI args."""
+    raw_max = getattr(ns, "max_bytes", config.defaults.max_bytes)
+    if not (_MAX_BYTES_MIN <= raw_max <= _MAX_BYTES_MAX):
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            f"Invalid --max-bytes value: {raw_max} (valid range: {_MAX_BYTES_MIN}..{_MAX_BYTES_MAX}).",
+        )
+    return GlobalOptions(
+        config_path=getattr(ns, "config_path", None),
+        json_output=is_json_mode(bool(getattr(ns, "json_output", False)), env),
+        pretty=bool(getattr(ns, "pretty", False)),
+        quiet_ok=bool(getattr(ns, "quiet_ok", False)),
+        max_bytes=raw_max,
+        dry_run=bool(getattr(ns, "dry_run", False)),
+        no_color=bool(getattr(ns, "no_color", False)),
+    )
+
+
+def is_agent_write_mode(ns: argparse.Namespace) -> bool:
+    """Return True when `agent-init` mutates a file (`--write` without `--check`)."""
+    return bool(getattr(ns, "write_path", None)) and not bool(
+        getattr(ns, "check", False)
+    )
+
+
+def canonical_command(ns: argparse.Namespace) -> str:
+    """Return canonical command identifier from a parsed argparse Namespace."""
+    sub = str(getattr(ns, "subcommand", "") or "help")
+    nested = {"ppa": "ppa_action", "repo": "repo_action"}
+    if sub in nested:
+        return f"{sub} {getattr(ns, nested[sub], '')}".strip()
+    if sub == "agent-init" and is_agent_write_mode(ns):
+        return "agent-init --write"
+    return sub
+
+
+def resolve_list_mode(ns: argparse.Namespace) -> str:
+    """Resolve `myapt list` filter mode from mutually exclusive flags."""
+    if getattr(ns, "upgradable", False):
+        return "upgradable"
+    if getattr(ns, "manual", False):
+        return "manual"
+    if getattr(ns, "security", False):
+        return "security"
+    return "installed"
+
+
+def _extract_max_bytes_raw(argv: Sequence[str], idx: int) -> str | None:
+    tok = argv[idx]
+    if tok == "--max-bytes" and idx + 1 < len(argv):
+        return argv[idx + 1]
+    if tok.startswith("--max-bytes="):
+        return tok.split("=", 1)[1]
+    return None
+
+
+def _valid_max_bytes_str(raw: str | None) -> int | None:
+    if raw is None or not raw.isdigit():
+        return None
+    val = int(raw)
+    return val if _MAX_BYTES_MIN <= val <= _MAX_BYTES_MAX else None
+
+
+def parse_early_max_bytes(argv: Sequence[str]) -> int:
+    """Pre-scan argv for a valid `--max-bytes` before argparse error handling."""
+    for idx in range(len(argv)):
+        parsed = _valid_max_bytes_str(_extract_max_bytes_raw(argv, idx))
+        if parsed is not None:
+            return parsed
+    return 4096
+
+
+def early_json_options(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+) -> GlobalOptions:
+    """Extract lightweight global output flags before full config/arg parsing."""
+    cli_json = "--json" in argv
+    return GlobalOptions(
+        json_output=is_json_mode(cli_json, env),
+        pretty="--pretty" in argv,
+        quiet_ok="--quiet-ok" in argv,
+        max_bytes=parse_early_max_bytes(argv),
+        no_color="--no-color" in argv,
+    )
+
+
+def guess_command(raw_argv: Sequence[str]) -> str:
+    """Best-effort command token extraction from raw argv for early error envelopes."""
+    skip_next = False
+    for token in raw_argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in _VALUE_FLAGS:
+            skip_next = True
+            continue
+        if not token.startswith("-"):
+            return token
+    return "cli"

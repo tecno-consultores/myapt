@@ -60,11 +60,15 @@ class _UpstreamState:
         api_fingerprint: str | None,
         key_payload: bytes,
         keyserver_flaky_once: bool,
+        head_status_override: dict[str, int] | None = None,
     ) -> None:
         self.published_suites = published_suites
         self.api_fingerprint = api_fingerprint
         self.key_payload = key_payload
         self.keyserver_flaky_once = keyserver_flaky_once
+        self.head_status_override = (
+            {} if head_status_override is None else dict(head_status_override)
+        )
         self.ks_hits = 0
 
 
@@ -79,12 +83,11 @@ class _UpstreamHandler(http.server.BaseHTTPRequestHandler):
         _ = (format, args)
 
     def do_HEAD(self) -> None:
-        for suite in self.server.state.published_suites:
-            if self.path.endswith(f"/ubuntu/dists/{suite}/Release"):
-                self.send_response(200)
-                self.end_headers()
-                return
-        self.send_response(404)
+        suite = self.path.rsplit("/ubuntu/dists/", 1)[-1].removesuffix("/Release")
+        code = self.server.state.head_status_override.get(suite)
+        if code is None:
+            code = 200 if suite in self.server.state.published_suites else 404
+        self.send_response(code)
         self.end_headers()
 
     def _serve_api(self) -> None:
@@ -128,6 +131,7 @@ def _upstream_stub_server(
     api_fingerprint: str | None,
     key_payload: bytes,
     keyserver_flaky_once: bool = False,
+    head_status_override: dict[str, int] | None = None,
 ) -> Iterator[str]:
     server = _UpstreamServer(("127.0.0.1", 0), _UpstreamHandler)
     server.state = _UpstreamState(
@@ -135,6 +139,7 @@ def _upstream_stub_server(
         api_fingerprint=api_fingerprint,
         key_payload=key_payload,
         keyserver_flaky_once=keyserver_flaky_once,
+        head_status_override=head_status_override,
     )
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
@@ -167,6 +172,7 @@ def _make_repo_env(
 
     return RepoEnv(
         os_release_path=os_rel,
+        sources_list_path=tmp_path / "sources.list",
         sources_dir=tmp_path / "sources.list.d",
         keyrings_dir=tmp_path / "keyrings",
         policy=NetPolicy(require_https=False, allow_loopback=True),
@@ -832,3 +838,212 @@ def test_req010_req012_deb822_0755_dir_binary_rollback_and_foreign_preserve(
     assert exc_for.value.exit_code == ExitCode.PARTIAL_OR_MISSING
     assert foreign_src.read_text(encoding="utf-8") == "Types: deb\n"
     assert foreign_key.read_text(encoding="utf-8") == "foreign-key\n"
+
+
+class _FailReadHandle:
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def read(self, _n: int = -1) -> bytes:
+        raise OSError("simulated-io-error")
+
+    def __enter__(self) -> _FailReadHandle:
+        return self
+
+    def __exit__(self, *_a: object) -> None:
+        import os
+
+        os.close(self._fd)
+
+
+def test_req012_read_local_key_nofollow_rejects_dir_and_read_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-012: read_local_key_nofollow rejects directories and maps read OSError."""
+    from myapt._deb822_io import read_local_key_nofollow
+
+    key_dir = tmp_path / "key-as-dir"
+    key_dir.mkdir()
+    with pytest.raises(MyAptError) as exc_dir:
+        read_local_key_nofollow(key_dir)
+    assert exc_dir.value.exit_code == ExitCode.USAGE_ERROR
+    assert "regular file" in exc_dir.value.message
+
+    real_file = tmp_path / "real.asc"
+    real_file.write_text("placeholder", encoding="utf-8")
+    monkeypatch.setattr(
+        "myapt._deb822_io.os.fdopen",
+        lambda fd, _mode="rb": _FailReadHandle(fd),
+    )
+    with pytest.raises(MyAptError) as exc_rd:
+        read_local_key_nofollow(real_file)
+    assert exc_rd.value.exit_code == ExitCode.USAGE_ERROR
+
+
+def test_req012_write_key_and_sources_replace_rollback_exact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-012: write_key_and_sources skips rollback on 1st fail and unlinks on 2nd fail."""
+    import os
+
+    from myapt._deb822_io import write_key_and_sources
+
+    armored, _ = _make_valid_v4_key(0x31)
+    kp1 = tmp_path / "first-fail" / "k.asc"
+    sp1 = tmp_path / "first-fail" / "r.sources"
+    kp1.parent.mkdir()
+    kp1.write_bytes(b"existing-untouched-key")
+    monkeypatch.setattr("myapt._deb822_io._read_backup_bytes", lambda _p: None)
+
+    def _fail_first_replace(_src: Path, _dst: Path) -> None:
+        raise OSError("first-replace-failed")
+
+    monkeypatch.setattr("myapt._deb822_io.os.replace", _fail_first_replace)
+    with pytest.raises(MyAptError) as exc_first:
+        write_key_and_sources(kp1, armored, sp1, "Types: deb\n")
+    assert exc_first.value.exit_code == ExitCode.GENERIC_ERROR
+    assert kp1.read_bytes() == b"existing-untouched-key"
+    monkeypatch.undo()
+
+    kp2 = tmp_path / "fresh-rb" / "k.asc"
+    sp2 = tmp_path / "fresh-rb" / "r.sources"
+    real_replace = os.replace
+    n_calls = {"n": 0}
+
+    def _fail_second_fresh(src: Path, dst: Path) -> None:
+        n_calls["n"] += 1
+        if n_calls["n"] == 2:
+            raise OSError("second-replace-failed")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("myapt._deb822_io.os.replace", _fail_second_fresh)
+    with pytest.raises(MyAptError) as exc_sec:
+        write_key_and_sources(kp2, armored, sp2, "Types: deb\n")
+    assert exc_sec.value.exit_code == ExitCode.GENERIC_ERROR
+    assert not kp2.exists()
+    assert not sp2.exists()
+
+
+def test_req010_req012_repos_probe_stem_conflict_fingerprint_and_symlink_remove(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-010..012: Probe HTTP errors, stem reuse, sources.list conflict, fingerprint_verified, symlink unlink."""
+    armored, fpr = _make_valid_v4_key(0x52)
+
+    # 1. Non-404/410 probe status (403/503) raises NETWORK_INTEGRITY_ERROR; 410 is unpublished
+    with _upstream_stub_server(
+        published_suites={"jammy"},
+        api_fingerprint=fpr,
+        key_payload=armored.encode("utf-8"),
+        head_status_override={"noble": 403, "focal": 410},
+    ) as base:
+        env_403 = _make_repo_env(tmp_path / "p403", base)
+        with pytest.raises(MyAptError) as exc_403:
+            add_ppa(PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=env_403)
+        assert exc_403.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert exc_403.value.data["http_status"] == 403
+
+        env_410 = _make_repo_env(
+            tmp_path / "p410",
+            base,
+            os_release="ID=debian\nVERSION_CODENAME=bookworm\n",
+        )
+        res_410 = add_ppa(
+            PpaAddRequest("sinfallas/stuff", dry_run=True),
+            MyAptConfig(),
+            env=env_410,
+        )
+        assert res_410["suite"] == "jammy"
+
+    # 2. Disambiguated stem is reused on re-add after colliding default PPA is removed
+    with _upstream_stub_server(
+        published_suites={"noble"},
+        api_fingerprint=fpr,
+        key_payload=armored.encode("utf-8"),
+    ) as base:
+        env_stem = _make_repo_env(tmp_path / "stem", base)
+        add_ppa(PpaAddRequest("a-b/c"), MyAptConfig(), env=env_stem)
+        r_dis = add_ppa(PpaAddRequest("a/b-c"), MyAptConfig(), env=env_stem)
+        assert Path(r_dis["sources_file"]).name == "myapt-ppa-a_b-c.sources"
+        remove_ppa("a-b/c", env=env_stem)
+        r_readd = add_ppa(PpaAddRequest("a/b-c"), MyAptConfig(), env=env_stem)
+        assert r_readd["sources_file"] == r_dis["sources_file"]
+        assert not (env_stem.sources_dir / "myapt-ppa-a-b-c.sources").exists()
+
+        # 3. Conflict in sources.list detected even when sources.list.d does not exist
+        env_sl = _make_repo_env(tmp_path / "slist", base)
+        env_sl.sources_list_path.write_text(
+            "deb https://ppa.launchpadcontent.net/sinfallas/stuff/ubuntu noble main\n",
+            encoding="utf-8",
+        )
+        assert not env_sl.sources_dir.exists()
+        with pytest.raises(MyAptError) as exc_sl:
+            add_ppa(PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=env_sl)
+        assert exc_sl.value.exit_code == ExitCode.USAGE_ERROR
+        assert exc_sl.value.data["conflicting_file"] == str(env_sl.sources_list_path)
+
+        # 4. add_repo sets fingerprint_verified=False when --key-file has no --key-fingerprint
+        local_key = tmp_path / "unpinned.asc"
+        local_key.write_text(armored, encoding="utf-8")
+        res_unpinned = add_repo(
+            RepoAddRequest(
+                "unpinned",
+                f"{base}/repo",
+                "noble",
+                ("main",),
+                key_file=str(local_key),
+                dry_run=True,
+            ),
+            env=env_stem,
+        )
+        assert res_unpinned["fingerprint_verified"] is False
+        res_pinned = add_repo(
+            RepoAddRequest(
+                "pinned",
+                f"{base}/repo",
+                "noble",
+                ("main",),
+                key_file=str(local_key),
+                key_fingerprint=fpr,
+                dry_run=True,
+            ),
+            env=env_stem,
+        )
+        assert res_pinned["fingerprint_verified"] is True
+
+    # 5. Dangling symlinks are detected and removed; unlink OSError raises GENERIC_ERROR
+    env_sym = _make_repo_env(tmp_path / "sym-rm", "http://127.0.0.1:9")
+    env_sym.sources_dir.mkdir(parents=True)
+    env_sym.keyrings_dir.mkdir(parents=True)
+    dangling_src = env_sym.sources_dir / "myapt-ppa-a_b-c.sources"
+    dangling_key = env_sym.keyrings_dir / "myapt-ppa-a_b-c.asc"
+    dangling_src.symlink_to(tmp_path / "missing-target-src")
+    dangling_key.symlink_to(tmp_path / "missing-target-key")
+
+    dry_sym = remove_ppa("a/b-c", dry_run=True, env=env_sym)
+    assert dry_sym["key_removed"] is True
+    assert dry_sym["sources_file"] == str(dangling_src)
+
+    real_unlink = Path.unlink
+
+    def _fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == dangling_src:
+            raise PermissionError("cannot unlink")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _fail_unlink)
+    with pytest.raises(MyAptError) as exc_ul:
+        remove_ppa("a/b-c", env=env_sym)
+    assert exc_ul.value.exit_code == ExitCode.GENERIC_ERROR
+
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    removed_sym = remove_ppa("a/b-c", env=env_sym)
+    assert removed_sym["key_removed"] is True
+    assert not dangling_src.is_symlink()
+    assert not dangling_key.is_symlink()

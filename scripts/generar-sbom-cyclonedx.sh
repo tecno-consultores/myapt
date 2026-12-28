@@ -91,7 +91,15 @@ fi
 OUT_BASE_NAME="$(basename "${ABS_OUTPUT_REAL}")"
 OUT_PARENT="$(dirname "${ABS_OUTPUT_REAL}")"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/myapt-sbom-stage.XXXXXX")"
-trap 'rm -rf "${STAGE_DIR}"' EXIT
+CURRENT_TMP_DST=""
+cleanup_sbom_tmp() {
+  if [ -n "${CURRENT_TMP_DST}" ]; then
+    rm -f "${CURRENT_TMP_DST}"
+    CURRENT_TMP_DST=""
+  fi
+  rm -rf "${STAGE_DIR}"
+}
+trap cleanup_sbom_tmp EXIT
 chmod 700 "${STAGE_DIR}"
 
 docker run --rm --restart=no --read-only \
@@ -113,25 +121,29 @@ docker run --rm --restart=no --read-only \
   /workspace
 
 PY_IMAGE_NAME="${QA_PYTHON_IMAGE:-sinfallas/base-python-uv@sha256:b7b2fe03853e3e26229d3f61bb0a92ccfae3251b450eb402cd5f9c57e0e530f7}"
-if [ -f "${STAGE_DIR}/${OUT_BASE_NAME}" ]; then
-  DOCKER_ENV_ARGS=()
-  if [ -n "${QA11X_ATTESTATION_KEY:-}" ]; then
-    export QA11X_ATTESTATION_KEY
-    DOCKER_ENV_ARGS+=(-e QA11X_ATTESTATION_KEY)
-  fi
-  docker run --rm --network none --restart=no --read-only \
-    --cap-drop=ALL --security-opt=no-new-privileges:true \
-    --memory=512m --pids-limit=128 \
-    --tmpfs /tmp:size=32M,noexec,nosuid,nodev \
-    -u "$(id -u):$(id -g)" \
-    -e HOME=/tmp \
-    -e PYTHONDONTWRITEBYTECODE=1 \
-    -e SBOM_OUTPUT_FILE="${OUT_BASE_NAME}" \
-    ${DOCKER_ENV_ARGS[@]+"${DOCKER_ENV_ARGS[@]}"} \
-    -v "${STAGE_DIR}:/out" \
-    -w /out \
-    "${PY_IMAGE_NAME}" \
-    python3 -c '
+if [ ! -f "${STAGE_DIR}/${OUT_BASE_NAME}" ]; then
+  echo "ERROR: Trivy no generó el archivo SBOM esperado (${OUT_BASE_NAME})." >&2
+  exit 1
+fi
+
+DOCKER_ENV_ARGS=()
+if [ -n "${QA11X_ATTESTATION_KEY:-}" ]; then
+  export QA11X_ATTESTATION_KEY
+  DOCKER_ENV_ARGS+=(-e QA11X_ATTESTATION_KEY)
+fi
+docker run --rm --network none --restart=no --read-only \
+  --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --memory=512m --pids-limit=128 \
+  --tmpfs /tmp:size=32M,noexec,nosuid,nodev \
+  -u "$(id -u):$(id -g)" \
+  -e HOME=/tmp \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -e SBOM_OUTPUT_FILE="${OUT_BASE_NAME}" \
+  ${DOCKER_ENV_ARGS[@]+"${DOCKER_ENV_ARGS[@]}"} \
+  -v "${STAGE_DIR}:/out" \
+  -w /out \
+  "${PY_IMAGE_NAME}" \
+  python3 -c '
 import hashlib, hmac, os
 from pathlib import Path
 
@@ -150,20 +162,21 @@ if os.environ.get("QA11X_ATTESTATION_KEY"):
     hmac_path.write_text(f"HMAC-SHA256({target.name})= {sig}\n", encoding="utf-8")
     os.chmod(hmac_path, 0o644)
 '
-  mkdir -p "${OUT_PARENT}"
-  for artifact in "${OUT_BASE_NAME}" "${OUT_BASE_NAME}.sha256" "${OUT_BASE_NAME}.hmac"; do
-    if [ -f "${STAGE_DIR}/${artifact}" ]; then
-      dst_path="${OUT_PARENT}/${artifact}"
-      if [ -d "${dst_path}" ] || [ -L "${dst_path}" ]; then
-        echo "ERROR: Destino inválido al escribir artefacto SBOM: ${dst_path}" >&2
-        exit 1
-      fi
-      tmp_dst="$(mktemp "${OUT_PARENT}/.${artifact}.tmp.XXXXXX")"
-      cp "${STAGE_DIR}/${artifact}" "${tmp_dst}"
-      chmod 644 "${tmp_dst}"
-      mv -f "${tmp_dst}" "${dst_path}"
+mkdir -p "${OUT_PARENT}"
+for artifact in "${OUT_BASE_NAME}" "${OUT_BASE_NAME}.sha256" "${OUT_BASE_NAME}.hmac"; do
+  if [ -f "${STAGE_DIR}/${artifact}" ]; then
+    dst_path="${OUT_PARENT}/${artifact}"
+    if [ -d "${dst_path}" ] || [ -L "${dst_path}" ]; then
+      echo "ERROR: Destino inválido al escribir artefacto SBOM: ${dst_path}" >&2
+      exit 1
     fi
-  done
-fi
+    tmp_dst="$(mktemp "${OUT_PARENT}/.${artifact}.tmp.XXXXXX")"
+    CURRENT_TMP_DST="${tmp_dst}"
+    cp "${STAGE_DIR}/${artifact}" "${tmp_dst}"
+    chmod 644 "${tmp_dst}"
+    mv -f "${tmp_dst}" "${dst_path}"
+    CURRENT_TMP_DST=""
+  fi
+done
 
 echo "✔ [SBOM CycloneDX] Generado exitosamente en: ${OUTPUT_FILE}"

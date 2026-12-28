@@ -956,3 +956,206 @@ def test_req006_http_fetch_stream_inactivity_vs_metadata_hard_timeout(
                 total_timeout_sec=600.0,
             ),
         )
+
+
+class _TrackedHTTPError:
+    @staticmethod
+    def make(
+        url: str,
+        code: int,
+        closed: list[int],
+        fp: object = None,
+    ) -> object:
+        import urllib.error
+
+        class _ClosableHTTPError(urllib.error.HTTPError):
+            def close(self) -> None:
+                closed.append(self.code)
+                super().close()
+
+        return _ClosableHTTPError(url, code, "Err", None, fp)  # type: ignore[arg-type]
+
+
+def test_req006_http_fetch_httperror_none_headers_and_close_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-006: HTTPError with headers=None is handled safely, closed on every attempt, with fresh Request."""
+    import io
+
+    from myapt._http_fetch import (
+        HttpRequestOptions,
+        fetch_bytes,
+        stream_to_file_with_headers,
+    )
+    from myapt.net_guard import NetPolicy
+
+    closed: list[int] = []
+    seen_reqs: list[object] = []
+    fps = [io.BytesIO(b"503-a"), None, io.BytesIO(b"503-b"), None]
+    attempts = iter([(503, fps[0]), (404, fps[1]), (503, fps[2]), (404, fps[3])])
+
+    class _StubOpener:
+        def open(self, req: object, timeout: float = 15) -> object:
+            _ = timeout
+            seen_reqs.append(req)
+            code, fp = next(attempts)
+            err = _TrackedHTTPError.make("http://127.0.0.1/a.deb", code, closed, fp)
+            raise err  # type: ignore[misc]
+
+    monkeypatch.setattr(
+        "myapt._http_fetch.build_safe_opener",
+        lambda *_a, **_k: _StubOpener(),
+    )
+    opts = HttpRequestOptions(
+        policy=NetPolicy(require_https=False, allow_loopback=True),
+        retries=1,
+        sleep_fn=lambda _s: None,
+    )
+    status, headers, body = fetch_bytes("http://127.0.0.1/a.deb", opts)
+    assert status == 404
+    assert headers == {}
+    assert body == b""
+    assert closed == [503, 404]
+    assert fps[0] is not None
+    assert fps[0].closed is True
+    assert len(seen_reqs) == 2
+    assert seen_reqs[0] is not seen_reqs[1]
+
+    closed.clear()
+    seen_reqs.clear()
+    with pytest.raises(MyAptError) as exc_stream:
+        stream_to_file_with_headers("http://127.0.0.1/a.deb", tmp_path / "a.deb", opts)
+    assert exc_stream.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert closed == [503, 404]
+    assert fps[2] is not None
+    assert fps[2].closed is True
+    assert len(seen_reqs) == 2
+    assert seen_reqs[0] is not seen_reqs[1]
+
+
+def test_req009_apt_conf_unreadable_dir_and_suffix_filtering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-009: Unreadable auth/apt dirs degrade safely and apt.conf.d ignores non-.conf extensions."""
+    from myapt._apt_conf import resolve_apt_proxies, scan_auth_conf_hosts
+
+    apt_dir = tmp_path / "apt.conf.d"
+    apt_dir.mkdir()
+    (apt_dir / "10base").write_text(
+        'Acquire::http::Proxy "http://10.0.0.1:3142";\n', encoding="utf-8"
+    )
+    (apt_dir / "20override.conf").write_text(
+        'Acquire::http::Proxy "http://10.0.0.2:3142";\n', encoding="utf-8"
+    )
+    (apt_dir / "99proxy.orig").write_text(
+        'Acquire::http::Proxy "http://10.0.0.99:3142";\n', encoding="utf-8"
+    )
+    (apt_dir / "99proxy.txt").write_text(
+        'Acquire::http::Proxy "http://10.0.0.98:3142";\n', encoding="utf-8"
+    )
+    assert resolve_apt_proxies(MyAptConfig(), tmp_path / "no-apt", apt_dir) == {
+        "http": "http://10.0.0.2:3142",
+        "https": "http://10.0.0.2:3142",
+    }
+
+    locked_auth = tmp_path / "locked-auth.conf.d"
+    locked_apt = tmp_path / "locked-apt.conf.d"
+    locked_auth.mkdir(mode=0o700)
+    locked_apt.mkdir(mode=0o700)
+    real_iterdir = Path.iterdir
+
+    def _deny_locked(self: Path) -> Iterator[Path]:
+        if self in {locked_auth, locked_apt}:
+            raise PermissionError("Permission denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _deny_locked)
+    assert scan_auth_conf_hosts(tmp_path / "no-auth", locked_auth) == set()
+    assert resolve_apt_proxies(MyAptConfig(), tmp_path / "no-apt", locked_apt) == {
+        "http": "",
+        "https": "",
+    }
+
+
+def test_req006_req008_downloader_url_creds_staging_and_dedup(tmp_path: Path) -> None:
+    """REQ-006 / REQ-008: Malformed URLs fail closed, URL creds fall back, staging is 0700 mkdtemp, duplicates checked."""
+    import os
+
+    from myapt.downloader import _create_staging_dir
+
+    bad_url_item = DownloadItem(
+        "https://[::1/bad.deb", "bad.deb", 10, "SHA256", "a" * 64
+    )
+    with pytest.raises(MyAptError) as exc_bad_fb:
+        check_apt_native_fallback([bad_url_item], set())
+    assert exc_bad_fb.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    env = _dl_env(tmp_path / "dl")
+    with pytest.raises(MyAptError) as exc_bad_all:
+        fetch_all([bad_url_item], MyAptConfig(), env=env)
+    assert exc_bad_all.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    cred_item = DownloadItem(
+        "https://user:dummy-pw@mirror.example.com/a.deb",
+        "a.deb",
+        10,
+        "SHA256",
+        "a" * 64,
+    )
+    assert check_apt_native_fallback([cred_item], set()) == "url_credentials"
+    rep_cred = fetch_all([cred_item], MyAptConfig(), env=env)
+    assert rep_cred.download_engine == "apt-native"
+    assert rep_cred.fallback_reason == "url_credentials"
+
+    # Atomic 0700 mkdtemp staging ignores pre-planted predictable symlink
+    cache_stage = tmp_path / "stage-cache"
+    cache_stage.mkdir()
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (cache_stage / f".myapt-staging-{os.getpid()}").symlink_to(outside)
+    st1 = _create_staging_dir(cache_stage)
+    st2 = _create_staging_dir(cache_stage)
+    assert st1 != st2
+    assert not st1.is_symlink()
+    assert (st1.stat().st_mode & 0o777) == 0o700
+    assert (st2.stat().st_mode & 0o777) == 0o700
+
+    # Duplicate filename deduplication and conflict rejection
+    blob = b"dedup-payload-bytes" * 16
+    digest = _sha256(blob)
+    with _deb_mirror_server({"dup.deb": blob}) as base:
+        dup_a = DownloadItem(f"{base}/dup.deb", "dup.deb", len(blob), "SHA256", digest)
+        dup_b = DownloadItem(
+            f"{base}/dup.deb", "dup.deb", len(blob), "sha256", digest.upper()
+        )
+        rep_dedup = fetch_all(
+            [dup_a, dup_b],
+            MyAptConfig(download=DownloadConfig(retries=0)),
+            env=_dl_env(tmp_path / "dedup-ok"),
+        )
+        assert rep_dedup.downloaded_count == 1
+        assert rep_dedup.download_bytes == len(blob)
+
+        conflict_size = DownloadItem(
+            f"{base}/dup.deb", "dup.deb", len(blob) + 1, "SHA256", digest
+        )
+        with pytest.raises(MyAptError) as exc_sz:
+            fetch_all(
+                [dup_a, conflict_size],
+                MyAptConfig(),
+                env=_dl_env(tmp_path / "c1"),
+            )
+        assert exc_sz.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+        conflict_hash = DownloadItem(
+            f"{base}/dup.deb", "dup.deb", len(blob), "SHA256", "f" * 64
+        )
+        with pytest.raises(MyAptError) as exc_h:
+            fetch_all(
+                [dup_a, conflict_hash],
+                MyAptConfig(),
+                env=_dl_env(tmp_path / "c2"),
+            )
+        assert exc_h.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR

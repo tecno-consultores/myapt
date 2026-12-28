@@ -99,25 +99,25 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-001 | MUST | PASS | `src/myapt/cli.py:L596` | `tests/unit/test_cli.unit.py` | Pure stdlib Python 3.11+, zero external deps, English CLI, help `<= 2s` + subprocess E2E |
+| REQ-001 | MUST | PASS | `src/myapt/cli.py:L543` | `tests/unit/test_cli.unit.py` | Pure stdlib Python 3.11+, zero external deps, English CLI, help `<= 2s` + subprocess E2E |
 | REQ-002 | MUST | PASS | `src/myapt/config.py:L382` | `tests/unit/test_config.unit.py` | Config TOML, `O_NOFOLLOW`/`O_NONBLOCK`, root ownership & perm checks, exit `2` |
-| REQ-003 | MUST | PASS | `src/myapt/reporting.py:L326` | `tests/unit/test_errors_reporting.unit.py` | Ultra-compact human default, `--json`/`MYAPT_JSON=1`, `--quiet-ok <= 512B`, bounded `--pretty` + `--max-bytes`, exit codes |
-| REQ-004 | MUST | PASS | `src/myapt/apt_runner.py:L142` | `tests/unit/test_apt_runner.unit.py` | Non-interactive LXC-safe env, `stdin=DEVNULL`, process-group timeout cleanup, `shell=False` |
-| REQ-005 | MUST | PASS | `src/myapt/safety.py:L85` | `tests/unit/test_safety_locks.unit.py` | Strict Debian package specifier regex (anti flag-injection) |
-| REQ-006 | MUST | PASS | `src/myapt/downloader.py:L368` | `tests/unit/test_downloader.unit.py` | Parallel stdlib downloader (`--print-uris`, live per-host caps, `Retry-After`, idle vs total deadline, `apt-native` fallback) |
+| REQ-003 | MUST | PASS | `src/myapt/reporting.py:L335` | `tests/unit/test_errors_reporting.unit.py` | Ultra-compact human default, `--json`/`MYAPT_JSON=1`, `--quiet-ok <= 512B`, bounded `--pretty` + `--max-bytes`, exit codes |
+| REQ-004 | MUST | PASS | `src/myapt/apt_runner.py:L131` | `tests/unit/test_apt_runner.unit.py` | Non-interactive LXC-safe env, `stdin=DEVNULL`, process-group timeout cleanup, `shell=False` |
+| REQ-005 | MUST | PASS | `src/myapt/safety.py:L84` | `tests/unit/test_safety_locks.unit.py` | Strict Debian package specifier regex (anti flag-injection) |
+| REQ-006 | MUST | PASS | `src/myapt/downloader.py:L418` | `tests/unit/test_downloader.unit.py` | Parallel stdlib downloader (`--print-uris`, live per-host caps, `Retry-After`, idle vs total deadline, `apt-native` fallback) |
 | REQ-007 | SHOULD | PASS | `src/myapt/_range_fetch.py:L176` | `tests/integration/test_real_world_e2e.int.py` | Pure stdlib HTTP `Range` chunking `>= 2 MiB` with strict `Content-Range`, per-chunk caps & fallback |
-| REQ-008 | MUST | PASS | `src/myapt/downloader.py:L261` | `tests/unit/test_downloader.unit.py` | Same-FS staging `.myapt-staging-<pid>` (`0700`->`0644`), size cap + SHA-256/512, atomic move |
-| REQ-009 | MUST | PASS | `src/myapt/_net_policy.py:L250` | `tests/unit/test_net_guard.unit.py` | Anti-SSRF + DNS IP pinning + TLS SNI (metadata/NAT64/6to4/Teredo/SIIT/reserved IPv6 blocked; strict proxy `no_proxy` & redirect auth strip) |
-| REQ-010 | MUST | PASS | `src/myapt/repos.py:L307` | `tests/unit/test_repos.unit.py` | Native `ppa add` + Release probe + `UBUNTU_CODENAME`/Debian order + `zstd` + strict RFC 4880 OpenPGP v4 |
-| REQ-011 | MUST | PASS | `src/myapt/openpgp.py:L283` | `tests/unit/test_openpgp.unit.py` | Fail-closed OpenPGP v4 single-block/single-key/RFC 4880 headers + DEB822/suite anti-traversal (`0` files written on failure) |
-| REQ-012 | MUST | PASS | `src/myapt/repos.py:L410` | `tests/integration/test_real_world_e2e.int.py` | Custom signed DEB822 `repo add/remove` (`myapt-` scoped, `0755` keyrings dir, lossless binary rollback, real GPG E2E) |
-| REQ-013 | MUST | PASS | `src/myapt/planner.py:L416` | `tests/unit/test_planner.unit.py` | Read-only `plan` simulation + `--security-only` isolated re-sim & `--print-uris` byte enrichment (`0` writes, bounded JSON) |
-| REQ-014 | MUST | PASS | `src/myapt/ops.py:L274` | `tests/integration/test_real_world_e2e.int.py` | Lifecycle ops (`update`, `install --update --clean`, `upgrade`, `remove`, `autoremove`, `clean`, `fix` with non-interactive `dpkg` replay) |
+| REQ-008 | MUST | PASS | `src/myapt/downloader.py:L290` | `tests/unit/test_downloader.unit.py` | Same-FS staging `.myapt-staging-<pid>-*` (`0700`->`0644`), size cap + SHA-256/512, atomic move |
+| REQ-009 | MUST | PASS | `src/myapt/_net_policy.py:L265` | `tests/unit/test_net_guard.unit.py` | Anti-SSRF + DNS IP pinning + TLS SNI (metadata/NAT64/6to4/Teredo/SIIT/reserved IPv6/non-canonical IPv4 blocked; strict proxy `no_proxy` & redirect auth strip) |
+| REQ-010 | MUST | PASS | `src/myapt/repos.py:L326` | `tests/unit/test_repos.unit.py` | Native `ppa add` + Release probe + `UBUNTU_CODENAME`/Debian order + `zstd` + strict RFC 4880 OpenPGP v4 |
+| REQ-011 | MUST | PASS | `src/myapt/openpgp.py:L289` | `tests/unit/test_openpgp.unit.py` | Fail-closed OpenPGP v4 single-block/single-key/RFC 4880 headers + DEB822/suite anti-traversal (`0` files written on failure) |
+| REQ-012 | MUST | PASS | `src/myapt/repos.py:L429` | `tests/integration/test_real_world_e2e.int.py` | Custom signed DEB822 `repo add/remove` (`myapt-` scoped, `0755` keyrings dir, lossless binary rollback, real GPG E2E) |
+| REQ-013 | MUST | PASS | `src/myapt/planner.py:L424` | `tests/unit/test_planner.unit.py` | Read-only `plan` simulation + `--security-only` isolated re-sim & `--print-uris` byte enrichment (`0` writes, bounded JSON) |
+| REQ-014 | MUST | PASS | `src/myapt/ops.py:L310` | `tests/integration/test_real_world_e2e.int.py` | Lifecycle ops (`update`, `install --update --clean`, `upgrade`, `remove`, `autoremove`, `clean`, `fix` with non-interactive `dpkg` replay) |
 | REQ-015 | MUST | PASS | `src/myapt/views.py:L143` | `tests/unit/test_views.unit.py` | Read-only views (`context <= 4KB`, `capabilities`, `doctor`, `search` Multi-Arch, `policy --limit`, `list` REQ-004 flags) |
-| REQ-016 | MUST | PASS | `src/myapt/safety.py:L188` | `tests/unit/test_safety_locks.unit.py` | `MYAPT_READ_ONLY=1` & `[safety].read_only` (`exit 6`, incl. `init --force`) & non-root fail-fast (`exit 6`) |
-| REQ-017 | MUST | PASS | `src/myapt/safety.py:L261` | `tests/unit/test_safety_locks.unit.py` | Unexpected removals (`install`/`upgrade`/`fix`), protected packages (`g++`/`memtest86+` safe) & non-TTY `--yes` guards |
-| REQ-018 | MUST | PASS | `src/myapt/safety.py:L102` | `tests/unit/test_safety_locks.unit.py` | HostGrid enrollment detection via `os.stat()` (real `chmod 000` fail-closed on Python 3.12+) & `OPS-DEPLOY-GATE-01` (`upgrade`/`remove`/`autoremove`/`fix`) |
-| REQ-019 | MUST | PASS | `src/myapt/locks.py:L69` | `tests/integration/test_real_world_e2e.int.py` | Read-only `/proc/locks` diagnostics verified with real `fcntl.lockf` child lock + live `apt-get` lock failure |
+| REQ-016 | MUST | PASS | `src/myapt/safety.py:L192` | `tests/unit/test_safety_locks.unit.py` | `MYAPT_READ_ONLY=1` & `[safety].read_only` (`exit 6`, incl. `init --force`) & non-root fail-fast (`exit 6`) |
+| REQ-017 | MUST | PASS | `src/myapt/safety.py:L269` | `tests/unit/test_safety_locks.unit.py` | Unexpected removals (`install`/`upgrade`/`fix`), protected packages (`g++`/`memtest86+`/Multi-Arch safe) & non-TTY `--yes` guards |
+| REQ-018 | MUST | PASS | `src/myapt/safety.py:L101` | `tests/unit/test_safety_locks.unit.py` | HostGrid enrollment detection via `os.stat()` (real `chmod 000` fail-closed on Python 3.12+) & `OPS-DEPLOY-GATE-01` (`upgrade`/`remove`/`autoremove`/`fix`) |
+| REQ-019 | MUST | PASS | `src/myapt/locks.py:L95` | `tests/integration/test_real_world_e2e.int.py` | Read-only `/proc/locks` diagnostics (incl. archives lock) verified with real `fcntl.lockf` child lock + live `apt-get` lock failure |
 | REQ-020 | SHOULD | PASS | `src/myapt/agent_init.py:L154` | `tests/unit/test_agent_init.unit.py` | `agent-init` (`agents-md`/`claude`/`cursor`), `--check`, `--write` (`<= 2048 B`, mode-preserving) |
 | REQ-021 | MUST | PASS | `debian/control:L18` | `tests/integration/test_real_world_e2e.int.py` | `.deb`-only Launchpad PPA `Architecture: all` (`G5` + `python3-wheel`), `${DPKG_ROOT}` `postinst`/`postrm`, real `dpkg --root` install+purge |
-| REQ-022 | MUST | PASS | `src/myapt/apt_runner.py:L201` | `tests/unit/test_apt_runner.unit.py` | Credential/header/query redaction + own-log-only `0640` rotation (`<= 50` files, `<= 5 MiB`) |
+| REQ-022 | MUST | PASS | `src/myapt/apt_runner.py:L244` | `tests/unit/test_apt_runner.unit.py` | Credential/header/query redaction + own-log-only `O_NOFOLLOW`/`O_EXCL` `0640` rotation (`<= 50` files, `<= 5 MiB`) |

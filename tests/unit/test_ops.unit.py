@@ -700,3 +700,180 @@ def test_req014_ops_plain_variants_and_failed_update_check(tmp_path: Path) -> No
     upd_res = op_update(cfg, env=no_cache_env)
     assert upd_res["upgradable"] == 0
     assert upd_res["security_upgradable"] == 0
+
+
+def test_req014_download_only_native_includes_log_path_and_duration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-014: apt-native --download-only includes native log_path and updated duration_ms."""
+    from myapt.models import AptRunOutcome
+
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+    native_calls: list[tuple[str, ...]] = []
+    native_env = _make_ops_env(
+        tmp_path / "native-dl-meta",
+        native_calls,
+        {
+            "-s install": "Inst curl (8.5 Ubuntu:24.04/noble [amd64])\n",
+            "--print-uris": "'http://127.0.0.1/curl.deb' curl.deb 16 MD5SUM:deadbeef\n",
+        },
+    )
+    res = op_install(InstallRequest(("curl",), download_only=True), cfg, env=native_env)
+    assert res["download_only"] is True
+    assert res["download_engine"] == "apt-native"
+    assert res["log_path"] != ""
+    assert Path(res["log_path"]).is_file()
+    assert isinstance(res["duration_ms"], int)
+    assert res["duration_ms"] >= 0
+
+    fake_native_log = str(tmp_path / "native-dl.log")
+    monkeypatch.setattr(
+        "myapt.ops._execute_native_download_only",
+        lambda *_a: AptRunOutcome(0, "", "", fake_native_log, 77),
+    )
+    res2 = op_install(
+        InstallRequest(("curl",), download_only=True), cfg, env=native_env
+    )
+    assert res2["log_path"] == fake_native_log
+    assert res2["duration_ms"] >= 77
+
+
+def test_req013_req014_dry_run_enriches_download_bytes(tmp_path: Path) -> None:
+    """REQ-013 / REQ-014: install and upgrade --dry-run enrich download_bytes via --print-uris."""
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+    dry_log_dir = tmp_path / "dry-logs"
+    base_env = _make_ops_env(
+        tmp_path / "dry-enrich",
+        [],
+        {
+            "-s install": "Inst curl (8.5 Ubuntu:24.04/noble [amd64])\n",
+            "-s upgrade": (
+                "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+            ),
+            "--print-uris": (
+                "'https://deb.debian.org/pool/curl.deb' curl.deb 245000 SHA256:abcd\n"
+            ),
+        },
+    )
+    env = OpsEnv(
+        runner_env=RunnerEnv(
+            runner=base_env.runner_env.runner,
+            which=lambda _c: None,
+            reboot_required_path=tmp_path / "no-reboot",
+            log_dir_override=dry_log_dir,
+        ),
+        download_env=base_env.download_env,
+    )
+    dry_inst = op_install(InstallRequest(("curl",), dry_run=True), cfg, env=env)
+    assert dry_inst["dry_run"] is True
+    assert dry_inst["download_bytes"] == 245000
+    assert not dry_log_dir.exists()
+
+    dry_upg = op_upgrade(UpgradeRequest(dry_run=True), cfg, env=env)
+    assert dry_upg["dry_run"] is True
+    assert dry_upg["download_bytes"] == 245000
+    assert not dry_log_dir.exists()
+
+    sec_env = _make_ops_env(
+        tmp_path / "dry-sec-enrich",
+        [],
+        {
+            "-s upgrade": (
+                "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+            ),
+            "-s install --only-upgrade": (
+                "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+            ),
+            "--print-uris": (
+                "'https://security.ubuntu.com/openssl.deb' openssl.deb 120000 SHA256:ef01\n"
+            ),
+        },
+    )
+    dry_sec = op_upgrade(
+        UpgradeRequest(security_only=True, dry_run=True), cfg, env=sec_env
+    )
+    assert dry_sec["dry_run"] is True
+    assert dry_sec["download_bytes"] == 120000
+
+
+def test_req014_op_fix_dpkg_dep_only_proceeds_but_lock_and_postinst_fail(
+    tmp_path: Path,
+) -> None:
+    """REQ-014: op_fix proceeds past dependency-only dpkg failure, fails fast on lock/postinst."""
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+
+    dep_calls: list[tuple[str, ...]] = []
+    dep_stderr = (
+        "dpkg: dependency problems prevent configuration of pkg-a:\n"
+        " pkg-a depends on pkg-b; however:\n"
+        "  Package pkg-b is not installed.\n\n"
+        "dpkg: error processing package pkg-a (--configure):\n"
+        " dependency problems - leaving unconfigured\n"
+    )
+
+    def _dep_only_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        dep_calls.append(spec.args)
+        if spec.args[0] == "dpkg":
+            return subprocess.CompletedProcess(list(spec.args), 1, "", dep_stderr)
+        return subprocess.CompletedProcess(list(spec.args), 0, "", "")
+
+    dep_env = OpsEnv(
+        runner_env=RunnerEnv(
+            runner=_dep_only_runner,
+            which=lambda _c: None,
+            reboot_required_path=tmp_path / "no-reboot",
+            log_dir_override=tmp_path / "dep-logs",
+        )
+    )
+    fixed = op_fix(cfg, env=dep_env)
+    assert fixed["fixed"] is True
+    assert len(dep_calls) == 3
+    assert dep_calls[0][0] == "dpkg"
+    assert dep_calls[1][-3:] == ("-s", "-f", "install")
+    assert dep_calls[2][-3:] == ("-y", "-f", "install")
+
+    fatal_cases = (
+        (
+            "postinst",
+            dep_stderr
+            + "dpkg: error processing package pkg-c (--configure):\n"
+            + " installed pkg-c package post-installation script subprocess returned error exit status 1\n",
+        ),
+        (
+            "lock",
+            dep_stderr
+            + "dpkg: error: dpkg frontend lock was locked by another process with pid 777\n",
+        ),
+        (
+            "proc-err",
+            dep_stderr
+            + "dpkg: error processing package pkg-d (--configure):\n"
+            + " corrupt archive metadata\n",
+        ),
+    )
+    for label, err_text in fatal_cases:
+        seen: list[tuple[str, ...]] = []
+
+        def _fail_runner(
+            spec: AptCommandSpec,
+            *,
+            _seen: list[tuple[str, ...]] = seen,
+            _err: str = err_text,
+        ) -> subprocess.CompletedProcess[str]:
+            _seen.append(spec.args)
+            return subprocess.CompletedProcess(list(spec.args), 1, "", _err)
+
+        fail_env = OpsEnv(
+            runner_env=RunnerEnv(
+                runner=_fail_runner,
+                which=lambda _c: None,
+                proc_root=tmp_path / "no-proc",
+                lock_paths=(),
+                log_dir_override=tmp_path / f"fail-{label}",
+            )
+        )
+        with pytest.raises(MyAptError) as exc_fatal:
+            op_fix(cfg, env=fail_env)
+        assert exc_fatal.value.exit_code == ExitCode.GENERIC_ERROR
+        assert len(seen) == 1

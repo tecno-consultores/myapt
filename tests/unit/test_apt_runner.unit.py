@@ -529,3 +529,178 @@ def test_req014_req022_apt_runner_edge_cases(tmp_path: Path) -> None:
     assert detect_services_to_restart(nr_fail) == []
     assert _decode_partial(b"abc") == "abc"
     assert _decode_partial(None) == ""
+
+
+def test_req022_write_rotated_log_symlink_refusal_0640_and_0750_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-022: Log dir created 0750, log file 0640 via O_EXCL|O_NOFOLLOW refusing symlinks."""
+    from datetime import UTC, datetime
+
+    log_dir = tmp_path / "fresh-logs"
+    cfg = LoggingConfig(dir=str(log_dir), max_log_files=5, max_file_bytes=4096)
+
+    old_umask = os.umask(0o077)
+    try:
+        first_path = Path(write_rotated_log("install", "first-entry", cfg))
+    finally:
+        os.umask(old_umask)
+    assert (log_dir.stat().st_mode & 0o777) == 0o750
+    assert (first_path.stat().st_mode & 0o777) == 0o640
+
+    class _FixedDatetime:
+        @staticmethod
+        def now(_tz: object = None) -> datetime:
+            return datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+    monkeypatch.setattr("myapt.apt_runner.datetime", _FixedDatetime)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+    planted = log_dir / f"20260102T030405Z-install-{os.getpid()}-9001.log"
+    planted.symlink_to(victim)
+
+    seqs = iter([9001, 9002])
+    monkeypatch.setattr("myapt.apt_runner._next_log_seq", lambda: next(seqs))
+    created = Path(write_rotated_log("install", "safe-log", cfg))
+    assert victim.read_text(encoding="utf-8") == "untouched"
+    assert planted.is_symlink()
+    assert created.name == f"20260102T030405Z-install-{os.getpid()}-9002.log"
+    assert (created.stat().st_mode & 0o777) == 0o640
+
+    monkeypatch.setattr("myapt.apt_runner._next_log_seq", lambda: 9001)
+    assert write_rotated_log("install", "blocked-all", cfg) == ""
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+
+def test_req022_prune_old_logs_ignores_symlinks(tmp_path: Path) -> None:
+    """REQ-022: _prune_old_logs skips symlinks and prunes oldest regular logs."""
+    from myapt.apt_runner import _prune_old_logs
+
+    log_dir = tmp_path / "prune-dir"
+    log_dir.mkdir()
+    outside = tmp_path / "outside.log"
+    outside.write_text("keep-me", encoding="utf-8")
+    sym_log = log_dir / "20200101T000000Z-install-1-1.log"
+    sym_log.symlink_to(outside)
+
+    real_logs = [
+        log_dir / f"2026010{idx}T000000Z-install-1-{idx}.log" for idx in (1, 2, 3)
+    ]
+    for idx, path in enumerate(real_logs):
+        path.write_text(f"log-{idx}\n", encoding="utf-8")
+        os.utime(path, (1000 + idx, 1000 + idx))
+
+    _prune_old_logs(log_dir, max_files=2)
+    assert sym_log.is_symlink()
+    assert outside.read_text(encoding="utf-8") == "keep-me"
+    assert not real_logs[0].exists()
+    assert real_logs[1].exists()
+    assert real_logs[2].exists()
+
+
+def test_req022_prune_old_logs_survives_stat_and_prune_races(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-022: _prune_old_logs survives stat races and write_rotated_log keeps path."""
+    from myapt.apt_runner import _prune_old_logs
+
+    log_dir = tmp_path / "race-dir"
+    log_dir.mkdir()
+    log_a = log_dir / "20260101T000000Z-install-1-1.log"
+    log_b = log_dir / "20260102T000000Z-install-1-2.log"
+    raced = log_dir / "20260104T000000Z-install-1-4.log"
+    log_a.write_text("log-1\n", encoding="utf-8")
+    log_b.write_text("log-2\n", encoding="utf-8")
+    raced.write_text("log-3\n", encoding="utf-8")
+    os.utime(log_a, (1001, 1001))
+    os.utime(log_b, (1002, 1002))
+    os.utime(raced, (1003, 1003))
+
+    real_stat = Path.stat
+    stat_hits = {"n": 0}
+
+    def _flaky_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == log_a:
+            stat_hits["n"] += 1
+            raise FileNotFoundError(str(self))
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", _flaky_stat)
+    _prune_old_logs(log_dir, max_files=1)
+    assert stat_hits["n"] >= 1
+    assert not log_b.exists()
+    assert raced.exists()
+
+    def _raise_prune(*_a: object) -> None:
+        raise OSError("prune race")
+
+    monkeypatch.setattr("myapt.apt_runner._prune_old_logs", _raise_prune)
+    written = write_rotated_log(
+        "update",
+        "ok",
+        LoggingConfig(dir=str(log_dir), max_log_files=1),
+    )
+    assert written != ""
+    assert Path(written).is_file()
+
+
+def test_req014_extract_diagnostics_truncates_hints_to_two() -> None:
+    """REQ-014: Hint extraction caps total hints to at most 2 even when all rules match."""
+    stderr = (
+        "dpkg: error processing package nginx (--configure)\n"
+        "E: No space left on device\n"
+        "W: NO_PUBKEY 12345678\n"
+    )
+    _, hints, _ = extract_diagnostics(
+        "", stderr, max_bytes=4096, log_path="/var/log/myapt/run.log"
+    )
+    assert len(hints) == 2
+    assert any("myapt fix" in h for h in hints)
+    assert any("myapt clean" in h for h in hints)
+
+
+def _is_pid_dead_or_zombie(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    try:
+        status_text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    return "State:\tZ" in status_text
+
+
+def test_req004_real_pgroup_sigkill_escalation_cleans_grandchild(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-004: Real subprocess timeout escalates SIGTERM->SIGKILL and kills spawned grandchild."""
+    monkeypatch.setattr("myapt.apt_runner._TERM_GRACE_TIMEOUT_SEC", 0.2)
+    gc_pid_file = tmp_path / "grandchild.pid"
+    gc_code = (
+        "import signal, threading; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "threading.Event().wait(30)"
+    )
+    pid_path_str = str(gc_pid_file)
+    parent_code = (
+        "import pathlib, signal, subprocess, sys, threading; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"gc = subprocess.Popen([sys.executable, '-c', {gc_code!r}]); "
+        f"pathlib.Path({pid_path_str!r}).write_text(str(gc.pid), encoding='utf-8'); "
+        "print('ready', flush=True); "
+        "threading.Event().wait(30)"
+    )
+    spec = AptCommandSpec(
+        args=(sys.executable, "-c", parent_code),
+        timeout_sec=1,
+        env=build_noninteractive_env(),
+    )
+    with pytest.raises(subprocess.TimeoutExpired) as exc_to:
+        default_subprocess_runner(spec)
+    assert "ready" in str(exc_to.value.output or "")
+    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+    assert _is_pid_dead_or_zombie(gc_pid) is True

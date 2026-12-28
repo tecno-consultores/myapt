@@ -12,7 +12,11 @@ from unittest.mock import patch
 import pytest
 
 from myapt.errors import ExitCode, MyAptError
-from myapt.locks import build_lock_timeout_error, inspect_active_locks
+from myapt.locks import (
+    DEFAULT_LOCK_PATHS,
+    build_lock_timeout_error,
+    inspect_active_locks,
+)
 from myapt.models import (
     HostGridConfig,
     LockInfo,
@@ -353,3 +357,153 @@ def test_req019_read_only_proc_lock_inspection(tmp_path: Path) -> None:
     # Missing comm falls back to None
     (proc_root / "4242" / "comm").unlink()
     assert inspect_active_locks([lock_file], proc_root=proc_root)[0].process is None
+    assert DEFAULT_LOCK_PATHS == (
+        Path("/var/lib/dpkg/lock-frontend"),
+        Path("/var/lib/dpkg/lock"),
+        Path("/var/lib/apt/lists/lock"),
+        Path("/var/cache/apt/archives/lock"),
+    )
+
+
+def test_req017_protected_packages_multiarch_matching() -> None:
+    """REQ-017: Protected package matching catches Multi-Arch names like libc6:amd64."""
+    cfg = MyAptConfig()
+    plan = PlanResult(
+        operation="remove",
+        to_remove=("libc6:amd64", "libc6:i386", "curl"),
+    )
+    with pytest.raises(MyAptError) as exc_ma:
+        enforce_plan_guards(plan, cfg, SafetyContext(command="remove"))
+    assert exc_ma.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_ma.value.data["guardrail"] == "protected_packages"
+    assert exc_ma.value.data["protected_packages"] == ["libc6:amd64", "libc6:i386"]
+
+    arch_cfg = MyAptConfig(safety=SafetyConfig(protected_packages=("libfoo:i386",)))
+    enforce_plan_guards(
+        PlanResult(operation="remove", to_remove=("libfoo:amd64",)),
+        arch_cfg,
+        SafetyContext(command="remove"),
+    )
+    with pytest.raises(MyAptError) as exc_exact:
+        enforce_plan_guards(
+            PlanResult(operation="remove", to_remove=("libfoo:i386",)),
+            arch_cfg,
+            SafetyContext(command="remove"),
+        )
+    assert exc_exact.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_exact.value.data["protected_packages"] == ["libfoo:i386"]
+
+
+@pytest.mark.parametrize(
+    "target_path",
+    [
+        "/etc/myapt/config.toml",
+        "//etc/myapt/config.toml",
+        str(Path("/", "tmp", "..", "etc", "myapt", "config.toml")),
+        "/etc",
+        None,
+    ],
+)
+def test_req016_init_etc_paths_require_root(target_path: str | None) -> None:
+    """REQ-016: Non-root init targeting /etc via canonical or traversal paths exits 6."""
+    cfg = MyAptConfig()
+    with pytest.raises(MyAptError) as exc_info:
+        enforce_pre_mutation_guards(
+            cfg,
+            SafetyContext(command="init", euid=1000, target_path=target_path),
+            {},
+        )
+    assert exc_info.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_info.value.data["guardrail"] == "root_required"
+
+
+def test_req016_init_target_path_symlink_cwd_and_safe_user_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-016: init catches symlinks/relative paths into /etc while allowing user paths."""
+    cfg = MyAptConfig()
+
+    # Symlink into /etc requires root
+    etc_link = tmp_path / "etc-link"
+    etc_link.symlink_to("/etc")
+    with pytest.raises(MyAptError) as exc_sym:
+        enforce_pre_mutation_guards(
+            cfg,
+            SafetyContext(
+                command="init",
+                euid=1000,
+                target_path=str(etc_link / "myapt" / "config.toml"),
+            ),
+            {},
+        )
+    assert exc_sym.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_sym.value.data["guardrail"] == "root_required"
+
+    # Relative path and literal tilde path when cwd=/etc require root (no expanduser)
+    monkeypatch.chdir("/etc")
+    with pytest.raises(MyAptError) as exc_rel:
+        enforce_pre_mutation_guards(
+            cfg,
+            SafetyContext(command="init", euid=1000, target_path="myapt/config.toml"),
+            {},
+        )
+    assert exc_rel.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_rel.value.data["guardrail"] == "root_required"
+
+    with pytest.raises(MyAptError) as exc_tilde:
+        enforce_pre_mutation_guards(
+            cfg,
+            SafetyContext(command="init", euid=1000, target_path="~/config.toml"),
+            {},
+        )
+    assert exc_tilde.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_tilde.value.data["guardrail"] == "root_required"
+
+    # Normalized /etc path still requires root even when realpath points outside /etc
+    monkeypatch.setattr(
+        "os.path.realpath", lambda _p: str(tmp_path / "outside-etc.toml")
+    )
+    with pytest.raises(MyAptError) as exc_norm:
+        enforce_pre_mutation_guards(
+            cfg,
+            SafetyContext(
+                command="init", euid=1000, target_path="/etc/myapt/config.toml"
+            ),
+            {},
+        )
+    assert exc_norm.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    monkeypatch.undo()
+
+    # Non-init command still requires root even with user target_path
+    with pytest.raises(MyAptError) as exc_non_init:
+        enforce_pre_mutation_guards(
+            cfg,
+            SafetyContext(
+                command="update",
+                euid=1000,
+                target_path=str(tmp_path / "config.toml"),
+            ),
+            {},
+        )
+    assert exc_non_init.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+
+    # Safe user paths outside /etc succeed without root
+    enforce_pre_mutation_guards(
+        cfg,
+        SafetyContext(
+            command="init",
+            euid=1000,
+            target_path=str(tmp_path / "myapt" / "config.toml"),
+        ),
+        {},
+    )
+    enforce_pre_mutation_guards(
+        cfg,
+        SafetyContext(
+            command="init",
+            euid=1000,
+            target_path="/etc2/myapt/config.toml",
+        ),
+        {},
+    )

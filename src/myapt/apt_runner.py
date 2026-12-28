@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -46,6 +47,7 @@ _LOG_COUNTER = 0
 _LOG_COUNTER_LOCK = threading.Lock()
 _TERM_GRACE_TIMEOUT_SEC = 2
 _KILL_DRAIN_TIMEOUT_SEC = 5
+_MAX_LOG_OPEN_ATTEMPTS = 16
 
 
 def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
@@ -177,18 +179,32 @@ def _truncate_log_bytes(text: str, max_bytes: int) -> bytes:
     return raw[:half] + marker + raw[len(raw) - (budget - half) :]
 
 
+def _is_own_regular_log(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    return bool(_OWN_LOG_NAME_RE.fullmatch(path.name))
+
+
+def _safe_log_mtime_entry(path: Path) -> tuple[int, str, Path] | None:
+    if not _is_own_regular_log(path):
+        return None
+    try:
+        return path.stat().st_mtime_ns, path.name, path
+    except OSError:
+        return None
+
+
 def _prune_old_logs(log_dir: Path, max_files: int) -> None:
-    logs = sorted(
-        (
-            p
-            for p in log_dir.iterdir()
-            if p.is_file() and _OWN_LOG_NAME_RE.fullmatch(p.name)
-        ),
-        key=lambda p: (p.stat().st_mtime_ns, p.name),
-    )
-    excess = len(logs) - max_files
-    for old_path in logs[: max(0, excess)]:
-        old_path.unlink(missing_ok=True)
+    entries = [
+        entry
+        for p in log_dir.iterdir()
+        if (entry := _safe_log_mtime_entry(p)) is not None
+    ]
+    entries.sort(key=lambda item: (item[0], item[1]))
+    excess = len(entries) - max_files
+    for _, _, old_path in entries[: max(0, excess)]:
+        with contextlib.suppress(OSError):
+            old_path.unlink(missing_ok=True)
 
 
 def _next_log_seq() -> int:
@@ -196,6 +212,33 @@ def _next_log_seq() -> int:
     with _LOG_COUNTER_LOCK:
         _LOG_COUNTER += 1
         return _LOG_COUNTER
+
+
+_LOG_DIR_MODE = 0o750
+
+
+def _ensure_log_dir_0750(log_dir: Path) -> None:
+    existed = log_dir.exists()
+    log_dir.mkdir(mode=_LOG_DIR_MODE, parents=True, exist_ok=True)
+    if not existed:
+        os.chmod(log_dir, _LOG_DIR_MODE)
+
+
+def _open_exclusive_log(
+    log_dir: Path,
+    stamp: str,
+    safe_label: str,
+) -> tuple[int, Path]:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    pid = os.getpid()
+    for _ in range(_MAX_LOG_OPEN_ATTEMPTS):
+        seq = _next_log_seq()
+        candidate = log_dir / f"{stamp}-{safe_label}-{pid}-{seq}.log"
+        try:
+            return os.open(candidate, flags, 0o640), candidate
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"Exhausted exclusive log filenames in {log_dir}")
 
 
 def write_rotated_log(
@@ -206,22 +249,20 @@ def write_rotated_log(
     log_dir_override: Path | None = None,
 ) -> str:
     """Write credential-redacted `0640` log file and enforce count/size rotation."""
-    seq = _next_log_seq()
     log_dir = Path(log_cfg.dir) if log_dir_override is None else log_dir_override
     safe_label = _SAFE_LABEL_RE.sub("-", label.lower()).strip("-") or "run"
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    log_path = log_dir / f"{stamp}-{safe_label}-{os.getpid()}-{seq}.log"
-    redacted = redact_secrets(content)
-    payload = _truncate_log_bytes(redacted, log_cfg.max_file_bytes)
+    payload = _truncate_log_bytes(redact_secrets(content), log_cfg.max_file_bytes)
     try:
-        log_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
-        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+        _ensure_log_dir_0750(log_dir)
+        fd, log_path = _open_exclusive_log(log_dir, stamp, safe_label)
         with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o640)
             handle.write(payload)
-        os.chmod(log_path, 0o640)
-        _prune_old_logs(log_dir, log_cfg.max_log_files)
     except OSError:
         return ""
+    with contextlib.suppress(OSError):
+        _prune_old_logs(log_dir, log_cfg.max_log_files)
     return str(log_path)
 
 
@@ -344,12 +385,17 @@ def _format_log_content(
     )
 
 
+def is_lock_error_output(combined: str) -> bool:
+    """Return True if combined APT/dpkg output indicates a lock acquisition failure."""
+    return bool(_LOCK_ERR_RE.search(combined))
+
+
 def _check_lock_failure(
     combined: str,
     config: MyAptConfig,
     env: RunnerEnv,
 ) -> None:
-    if not _LOCK_ERR_RE.search(combined):
+    if not is_lock_error_output(combined):
         return
     active_locks = inspect_active_locks(env.lock_paths, proc_root=env.proc_root)
     raise build_lock_timeout_error(active_locks, config.defaults.lock_timeout_sec)
