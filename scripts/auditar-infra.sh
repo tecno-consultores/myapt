@@ -297,7 +297,7 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-TRIVY_DOCKER_COMMON=(--rm --restart=no --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --memory=1g --pids-limit=256 --tmpfs '/tmp:size=64M,noexec,nosuid,nodev' -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache -v "${REPO_ROOT}:/app:ro" -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" -w /app)
+TRIVY_DOCKER_COMMON=(--rm --restart=no --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --memory=2g --pids-limit=256 --tmpfs '/tmp:size=512M,noexec,nosuid,nodev' -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache -v "${REPO_ROOT}:/app:ro" -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" -w /app)
 
 # 1. Escaneo de misconfiguraciones IaC 100% offline (--network none, Pass-Quiet / Fail-Verbose)
 if ! IAC_OUT=$(docker run --network none "${TRIVY_DOCKER_COMMON[@]}" "${TRIVY_IMAGE}" config . --quiet "${TRIVY_CONFIG_ARGS[@]}" --severity HIGH,CRITICAL --exit-code 1 2>&1); then
