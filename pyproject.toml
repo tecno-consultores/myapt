@@ -103,11 +103,15 @@ only_mutate = [
     "src/myapt/locks.py",
     "src/myapt/safety.py",
     "src/myapt/openpgp.py",
+    "src/myapt/_net_policy.py",
     "src/myapt/net_guard.py",
     "src/myapt/_apt_conf.py",
+    "src/myapt/_deb822_io.py",
+    "src/myapt/_range_fetch.py",
     "src/myapt/downloader.py",
     "src/myapt/planner.py",
     "src/myapt/config.py",
+    "src/myapt/reporting.py",
 ]
 also_copy = [
     "pyproject.toml",

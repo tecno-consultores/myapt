@@ -513,9 +513,12 @@ def _load_runtime_config(
     ns: argparse.Namespace,
     env: Mapping[str, str],
 ) -> MyAptConfig:
-    if _canonical_command(ns) == "init":
-        return default_config()
     cfg_arg: str | None = getattr(ns, "config_path", None)
+    if _canonical_command(ns) == "init":
+        try:
+            return load_config(cfg_arg, env=env)
+        except MyAptError:
+            return default_config()
     return load_config(cfg_arg, env=env)
 
 

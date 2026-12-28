@@ -5,6 +5,11 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 ## [Unreleased]
 
 ### Security
+- **Convergence Round 1 Critical & High Security Hardening:**
+  - Fixed Python 3.12+ fail-open `is_hostgrid_enrolled()` (`safety.py`) by replacing `Path.exists()` with `os.stat()` (verified via real `chmod 0o000` directory test).
+  - Enforced `[safety].read_only = true` on `myapt init` / `myapt init --force` (`cli.py`, `REQ-016`) by loading valid existing config before defaulting.
+  - Blocked reserved IPv6, RFC 2765 SIIT (`::ffff:0:0:0/96`), and deprecated IPv4-compatible (`::/96`) SSRF bypasses (`_net_policy.py`), enforced `_StrictProxyHandler` (ignoring env `no_proxy` bypass and keeping `Proxy-Authorization` unredirected), stripped cross-origin `Authorization` on redirects, and added multi-IP fallback preserving original NAT64 dial addresses (`net_guard.py`).
+  - Hardened RFC 4880 OpenPGP armor validation (`openpgp.py`: mandatory blank separator, strict `Key: Value` headers, zero leading garbage or embedded blank lines), rejected `..` path traversal in `SUITE_RE` (`repos.py`), enforced `0755` keyrings dir creation + lossless binary rollback (`_deb822_io.py`), and hardened `debian/postinst`/`postrm` with `${DPKG_ROOT:-}`, symlink refusal (`! -L`), `dpkg-statoverride`, and `debian/rules` `execute_after_dh_fixperms` (`0750`).
 - **DEB822 & URL Anti-Injection (`H-01`, `E-23`):** Reject whitespace, `\r`, `\n`, control characters, and embedded `user:pass@` credentials in raw URLs and DEB822 fields (`net_guard.py`, `_deb822_io.py`, `repos.py`).
 - **Strict Single-Block / Single-Key OpenPGP v4 Verification (`H-02`):** Reject multi-block ASCII armor, trailing text after `END`, and keyblocks containing more than one primary Public-Key packet (`Tag 6`), persisting only canonical armor (`openpgp.py`, `_deb822_io.py`).
 - **HostGrid Day-2 & Plan Guardrails on `fix` (`H-03`):** Added `fix` to `HOSTGRID_DAY2_BLOCKED`, simulated `apt-get -s -f install` prior to execution with `enforce_plan_guards`, exposed `--allow-removals`/`--allow-protected`/`--allow-managed-host`, and made `is_hostgrid_enrolled` fail-closed on `PermissionError` (`safety.py`, `ops.py`, `_cli_parser.py`).

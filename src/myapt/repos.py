@@ -35,7 +35,9 @@ from myapt.openpgp import (
 
 PPA_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*/[a-z0-9][a-z0-9+.-]*\Z")
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
-SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,62}\Z")
+SUITE_RE = re.compile(
+    r"^(?=.{1,63}\Z)(?!.*\.\.)[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*\Z"
+)
 COMPONENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
 ARCH_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
 _PRE_ZSTD_SUITES: frozenset[str] = frozenset({"trusty", "xenial", "bionic", "focal"})
@@ -103,12 +105,12 @@ def _http_opts(env: RepoEnv, *, retries: int = 3) -> HttpRequestOptions:
 def _detect_ubuntu_based_suite(
     fields: dict[str, str],
 ) -> tuple[list[str], str] | None:
-    distro = fields.get("ID", "unknown")
-    codename = fields.get("VERSION_CODENAME", "unknown")
+    distro = fields.get("ID", "")
+    codename = fields.get("VERSION_CODENAME", "")
     if distro == "ubuntu" and SUITE_RE.fullmatch(codename):
         return [codename], "ubuntu_autodetect"
     ub_code = fields.get("UBUNTU_CODENAME", "")
-    if ub_code and SUITE_RE.fullmatch(ub_code):
+    if SUITE_RE.fullmatch(ub_code):
         return [ub_code], "ubuntu_derivative_autodetect"
     return None
 

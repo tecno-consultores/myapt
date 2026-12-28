@@ -131,19 +131,6 @@ def test_req011_fail_closed_on_crc_fingerprint_armor_and_version_errors() -> Non
     assert exc_fpr.value.data["actual_fingerprint"] == _expected_v4_fpr(body)
     assert exc_fpr.value.hints
 
-    # Armor without blank header separator still decodes
-    no_hdr_armor = (
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
-        f"{base64.b64encode(valid_raw).decode('ascii')}\n"
-        f"={base64.b64encode(compute_crc24(valid_raw).to_bytes(3, 'big')).decode('ascii')}\n"
-        "-----END PGP PUBLIC KEY BLOCK-----\n"
-    )
-    assert extract_v4_fingerprint(no_hdr_armor) == _expected_v4_fpr(body)
-
-    # Stray END marker before BEGIN marker still extracts real block
-    prefixed = "-----END PGP PUBLIC KEY BLOCK-----\n" + valid_armored
-    assert extract_v4_fingerprint(prefixed) == _expected_v4_fpr(body)
-
     # Corrupted CRC-24
     bad_crc = _armor_packets(valid_raw, crc_override=b"\x00\x00\x00")
     with pytest.raises(MyAptError) as exc_crc:
@@ -244,7 +231,88 @@ def test_req011_fail_closed_on_crc_fingerprint_armor_and_version_errors() -> Non
 
     from myapt.openpgp import extract_canonical_armor
 
-    canon = extract_canonical_armor(prefixed)
+    canon = extract_canonical_armor("\n\n" + valid_armored + "\n\n")
     assert canon.startswith("-----BEGIN PGP PUBLIC KEY BLOCK-----\n")
+    assert "\n\n" in canon
     assert canon.endswith("-----END PGP PUBLIC KEY BLOCK-----\n")
     assert canon.count("-----END PGP PUBLIC KEY BLOCK-----") == 1
+    assert extract_v4_fingerprint(canon) == _expected_v4_fpr(body)
+
+
+def test_req011_strict_rfc4880_armor_headers_and_blank_lines() -> None:
+    """REQ-010 / REQ-011: Enforce RFC 4880 blank separator, Key: Value headers, and no garbage."""
+    from myapt.openpgp import extract_canonical_armor
+
+    body = _sample_v4_body(32, seed=0x56)
+    valid_raw = _encode_new_packet(6, body)
+    valid_armored = _armor_packets(valid_raw)
+    b64_full = base64.b64encode(valid_raw).decode("ascii")
+    crc_raw = compute_crc24(valid_raw).to_bytes(3, "big")
+    crc_line = "=" + base64.b64encode(crc_raw).decode("ascii")
+
+    # Missing blank line after BEGIN MUST be rejected by both decode and canonicalize
+    no_blank_armor = (
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+        f"{b64_full}\n{crc_line}\n"
+        "-----END PGP PUBLIC KEY BLOCK-----\n"
+    )
+    for fn in (extract_v4_fingerprint, extract_canonical_armor):
+        with pytest.raises(MyAptError) as exc_noblank:
+            fn(no_blank_armor)
+        assert exc_noblank.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "missing blank line separator" in exc_noblank.value.message
+
+    # Leading non-blank garbage (including stray END marker) before BEGIN MUST be rejected
+    for bad_prefix in (
+        "-----END PGP PUBLIC KEY BLOCK-----\n" + valid_armored,
+        "leading-garbage\n" + valid_armored,
+    ):
+        with pytest.raises(MyAptError) as exc_pref:
+            extract_v4_fingerprint(bad_prefix)
+        assert exc_pref.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "leading data" in exc_pref.value.message
+
+    # Malformed armor headers MUST be rejected (RFC 4880 Key: Value)
+    bad_headers = (
+        "NOT A HEADER",
+        "Comment:no-space",
+        "Bad Header: val",
+        "Comment: ",
+    )
+    for bad_header in bad_headers:
+        bad_hdr_armor = (
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+            f"{bad_header}\n\n"
+            f"{b64_full}\n{crc_line}\n"
+            "-----END PGP PUBLIC KEY BLOCK-----\n"
+        )
+        with pytest.raises(MyAptError) as exc_hdr:
+            decode_ascii_armor(bad_hdr_armor)
+        assert exc_hdr.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "armor header" in exc_hdr.value.message
+
+    # Embedded blank lines inside Base64 payload or before END MUST be rejected
+    for bad_body in (
+        f"{b64_full[:12]}\n\n{b64_full[12:]}\n{crc_line}\n",
+        f"{b64_full}\n\n{crc_line}\n",
+        f"{b64_full}\n{crc_line}\n\n",
+    ):
+        bad_blank_armor = (
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n"
+            f"{bad_body}"
+            "-----END PGP PUBLIC KEY BLOCK-----\n"
+        )
+        with pytest.raises(MyAptError) as exc_eb:
+            decode_ascii_armor(bad_blank_armor)
+        assert exc_eb.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "unexpected blank line" in exc_eb.value.message
+
+    # Valid headerless RFC 4880 armor (BEGIN + blank line) and CRLF endings decode cleanly
+    headerless_crlf = (
+        "\r\n-----BEGIN PGP PUBLIC KEY BLOCK-----\r\n"
+        "\r\n"
+        f"{b64_full}\r\n"
+        f"{crc_line}\r\n"
+        "-----END PGP PUBLIC KEY BLOCK-----\r\n\r\n"
+    )
+    assert extract_v4_fingerprint(headerless_crlf) == _expected_v4_fpr(body)

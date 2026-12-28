@@ -22,6 +22,8 @@ RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
 MAX_BACKOFF_SEC = 10.0
 STREAM_CHUNK_BYTES = 65536
 MAX_FETCH_BYTES = 2 * 1024 * 1024
+_STREAM_TIMEOUT_MULTIPLIER = 20.0
+_MIN_STREAM_TOTAL_TIMEOUT_SEC = 600.0
 _USER_AGENT = f"myapt/{__version__} (Python-stdlib; Ops-11X)"
 
 
@@ -70,9 +72,35 @@ def _make_request(
     )
 
 
-def _check_deadline(deadline: float, timeout_sec: int) -> None:
-    if time.monotonic() > deadline:
+def _remaining_timeout(deadline: float, timeout_sec: int | float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
         raise TimeoutError(f"HTTP request exceeded total timeout of {timeout_sec}s")
+    return remaining
+
+
+def _check_deadline(deadline: float, timeout_sec: int | float) -> None:
+    _remaining_timeout(deadline, timeout_sec)
+
+
+def _extract_response_socket(resp: Any) -> Any:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    return getattr(raw, "_sock", None)
+
+
+def _set_socket_timeout(resp: Any, timeout: float) -> None:
+    sock = _extract_response_socket(resp)
+    settimeout = getattr(sock, "settimeout", None)
+    if callable(settimeout):
+        settimeout(timeout)
+
+
+def _stream_total_timeout(timeout_sec: int) -> float:
+    return max(
+        timeout_sec * _STREAM_TIMEOUT_MULTIPLIER,
+        _MIN_STREAM_TOTAL_TIMEOUT_SEC,
+    )
 
 
 def _read_bounded_bytes(
@@ -83,9 +111,11 @@ def _read_bounded_bytes(
 ) -> bytes:
     chunks: list[bytes] = []
     total = 0
+    read_fn = getattr(resp, "read1", resp.read)
     while True:
-        _check_deadline(deadline, timeout_sec)
-        chunk = resp.read(min(STREAM_CHUNK_BYTES, max_bytes - total + 1))
+        remaining = _remaining_timeout(deadline, timeout_sec)
+        _set_socket_timeout(resp, remaining)
+        chunk = read_fn(min(STREAM_CHUNK_BYTES, max_bytes - total + 1))
         if not chunk:
             return b"".join(chunks)
         total += len(chunk)
@@ -216,7 +246,8 @@ def _open_local_dest(dest: Path) -> Any:
 class _StreamLimits:
     max_bytes: int | None
     deadline: float
-    timeout_sec: int
+    idle_timeout_sec: int
+    total_timeout_sec: float
 
 
 def _stream_response_to_file(
@@ -225,10 +256,12 @@ def _stream_response_to_file(
     limits: _StreamLimits,
 ) -> int:
     total = 0
+    read_fn = getattr(resp, "read1", resp.read)
     with _open_local_dest(dest) as handle:
         while True:
-            _check_deadline(limits.deadline, limits.timeout_sec)
-            chunk = resp.read(STREAM_CHUNK_BYTES)
+            remaining = _remaining_timeout(limits.deadline, limits.total_timeout_sec)
+            _set_socket_timeout(resp, min(float(limits.idle_timeout_sec), remaining))
+            chunk = read_fn(STREAM_CHUNK_BYTES)
             if not chunk:
                 return total
             total += len(chunk)
@@ -245,7 +278,8 @@ def _stream_once(
     dest: Path,
     opts: HttpRequestOptions,
 ) -> tuple[int, int, dict[str, str]]:
-    deadline = time.monotonic() + opts.timeout_sec
+    total_timeout = _stream_total_timeout(opts.timeout_sec)
+    deadline = time.monotonic() + total_timeout
     validate_url(
         req.full_url,
         opts.policy,
@@ -261,7 +295,9 @@ def _stream_once(
     with opener.open(req, timeout=opts.timeout_sec) as resp:  # nosec B310
         status = int(getattr(resp, "status", 200))
         headers = {k.lower(): v for k, v in resp.headers.items()}
-        limits = _StreamLimits(opts.max_bytes, deadline, opts.timeout_sec)
+        limits = _StreamLimits(
+            opts.max_bytes, deadline, opts.timeout_sec, total_timeout
+        )
         written = _stream_response_to_file(resp, dest, limits)
         return status, written, headers
 

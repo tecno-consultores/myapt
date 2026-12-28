@@ -55,13 +55,34 @@ def test_infra_compose_hardening_and_live_offline_isolation() -> None:
 
 
 def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
-    """Makefile qa-integration and qa-scripts-test must fail (never silent SKIP) if suites vanish."""
+    """Makefile qa-integration, qa-scripts-test, and qa-deb enforce fail-closed Rule Zero."""
     mk = Path("Makefile").read_text(encoding="utf-8")
     assert "SKIPPED: no tests/integration" not in mk
     assert "tests/integration/*.int.py suites are required" in mk
     assert "tests/scripts/*.bats suites are required" in mk
+    assert "QA_DEB_IMAGE ?= ubuntu:24.04" not in mk
     assert "qa-deb:" in mk
     assert "qa-lab:" in mk
+
+    qa_deb_section = mk.split("qa-deb:", 1)[1].split("qa-ci:", 1)[0]
+    assert "@sha256:" in qa_deb_section
+    assert "--read-only" in qa_deb_section
+    assert "--network none" in qa_deb_section
+    assert '-u "$(QA_UID):$(QA_GID)"' in qa_deb_section
+    assert "--exclude=.git" in qa_deb_section
+    assert "if command -v lintian" not in qa_deb_section
+    assert "lintian --fail-on error" in qa_deb_section
+    assert "dpkg --root=/tmp/rootfs" in qa_deb_section
+    assert "--force-script-chrootless" in qa_deb_section
+    assert "--purge myapt" in qa_deb_section
+
+    wf = Path(".github/workflows/qa-11x-pr.yml").read_text(encoding="utf-8")
+    assert "concurrency:" in wf
+    assert "qa-deb-packaging:" in wf
+    assert "ubuntu-24.04" in wf
+    assert "lintian --fail-on error" in wf
+    assert "dpkg --purge myapt" in wf
+    assert "qa-trivy-audit:" in wf
 
 
 def test_infra_version_single_source_parity() -> None:
@@ -155,7 +176,19 @@ def test_infra_codeowners_and_debian_packaging_completeness() -> None:
     assert postinst.stat().st_mode & 0o111
     assert postrm.is_file()
     assert postrm.stat().st_mode & 0o111
-    assert "purge)" in postrm.read_text(encoding="utf-8")
+    postinst_txt = postinst.read_text(encoding="utf-8")
+    postrm_txt = postrm.read_text(encoding="utf-8")
+    assert "DPKG_ROOT" in postinst_txt
+    assert "! -L" in postinst_txt
+    assert "dpkg-statoverride" in postinst_txt
+    assert '[ -z "$2" ]' not in postinst_txt
+    assert "DPKG_ROOT" in postrm_txt
+    assert "! -L" in postrm_txt
+    assert "purge)" in postrm_txt
+    assert "python3-wheel" in Path("debian/control").read_text(encoding="utf-8")
+    rules_txt = Path("debian/rules").read_text(encoding="utf-8")
+    assert "execute_after_dh_fixperms:" in rules_txt
+    assert "\tchmod 0750 debian/myapt/var/log/myapt" in rules_txt
     assert (
         Path("config/config.toml").read_text(encoding="utf-8") == render_default_toml()
     )
@@ -163,11 +196,13 @@ def test_infra_codeowners_and_debian_packaging_completeness() -> None:
 
 def test_infra_mutmut_gate_counts_all_unkilled_statuses(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """mutmut_gates.py counts no-tests/suspicious/segfault in denominator and checks exit codes."""
+    """mutmut_gates.py buckets all unrecognized 3.x statuses into unverified and reports stderr."""
     mg = _load_mutmut_gates()
     sample = "\n".join(
         [
+            "Header line without separator",
             "m.a: killed",
             "m.b: killed",
             "m.c: killed",
@@ -177,34 +212,61 @@ def test_infra_mutmut_gate_counts_all_unkilled_statuses(
             "m.g: segfault",
             "m.h: not checked",
             "m.i: timeout",
+            "m.j: skipped",
+            "m.k: interrupted",
+            "m.l: check was interrupted by user",
+            "m.m: typecheck failed",
         ]
     )
     counts = mg._parse_results(sample)
-    assert counts == mg.MutationCounts(
-        killed=3, survived=1, timed_out=1, not_checked=1, other_unkilled=3
-    )
-    assert counts.total == 9
+    assert counts == mg.MutationCounts(killed=3, survived=1, timed_out=1, unverified=8)
+    assert counts.total == 13
     assert counts.msi < 50.0
     assert mg._gate_failed(0, 0, counts) != ""
-    assert mg._gate_failed(1, 0, mg.MutationCounts(10, 0, 0, 0)) != ""
-    assert mg._gate_failed(0, 1, mg.MutationCounts(10, 0, 0, 0)) != ""
-    assert mg._gate_failed(0, 0, mg.MutationCounts(0, 0, 0, 0)) != ""
-    assert mg._gate_failed(0, 0, mg.MutationCounts(9, 1, 0, 0)) == ""
+    assert mg._gate_failed(1, 0, mg.MutationCounts(10, 0, 0)) != ""
+    assert mg._gate_failed(0, 1, mg.MutationCounts(10, 0, 0)) != ""
+    assert mg._gate_failed(0, 0, mg.MutationCounts(0, 0, 0)) != ""
+    assert mg._gate_failed(0, 0, mg.MutationCounts(9, 1, 0)) == ""
+    assert mg._gate_failed(2, 0, mg.MutationCounts(9, 1, 0)) == ""
+    assert mg._gate_failed(2, 0, mg.MutationCounts(8, 2, 0)) != ""
+    assert mg._gate_failed(0, 0, mg.MutationCounts(90, 0, 1)) != ""
 
-    # Verify mutmut_gates.main() end-to-end with stubbed runner
     monkeypatch.setattr(
         mg,
         "_run_mutmut",
-        lambda _b: (0, 0, "m.1: killed\nm.2: killed\n"),
+        lambda _b: (0, 0, "m.1: killed\nm.2: killed\n", ""),
     )
     assert mg.main() == 0
 
     monkeypatch.setattr(
         mg,
         "_run_mutmut",
-        lambda _b: (0, 0, "m.1: killed\nm.2: no tests\n"),
+        lambda _b: (2, 0, "m.1: killed\n" * 9 + "m.10: survived\n", ""),
+    )
+    assert mg.main() == 0
+
+    monkeypatch.setattr(
+        mg,
+        "_run_mutmut",
+        lambda _b: (0, 0, "m.1: killed\nm.2: typecheck failed\n", ""),
     )
     assert mg.main() == 1
+
+    rlimit_calls: list[tuple[int, tuple[int, int]]] = []
+    monkeypatch.setattr(
+        mg.resource, "setrlimit", lambda res, lim: rlimit_calls.append((res, lim))
+    )
+    mg._disable_core_dumps()
+    assert rlimit_calls == [(mg.resource.RLIMIT_CORE, (0, 0))]
+
+    capsys.readouterr()
+    monkeypatch.setattr(
+        mg,
+        "_run_mutmut",
+        lambda _b: (0, 1, "", "mutmut cache read error\n"),
+    )
+    assert mg.main() == 1
+    assert "mutmut cache read error" in capsys.readouterr().err
 
     # Verify git tracked scripts have executable permissions
     for sh in Path("scripts").glob("*.sh"):

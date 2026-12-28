@@ -43,6 +43,33 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+RESOLVED_STACK=""
+if [ -n "${TARGET_STACK}" ]; then
+  case "${TARGET_STACK}" in
+    /* | .. | ../* | */../* | */..)
+      echo "❌ Error: TARGET_STACK inválido o fuera de REPO_ROOT: ${TARGET_STACK}" >&2
+      exit 1
+      ;;
+  esac
+  if [ ! -d "${REPO_ROOT}/${TARGET_STACK}" ]; then
+    echo "❌ Error: Directorio de stack inexistente: ${TARGET_STACK}" >&2
+    exit 1
+  fi
+  RESOLVED_STACK="$(cd "${REPO_ROOT}/${TARGET_STACK}" 2>/dev/null && pwd -P)" || {
+    echo "❌ Error: No se pudo resolver TARGET_STACK: ${TARGET_STACK}" >&2
+    exit 1
+  }
+  case "${RESOLVED_STACK}" in
+    "${REPO_ROOT}" | "${REPO_ROOT}/"*)
+      :
+      ;;
+    *)
+      echo "❌ Error: Ruta TARGET_STACK escapa de REPO_ROOT: ${TARGET_STACK}" >&2
+      exit 1
+      ;;
+  esac
+fi
+
 if ! command -v docker &>/dev/null; then
   echo "❌ Error: Docker no está instalado o no se encuentra en el PATH." >&2
   exit 1
@@ -57,10 +84,13 @@ extract_graph_in_dir() {
   local log_file=""
   log_file="$(mktemp /tmp/graphify_ast.XXXXXX.log)"
   trap 'rm -f "${log_file}"' RETURN
-  if ! docker run --rm --restart=no --network none --cap-drop=ALL \
+  if ! docker run --rm --restart=no --network none --read-only --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
+    --memory=1g --pids-limit=256 \
+    --tmpfs /tmp:size=128M,noexec,nosuid,nodev \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
+    -e PYTHONDONTWRITEBYTECODE=1 \
     -e OLLAMA_BASE_URL="" \
     -v "${target_dir}:/app" \
     -w /app \
@@ -70,8 +100,10 @@ extract_graph_in_dir() {
     cat "${log_file}" >&2
     return 1
   fi
-  docker run --rm --restart=no --network none --cap-drop=ALL \
+  docker run --rm --restart=no --network none --read-only --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
+    --memory=1g --pids-limit=256 \
+    --tmpfs /tmp:size=128M,noexec,nosuid,nodev \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -v "${target_dir}:/work" \
@@ -122,30 +154,7 @@ stack_needs_update() {
   return 1
 }
 
-if [ -n "${TARGET_STACK}" ]; then
-  case "${TARGET_STACK}" in
-    /* | .. | ../* | */../* | */..)
-      echo "❌ Error: TARGET_STACK inválido o fuera de REPO_ROOT: ${TARGET_STACK}" >&2
-      exit 1
-      ;;
-  esac
-  if [ ! -d "${REPO_ROOT}/${TARGET_STACK}" ]; then
-    echo "❌ Error: Directorio de stack inexistente: ${TARGET_STACK}" >&2
-    exit 1
-  fi
-  RESOLVED_STACK="$(cd "${REPO_ROOT}/${TARGET_STACK}" 2>/dev/null && pwd -P)" || {
-    echo "❌ Error: No se pudo resolver TARGET_STACK: ${TARGET_STACK}" >&2
-    exit 1
-  }
-  case "${RESOLVED_STACK}" in
-    "${REPO_ROOT}" | "${REPO_ROOT}/"*)
-      :
-      ;;
-    *)
-      echo "❌ Error: Ruta TARGET_STACK escapa de REPO_ROOT: ${TARGET_STACK}" >&2
-      exit 1
-      ;;
-  esac
+if [ -n "${RESOLVED_STACK}" ]; then
   extract_graph_in_dir "${RESOLVED_STACK}"
   echo "✔ [Graphify AST] Grafo semántico actualizado para '${TARGET_STACK}' -> ${TARGET_STACK}/graphify-out/graph.json."
   exit 0

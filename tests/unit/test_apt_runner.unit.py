@@ -4,15 +4,25 @@
 
 from __future__ import annotations
 
+import io
 import os
+import signal
 import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from myapt.apt_runner import (
     AptExecCall,
     RunnerEnv,
+    _decode_partial,
+    _format_log_content,
+    _terminate_process_group,
+    build_apt_base_args,
+    build_noninteractive_env,
+    default_subprocess_runner,
     detect_reboot_required,
     detect_services_to_restart,
     execute_apt,
@@ -21,7 +31,7 @@ from myapt.apt_runner import (
     write_rotated_log,
 )
 from myapt.errors import ExitCode, MyAptError
-from myapt.models import AptCommandSpec, LoggingConfig, MyAptConfig
+from myapt.models import AptCommandSpec, DownloadConfig, LoggingConfig, MyAptConfig
 
 
 def test_req022_rotated_log_0640_redaction_and_pruning(tmp_path: Path) -> None:
@@ -261,25 +271,29 @@ def test_req014_req019_execute_apt_timeout_lock_and_failure(tmp_path: Path) -> N
 def test_req004_default_subprocess_runner_real_execution_and_timeout(
     tmp_path: Path,
 ) -> None:
-    """REQ-004 / E-13: Real default_subprocess_runner runs shell=False and kills timed-out pgroup."""
-    import sys
-
-    from myapt.apt_runner import build_noninteractive_env, default_subprocess_runner
-
+    """REQ-004 / E-13: Real default_subprocess_runner uses DEVNULL stdin and kills timed-out pgroup."""
     ok_spec = AptCommandSpec(
-        args=(sys.executable, "-c", "print('runner-ok')"),
+        args=(
+            sys.executable,
+            "-c",
+            "import sys; data = sys.stdin.read(); print(f'runner-ok:{len(data)}')",
+        ),
         timeout_sec=5,
         env=build_noninteractive_env(),
     )
     proc = default_subprocess_runner(ok_spec)
     assert proc.returncode == 0
-    assert proc.stdout.strip() == "runner-ok"
+    assert proc.stdout.strip() == "runner-ok:0"
 
     slow_spec = AptCommandSpec(
         args=(
             sys.executable,
             "-c",
-            "import sys, time; print('partial-before-timeout', flush=True); time.sleep(10)",
+            (
+                "import sys, threading; "
+                "print('partial-before-timeout', flush=True); "
+                "threading.Event().wait(3)"
+            ),
         ),
         timeout_sec=1,
         env=build_noninteractive_env(),
@@ -299,3 +313,219 @@ def test_req004_default_subprocess_runner_real_execution_and_timeout(
     assert exc_real_to.value.data["timed_out"] is True
     log_txt = Path(exc_real_to.value.data["log_path"]).read_text(encoding="utf-8")
     assert "partial-before-timeout" in log_txt
+
+
+class _FakePopen:
+    def __init__(
+        self,
+        responses: list[tuple[str, str] | BaseException],
+        *,
+        returncode: int = 0,
+    ) -> None:
+        self.pid = 4242
+        self.returncode = returncode
+        self.stdout = io.StringIO()
+        self.stderr = io.StringIO()
+        self.comm_timeouts: list[float | None] = []
+        self.terminated = False
+        self.killed = False
+        self.polled = False
+        self._responses = list(responses)
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        self.comm_timeouts.append(timeout)
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+    def poll(self) -> int | None:
+        self.polled = True
+        return self.returncode
+
+
+def test_req004_popen_stdin_devnull_and_timeout_cmd_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-004 / REQ-022: Popen passes stdin=DEVNULL and redacts proxy creds on TimeoutExpired."""
+    seen_kwargs: dict[str, Any] = {}
+    fake = _FakePopen(
+        [
+            subprocess.TimeoutExpired(["apt-get"], 3),
+            ("grace-out", "grace-err"),
+        ]
+    )
+
+    def _fake_popen(args: list[str], **kwargs: Any) -> _FakePopen:
+        seen_kwargs["args"] = args
+        seen_kwargs.update(kwargs)
+        return fake
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(os, "killpg", lambda _pid, _sig: None)
+    spec = AptCommandSpec(
+        args=(
+            "apt-get",
+            "-o",
+            "Acquire::http::Proxy=http://u:dummy-pw@10.0.0.5:3142",
+            "update",
+        ),
+        timeout_sec=3,
+        env={"LC_ALL": "C"},
+    )
+    with pytest.raises(subprocess.TimeoutExpired) as exc_to:
+        default_subprocess_runner(spec)
+    assert seen_kwargs["stdin"] == subprocess.DEVNULL
+    assert seen_kwargs["stdout"] == subprocess.PIPE
+    assert seen_kwargs["stderr"] == subprocess.PIPE
+    assert seen_kwargs["text"] is True
+    assert seen_kwargs["start_new_session"] is True
+    assert fake.comm_timeouts == [3, 2]
+    assert exc_to.value.output == "grace-out"
+    assert exc_to.value.stderr == "grace-err"
+    joined_cmd = " ".join(str(part) for part in exc_to.value.cmd)
+    assert "dummy-pw" not in joined_cmd
+    assert "http://***:***@10.0.0.5:3142" in joined_cmd
+
+
+def test_req004_terminate_process_group_post_sigkill_timeout_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-004: Post-SIGKILL drain enforces bounded 5s timeout, closes pipes, and handles OSError."""
+    signals_sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        os, "killpg", lambda pid, sig: signals_sent.append((pid, int(sig)))
+    )
+    stuck_proc = _FakePopen(
+        [
+            subprocess.TimeoutExpired(["apt-get"], 2),
+            subprocess.TimeoutExpired(
+                ["apt-get"], 5, output=b"partial-out", stderr="partial-err"
+            ),
+        ]
+    )
+    out, err = _terminate_process_group(stuck_proc)  # type: ignore[arg-type]
+    assert signals_sent == [(4242, int(signal.SIGTERM)), (4242, int(signal.SIGKILL))]
+    assert stuck_proc.comm_timeouts == [2, 5]
+    assert stuck_proc.stdout.closed is True
+    assert stuck_proc.stderr.closed is True
+    assert stuck_proc.polled is True
+    assert (out, err) == ("partial-out", "partial-err")
+
+    def _raise_killpg(_pid: int, _sig: int) -> None:
+        raise ProcessLookupError("no such pgid")
+
+    monkeypatch.setattr(os, "killpg", _raise_killpg)
+    fallback_proc = _FakePopen(
+        [
+            subprocess.TimeoutExpired(["apt-get"], 2),
+            ("killed-out", "killed-err"),
+        ]
+    )
+    out2, err2 = _terminate_process_group(fallback_proc)  # type: ignore[arg-type]
+    assert fallback_proc.terminated is True
+    assert fallback_proc.killed is True
+    assert fallback_proc.comm_timeouts == [2, 5]
+    assert (out2, err2) == ("killed-out", "killed-err")
+
+
+def test_req009_req022_build_apt_base_args_proxy_and_log_redaction(
+    tmp_path: Path,
+) -> None:
+    """REQ-009 / REQ-022: Configured proxy is forwarded via Acquire::http(s)::Proxy and redacted in logs."""
+    plain = build_apt_base_args(MyAptConfig())
+    assert not any("Acquire::http::Proxy=" in arg for arg in plain)
+    assert not any("Acquire::https::Proxy=" in arg for arg in plain)
+
+    blank_proxy = build_apt_base_args(MyAptConfig(download=DownloadConfig(proxy="   ")))
+    assert blank_proxy == plain
+
+    proxy_url = "http://user:dummy-pw@10.0.0.5:3142"
+    cfg = MyAptConfig(
+        download=DownloadConfig(proxy=proxy_url),
+        logging=LoggingConfig(dir=str(tmp_path / "logs")),
+    )
+    with_proxy = build_apt_base_args(cfg)
+    assert f"Acquire::http::Proxy={proxy_url}" in with_proxy
+    assert f"Acquire::https::Proxy={proxy_url}" in with_proxy
+    assert with_proxy[-4:] == [
+        "-o",
+        f"Acquire::http::Proxy={proxy_url}",
+        "-o",
+        f"Acquire::https::Proxy={proxy_url}",
+    ]
+
+    formatted = _format_log_content(with_proxy, 0, "ok", "")
+    assert "dummy-pw" not in formatted
+    assert "Acquire::http::Proxy=http://***:***@10.0.0.5:3142" in formatted
+    assert "Acquire::https::Proxy=http://***:***@10.0.0.5:3142" in formatted
+
+    ok_env = RunnerEnv(
+        runner=lambda s: subprocess.CompletedProcess(list(s.args), 0, "done\n", ""),
+        log_dir_override=tmp_path / "logs",
+    )
+    outcome = execute_apt(
+        AptExecCall((*with_proxy, "update"), "update", 30),
+        cfg,
+        env=ok_env,
+    )
+    log_text = Path(outcome.log_path).read_text(encoding="utf-8")
+    assert "dummy-pw" not in log_text
+    assert "Acquire::http::Proxy=http://***:***@10.0.0.5:3142" in log_text
+    assert "Acquire::https::Proxy=http://***:***@10.0.0.5:3142" in log_text
+
+
+def test_req014_req022_apt_runner_edge_cases(tmp_path: Path) -> None:
+    """REQ-014 / REQ-022: Edge cases for write_log=False, log OSError, diagnostics, and needrestart."""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("file", encoding="utf-8")
+    assert write_rotated_log("!!!", "hello", LoggingConfig(dir=str(blocker))) == ""
+
+    valid_dir = tmp_path / "sym-logs"
+    sym_cfg = LoggingConfig(dir=str(valid_dir))
+    sym_path = Path(write_rotated_log("!!!", "hello", sym_cfg))
+    assert "-run-" in sym_path.name
+
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(valid_dir)))
+    no_log_env = RunnerEnv(
+        runner=lambda s: subprocess.CompletedProcess(list(s.args), 0, "ok\n", ""),
+        log_dir_override=tmp_path / "never-created",
+    )
+    res = execute_apt(
+        AptExecCall(("apt-get", "-s", "upgrade"), "plan", 10, write_log=False),
+        cfg,
+        env=no_log_env,
+    )
+    assert res.log_path == ""
+    assert not (tmp_path / "never-created").exists()
+
+    empty_errs, empty_hints, empty_trunc = extract_diagnostics("", "", max_bytes=10)
+    assert empty_errs == ("APT/dpkg command exited with a non-zero status.",)
+    assert empty_hints == ()
+    assert empty_trunc is False
+
+    dedup_errs, pub_hints, _ = extract_diagnostics(
+        "E: No space left on device\nE: No space left on device\nW: NO_PUBKEY ABC\n",
+        "",
+        log_path="/var/log/myapt/x.log",
+    )
+    assert dedup_errs == ("E: No space left on device", "W: NO_PUBKEY ABC")
+    assert len(pub_hints) == 2
+    assert any("myapt clean" in h for h in pub_hints)
+    assert any("keyrings" in h for h in pub_hints)
+
+    nr_fail = RunnerEnv(
+        which=lambda _c: "/usr/sbin/needrestart",
+        runner=lambda s: subprocess.CompletedProcess(
+            list(s.args), 1, "NEEDRESTART-SVC: ssh.service\n", ""
+        ),
+    )
+    assert detect_services_to_restart(nr_fail) == []
+    assert _decode_partial(b"abc") == "abc"
+    assert _decode_partial(None) == ""

@@ -22,7 +22,7 @@ VALID_PLAN_OPERATIONS: frozenset[str] = frozenset(
     {"install", "upgrade", "remove", "purge"}
 )
 _INST_RE = re.compile(r"^Inst\s+(\S+)\s+(?:\[([^\]]+)\]\s+)?\(([^)]*)\)")
-_REMV_RE = re.compile(r"^(?:Remv|Purg)\s+(\S+)\b")
+_REMV_RE = re.compile(r"^(?:Remv|Purg)\s+(\S+)(?=\s|$)")
 _NEED_RE = re.compile(
     r"Need to get\s+([0-9.,]+)\s*([A-Za-z]+)(?:/[0-9.,]+\s*[A-Za-z]+)?\s+of archives",
     re.IGNORECASE,
@@ -358,6 +358,61 @@ def _run_simulation_process(
         ) from exc
 
 
+def _build_security_upgrade_spec(
+    targets: Sequence[str],
+    config: MyAptConfig,
+) -> AptCommandSpec:
+    validated = validate_package_specs(targets)
+    args = (
+        *build_apt_base_args(config),
+        "-s",
+        "install",
+        "--only-upgrade",
+        "--",
+        *validated,
+    )
+    timeout = min(config.defaults.update_timeout_sec, 120)
+    return AptCommandSpec(
+        args=args,
+        timeout_sec=timeout,
+        env=build_noninteractive_env(),
+    )
+
+
+def _execute_and_parse_sim(
+    request: PlanRequest,
+    spec: AptCommandSpec,
+    protected: frozenset[str],
+    exec_fn: CommandRunner,
+) -> PlanResult:
+    proc = _run_simulation_process(spec, exec_fn)
+    result = parse_simulation_output(request, proc.stdout, proc.stderr, protected)
+    if proc.returncode != 0:
+        raise MyAptError(
+            ExitCode.GENERIC_ERROR,
+            f"APT simulation failed with exit code {proc.returncode}.",
+            data=result.to_dict(),
+            hints=("Inspect 'conflicts' or run 'myapt doctor --json'.",),
+        )
+    return result
+
+
+def _simulate_security_upgrade(
+    initial: PlanResult,
+    config: MyAptConfig,
+    protected: frozenset[str],
+    exec_fn: CommandRunner,
+) -> PlanResult:
+    if not initial.to_upgrade:
+        return PlanResult(operation="upgrade", kept_back=initial.kept_back)
+    exact_spec = _build_security_upgrade_spec(initial.to_upgrade, config)
+    exact_req = PlanRequest(operation="upgrade", packages=initial.to_upgrade)
+    exact = _execute_and_parse_sim(exact_req, exact_spec, protected, exec_fn)
+    merged_kept = tuple(dict.fromkeys((*initial.kept_back, *exact.kept_back)))
+    enriched = _enrich_plan_download_bytes(exact, exact_spec, exec_fn)
+    return replace(enriched, kept_back=merged_kept)
+
+
 def simulate_plan(
     request: PlanRequest,
     config: MyAptConfig,
@@ -367,18 +422,8 @@ def simulate_plan(
     """Execute read-only `apt-get -s` simulation and return parsed `PlanResult`."""
     spec = build_simulation_cmd(request, config)
     exec_fn = default_subprocess_runner if runner is None else runner
-    proc = _run_simulation_process(spec, exec_fn)
-    result = parse_simulation_output(
-        request,
-        proc.stdout,
-        proc.stderr,
-        frozenset(config.safety.protected_packages),
-    )
-    if proc.returncode != 0:
-        raise MyAptError(
-            ExitCode.GENERIC_ERROR,
-            f"APT simulation failed with exit code {proc.returncode}.",
-            data=result.to_dict(),
-            hints=("Inspect 'conflicts' or run 'myapt doctor --json'.",),
-        )
+    protected = frozenset(config.safety.protected_packages)
+    result = _execute_and_parse_sim(request, spec, protected, exec_fn)
+    if request.operation == "upgrade" and request.security_only:
+        return _simulate_security_upgrade(result, config, protected, exec_fn)
     return _enrich_plan_download_bytes(result, spec, exec_fn)

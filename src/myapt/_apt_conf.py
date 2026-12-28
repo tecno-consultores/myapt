@@ -22,15 +22,14 @@ _APT_CONF_IGNORE_SUFFIXES: tuple[str, ...] = (
     ".save",
     ".disabled",
 )
-_PROXY_FLAT_RE = re.compile(
-    r'^\s*Acquire::(https?)::Proxy\s+"([^"]*)"\s*;',
-    re.IGNORECASE,
+_APT_TOKEN_RE = re.compile(
+    r'"(?P<str>(?:\\.|[^"\\])*)"'
+    r"|/\*[\s\S]*?\*/"
+    r"|(?://|#)[^\n]*"
+    r"|(?P<punct>[{};])"
+    r'|(?P<word>(?:[^\s{};"/#]|/(?![/*]))+)'
 )
-_PROXY_BLOCK_START_RE = re.compile(r"^\s*Acquire\s*\{", re.IGNORECASE)
-_PROXY_SCHEME_START_RE = re.compile(r"^\s*(https?)\s*\{", re.IGNORECASE)
-_PROXY_NESTED_VAL_RE = re.compile(r'^\s*Proxy\s+"([^"]*)"\s*;', re.IGNORECASE)
 _AUTH_MACHINE_RE = re.compile(r"^\s*machine\s+(\S+)", re.IGNORECASE)
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 
 def _read_text_safe(path: Path) -> str:
@@ -85,70 +84,95 @@ def scan_auth_conf_hosts(auth_file: Path, auth_dir: Path) -> set[str]:
     return hosts
 
 
-def _is_comment_start(line: str, idx: int) -> bool:
-    return line[idx] == "#" or line[idx : idx + 2] == "//"
-
-
-def _strip_apt_line_comment(line: str) -> str:
-    in_quotes = False
-    for idx, ch in enumerate(line):
-        if ch == '"':
-            in_quotes = not in_quotes
-        elif not in_quotes and _is_comment_start(line, idx):
-            return line[:idx]
-    return line
-
-
 def _normalize_proxy_val(raw: str) -> str:
     val = raw.strip()
     return "" if val.lower() in {"", "false", "direct"} else val
 
 
-def _match_nested_scheme(line: str, scope: list[str]) -> bool:
-    if scope != ["acquire"]:
-        return False
-    matched = _PROXY_SCHEME_START_RE.match(line)
-    if matched:
-        scope.append(matched.group(1).lower())
-        return True
-    return False
+def _tokenize_apt_conf(text: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    for match in _APT_TOKEN_RE.finditer(text):
+        kind = match.lastgroup
+        if kind is not None:
+            tokens.append((kind, match.group(kind)))
+    return tokens
 
 
-def _apply_nested_proxy_line(
-    line: str,
-    proxies: dict[str, str],
-    scope: list[str],
+def _split_key_segments(raw_key: str) -> list[str]:
+    return [seg.lower() for seg in raw_key.split("::") if seg]
+
+
+def _extract_scope_segments(stmt: list[tuple[str, str]]) -> list[str]:
+    if not stmt or stmt[0][0] != "word":
+        return []
+    return _split_key_segments(stmt[0][1])
+
+
+def _full_key_segments(
+    scope_stack: list[list[str]],
+    key_token: str,
+) -> list[str]:
+    segs: list[str] = []
+    for frame in scope_stack:
+        segs.extend(frame)
+    segs.extend(_split_key_segments(key_token))
+    return segs
+
+
+def _match_proxy_scheme(segs: list[str]) -> str | None:
+    if len(segs) == 3 and (segs[0], segs[2]) == ("acquire", "proxy"):
+        return segs[1] if segs[1] in {"http", "https"} else None
+    return None
+
+
+def _apply_apt_statement(
+    scope_stack: list[list[str]],
+    stmt: list[tuple[str, str]],
+    proxies: dict[str, str | None],
 ) -> None:
-    if _PROXY_BLOCK_START_RE.match(line):
-        scope.append("acquire")
+    if len(stmt) != 2 or stmt[0][0] != "word":
         return
-    if _match_nested_scheme(line, scope):
-        return
-    if len(scope) >= 2 and (nv := _PROXY_NESTED_VAL_RE.match(line)):
-        proxies[scope[-1]] = _normalize_proxy_val(nv.group(1))
+    scheme = _match_proxy_scheme(_full_key_segments(scope_stack, stmt[0][1]))
+    if scheme is not None:
+        proxies[scheme] = _normalize_proxy_val(stmt[1][1])
 
 
-def _apply_apt_proxy_line(
-    line: str,
-    proxies: dict[str, str],
-    scope: list[str],
+def _close_apt_stmt(
+    scope_stack: list[list[str]],
+    stmt: list[tuple[str, str]],
+    proxies: dict[str, str | None],
 ) -> None:
-    flat = _PROXY_FLAT_RE.match(line)
-    if flat:
-        proxies[flat.group(1).lower()] = _normalize_proxy_val(flat.group(2))
+    if stmt:
+        _apply_apt_statement(scope_stack, stmt, proxies)
+        stmt.clear()
+
+
+def _handle_punct_token(
+    punct: str,
+    scope_stack: list[list[str]],
+    stmt: list[tuple[str, str]],
+    proxies: dict[str, str | None],
+) -> None:
+    if punct == "{":
+        scope_stack.append(_extract_scope_segments(stmt))
+        stmt.clear()
         return
-    _apply_nested_proxy_line(line, proxies, scope)
-    if "}" in line and scope:
-        scope.pop()
+    _close_apt_stmt(scope_stack, stmt, proxies)
+    if punct == "}" and scope_stack:
+        scope_stack.pop()
 
 
-def _extract_apt_proxies_from_text(text: str, proxies: dict[str, str]) -> None:
-    cleaned = _BLOCK_COMMENT_RE.sub("", text)
-    scope: list[str] = []
-    for raw in cleaned.splitlines():
-        line = _strip_apt_line_comment(raw).strip()
-        if line:
-            _apply_apt_proxy_line(line, proxies, scope)
+def _extract_apt_proxies_from_text(
+    text: str,
+    proxies: dict[str, str | None],
+) -> None:
+    scope_stack: list[list[str]] = []
+    stmt: list[tuple[str, str]] = []
+    for kind, val in _tokenize_apt_conf(text):
+        if kind == "punct":
+            _handle_punct_token(val, scope_stack, stmt, proxies)
+        else:
+            stmt.append((kind, val))
 
 
 def _is_valid_apt_conf_child(path: Path) -> bool:
@@ -161,23 +185,46 @@ def _is_valid_apt_conf_child(path: Path) -> bool:
 
 
 def _collect_apt_conf_files(apt_file: Path, apt_dir: Path) -> list[Path]:
-    files = [apt_file] if apt_file.is_file() else []
+    files: list[Path] = []
     if apt_dir.is_dir():
         files.extend(
             p for p in sorted(apt_dir.iterdir()) if _is_valid_apt_conf_child(p)
         )
+    if apt_file.is_file():
+        files.append(apt_file)
     return files
+
+
+def _finalize_proxies(raw: dict[str, str | None]) -> dict[str, str]:
+    http_proxy = raw["http"] or ""
+    https_proxy = http_proxy if raw["https"] is None else raw["https"]
+    return {"http": http_proxy, "https": https_proxy}
+
+
+def resolve_apt_proxies(
+    config: MyAptConfig,
+    apt_file: Path,
+    apt_dir: Path,
+) -> dict[str, str]:
+    """Resolve effective HTTP and HTTPS proxies honoring `[download].proxy` then `apt.conf(5)`."""
+    explicit = config.download.proxy.strip()
+    if explicit:
+        return {"http": explicit, "https": explicit}
+    raw: dict[str, str | None] = {"http": None, "https": None}
+    for conf_file in _collect_apt_conf_files(apt_file, apt_dir):
+        _extract_apt_proxies_from_text(_read_text_safe(conf_file), raw)
+    return _finalize_proxies(raw)
 
 
 def resolve_apt_proxy(
     config: MyAptConfig,
     apt_file: Path,
     apt_dir: Path,
+    *,
+    scheme: str = "",
 ) -> str:
-    """Resolve effective APT proxy honoring `[download].proxy` then APT last-wins rules."""
-    if config.download.proxy.strip():
-        return config.download.proxy.strip()
-    proxies: dict[str, str] = {"http": "", "https": ""}
-    for conf_file in _collect_apt_conf_files(apt_file, apt_dir):
-        _extract_apt_proxies_from_text(_read_text_safe(conf_file), proxies)
+    """Resolve effective APT proxy honoring `[download].proxy` then `apt.conf(5)` last-wins rules."""
+    proxies = resolve_apt_proxies(config, apt_file, apt_dir)
+    if scheme:
+        return proxies.get(scheme.lower(), "")
     return proxies["http"] or proxies["https"]

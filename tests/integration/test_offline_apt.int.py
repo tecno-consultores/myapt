@@ -14,9 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from myapt.apt_runner import RunnerEnv
+from myapt.apt_runner import RunnerEnv, default_subprocess_runner
 from myapt.downloader import DownloadEnv
-from myapt.models import InstallRequest, LoggingConfig, MyAptConfig, RemoveRequest
+from myapt.errors import ExitCode, MyAptError
+from myapt.models import (
+    AptCommandSpec,
+    InstallRequest,
+    LoggingConfig,
+    MyAptConfig,
+    RemoveRequest,
+)
 from myapt.ops import OpsEnv, op_install, op_remove, op_update
 from myapt.planner import PlanRequest, simulate_plan
 
@@ -27,6 +34,7 @@ def _build_real_deb(
     name: str,
     version: str,
     depends: str = "",
+    postinst: str = "",
 ) -> Path:
     pkg_root = work_dir / f"{name}_{version}"
     debian_dir = pkg_root / "DEBIAN"
@@ -48,6 +56,10 @@ def _build_real_deb(
     (debian_dir / "control").write_text(
         "\n".join(control_lines) + "\n", encoding="utf-8"
     )
+    if postinst:
+        script = debian_dir / "postinst"
+        script.write_text(postinst, encoding="utf-8")
+        script.chmod(0o755)
     deb_path = work_dir / f"{name}_{version}_all.deb"
     proc = subprocess.run(
         ["dpkg-deb", "--root-owner-group", "--build", str(pkg_root), str(deb_path)],
@@ -171,6 +183,9 @@ def _serve_apt_repo(repo_root: Path) -> Iterator[str]:
 def _create_isolated_apt_env(
     tmp_path: Path,
     repo_url: str,
+    *,
+    chrootless: bool = False,
+    auth_conf_dir: Path | None = None,
 ) -> tuple[OpsEnv, Path, MyAptConfig]:
     rootfs = tmp_path / "rootfs"
     dpkg_dir = rootfs / "var" / "lib" / "dpkg"
@@ -189,7 +204,7 @@ def _create_isolated_apt_env(
     sources_list.write_text(f"deb [trusted=yes] {repo_url} ./\n", encoding="utf-8")
     log_dir = tmp_path / "logs"
 
-    extra_apt = (
+    extra_apt = [
         "-o",
         f"Dir::State={state_dir}",
         "-o",
@@ -218,14 +233,20 @@ def _create_isolated_apt_env(
         "Dpkg::Options::=--force-not-root",
         "-o",
         f"Dpkg::Options::=--log={tmp_path / 'dpkg.log'}",
-    )
-    extra_dpkg = (
+    ]
+    extra_dpkg = [
         f"--root={rootfs}",
         f"--admindir={dpkg_dir}",
         "--force-not-root",
         f"--log={tmp_path / 'dpkg.log'}",
-    )
+    ]
+    if chrootless:
+        extra_apt.extend(["-o", "Dpkg::Options::=--force-script-chrootless"])
+        extra_dpkg.append("--force-script-chrootless")
     cfg = MyAptConfig(logging=LoggingConfig(dir=str(log_dir)))
+    resolved_auth_dir = (
+        tmp_path / "no-auth.d" if auth_conf_dir is None else auth_conf_dir
+    )
     ops_env = OpsEnv(
         runner_env=RunnerEnv(
             which=lambda _c: None,
@@ -235,14 +256,14 @@ def _create_isolated_apt_env(
         download_env=DownloadEnv(
             cache_dir=cache_dir / "archives",
             auth_conf_file=tmp_path / "no-auth",
-            auth_conf_dir=tmp_path / "no-auth.d",
+            auth_conf_dir=resolved_auth_dir,
             apt_conf_file=tmp_path / "no-apt",
             apt_conf_dir=tmp_path / "no-apt.d",
             allow_loopback=True,
             sleep_fn=lambda _s: None,
         ),
-        extra_apt_args=extra_apt,
-        extra_dpkg_args=extra_dpkg,
+        extra_apt_args=tuple(extra_apt),
+        extra_dpkg_args=tuple(extra_dpkg),
     )
     return ops_env, rootfs, cfg
 
@@ -324,8 +345,6 @@ def test_req006_req008_req013_req014_real_offline_apt_install_clean_remove(
 @pytest.mark.integration
 def test_req008_real_offline_apt_sha256_corruption_blocks_dpkg(tmp_path: Path) -> None:
     """REQ-008: Tampered .deb on real APT mirror aborts with exit 4 before dpkg runs."""
-    from myapt.errors import ExitCode, MyAptError
-
     repo_dir = tmp_path / "repo"
     pool_dir = repo_dir / "pool"
     pool_dir.mkdir(parents=True)
@@ -347,3 +366,97 @@ def test_req008_real_offline_apt_sha256_corruption_blocks_dpkg(tmp_path: Path) -
         assert not (
             rootfs / "usr" / "share" / "myapt-demo" / "myapt-tampered.txt"
         ).exists()
+
+
+@pytest.mark.integration
+def test_req006_real_offline_apt_native_fallback_via_auth_conf(
+    tmp_path: Path,
+) -> None:
+    """REQ-006: Matching auth.conf.d host delegates real apt-get install without --no-download."""
+    repo_dir = tmp_path / "repo"
+    pool_dir = repo_dir / "pool"
+    pool_dir.mkdir(parents=True)
+    deb = _build_real_deb(tmp_path / "build", name="myapt-native-demo", version="1.0.0")
+    (pool_dir / deb.name).write_bytes(deb.read_bytes())
+    _generate_repo_metadata(repo_dir, [deb])
+
+    auth_dir = tmp_path / "auth.conf.d"
+    auth_dir.mkdir()
+    (auth_dir / "10-local.conf").write_text(
+        "machine 127.0.0.1 login demo password demo-pass\n", encoding="utf-8"
+    )
+
+    recorded: list[tuple[str, ...]] = []
+
+    def _recording_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        recorded.append(spec.args)
+        return default_subprocess_runner(spec)
+
+    with _serve_apt_repo(repo_dir) as repo_url:
+        base_env, rootfs, cfg = _create_isolated_apt_env(
+            tmp_path / "sys", repo_url, auth_conf_dir=auth_dir
+        )
+        ops_env = OpsEnv(
+            runner_env=RunnerEnv(
+                runner=_recording_runner,
+                which=base_env.runner_env.which,
+                reboot_required_path=base_env.runner_env.reboot_required_path,
+                log_dir_override=base_env.runner_env.log_dir_override,
+            ),
+            download_env=base_env.download_env,
+            extra_apt_args=base_env.extra_apt_args,
+            extra_dpkg_args=base_env.extra_dpkg_args,
+        )
+        op_update(cfg, env=ops_env)
+        inst = op_install(InstallRequest(("myapt-native-demo",)), cfg, env=ops_env)
+        assert inst["installed"] == 1
+        assert inst["download_engine"] == "apt-native"
+        assert (
+            rootfs / "usr" / "share" / "myapt-demo" / "myapt-native-demo.txt"
+        ).read_text(encoding="utf-8") == "myapt-native-demo=1.0.0\n"
+        install_cmd = recorded[-1]
+        assert "-y" in install_cmd
+        assert "--no-download" not in install_cmd
+        assert install_cmd[-3:] == ("install", "--", "myapt-native-demo")
+        assert not list(ops_env.download_env.cache_dir.glob(".myapt-staging-*"))
+
+
+@pytest.mark.integration
+def test_req014_real_offline_apt_failing_postinst_fail_verbose(
+    tmp_path: Path,
+) -> None:
+    """REQ-014: Real failing .deb postinst returns Fail-Verbose diagnostics, 0640 log_path, and hints."""
+    repo_dir = tmp_path / "repo"
+    pool_dir = repo_dir / "pool"
+    pool_dir.mkdir(parents=True)
+    deb = _build_real_deb(
+        tmp_path / "build",
+        name="myapt-bad-postinst",
+        version="1.0.0",
+        postinst="#!/bin/sh\necho 'simulated postinst error code 42' >&2\nexit 1\n",
+    )
+    (pool_dir / deb.name).write_bytes(deb.read_bytes())
+    _generate_repo_metadata(repo_dir, [deb])
+
+    with _serve_apt_repo(repo_dir) as repo_url:
+        ops_env, _rootfs, cfg = _create_isolated_apt_env(
+            tmp_path / "sys", repo_url, chrootless=True
+        )
+        op_update(cfg, env=ops_env)
+        with pytest.raises(MyAptError) as exc:
+            op_install(InstallRequest(("myapt-bad-postinst",)), cfg, env=ops_env)
+        assert exc.value.exit_code == ExitCode.GENERIC_ERROR
+        assert exc.value.data["stage"] == "dpkg"
+        log_path = Path(exc.value.data["log_path"])
+        assert log_path.is_file()
+        assert (log_path.stat().st_mode & 0o777) == 0o640
+        assert "simulated postinst error code 42" in log_path.read_text(
+            encoding="utf-8"
+        )
+        err_blob = " ".join(
+            [exc.value.message, *exc.value.data.get("errors_extra", [])]
+        ).lower()
+        assert "post-installation" in err_blob or "dpkg: error" in err_blob
+        hints_blob = " ".join(exc.value.hints)
+        assert "myapt fix" in hints_blob
+        assert str(log_path) in hints_blob

@@ -7,15 +7,18 @@ pre-commit:
   commands:
     repo-bash-lint:
       glob: "{*.sh,scripts/*.sh,debian/postinst,debian/postrm}"
-      run: bash -c 'files=(); for f in "$@"; do [ -f "$f" ] && files+=("$f"); done; [ "${#files[@]}" -eq 0 ] && exit 0; docker run --rm --restart=no --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --tmpfs /tmp:size=32M,noexec,nosuid,nodev -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$(pwd):/repo:ro" -w /repo "${QA_BASH_IMAGE:-sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d}" bash -c '\''shellcheck -x "$@"; rc=$?; sh_files=(); for f in "$@"; do case "$f" in *.sh) sh_files+=("$f") ;; esac; done; [ "${#sh_files[@]}" -eq 0 ] || shfmt -i 2 -ci -d "${sh_files[@]}"; exit $((rc | $?))'\'' _ "${files[@]}"' _ {staged_files}
+      run: |-
+        bash -c 'files=(); for f in "$@"; do if [ -f "$f" ]; then files+=("$f"); fi; done; if [ "${#files[@]}" -eq 0 ]; then exit 0; fi; docker run --rm --restart=no --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --memory=512m --pids-limit=128 --tmpfs /tmp:size=32M,noexec,nosuid,nodev -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$(pwd):/repo:ro" -w /repo "${QA_BASH_IMAGE:-sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d}" bash -c '\''shellcheck -x "$@"; rc=$?; sh_files=(); for f in "$@"; do case "$f" in *.sh) sh_files+=("$f") ;; esac; done; if [ "${#sh_files[@]}" -gt 0 ]; then shfmt -i 2 -ci -d "${sh_files[@]}"; rc=$((rc | $?)); fi; exit "${rc}"'\'' _ "${files[@]}"' _ {staged_files}
 
     repo-python-lint:
       glob: "{src/**/*.py,tests/**/*.py,mutmut_gates.py}"
-      run: bash -c 'files=(); for f in "$@"; do [ -f "$f" ] && files+=("$f"); done; [ "${#files[@]}" -eq 0 ] && exit 0; QA_UID="$(id -u)" QA_GID="$(id -g)" QA_OFFLINE=1 docker compose -f docker-compose.qa.yml run --rm -T -u "$(id -u):$(id -g)" qa-backend bash -c '\''ruff check "$@" && ruff format --check "$@" && mypy_targets=(); [ -d src ] && mypy_targets+=(src/); [ -f mutmut_gates.py ] && mypy_targets+=(mutmut_gates.py); [ "${#mypy_targets[@]}" -eq 0 ] || mypy --strict --cache-dir=/tmp/mypy-cache "${mypy_targets[@]}"'\'' _ "${files[@]}"' _ {staged_files}
+      run: |-
+        bash -c 'files=(); for f in "$@"; do if [ -f "$f" ]; then files+=("$f"); fi; done; if [ "${#files[@]}" -eq 0 ]; then exit 0; fi; QA_UID="$(id -u)" QA_GID="$(id -g)" QA_OFFLINE=1 docker compose --project-directory "$(pwd)" -f docker-compose.qa.yml run --rm -T -u "$(id -u):$(id -g)" qa-backend bash -euo pipefail -c '\''ruff check "$@" && ruff format --check "$@" && mypy_targets=(); radon_targets=(); if [ -d src ]; then mypy_targets+=(src/); radon_targets+=(src/); fi; if [ -f mutmut_gates.py ]; then mypy_targets+=(mutmut_gates.py); radon_targets+=(mutmut_gates.py); fi; if [ "${#mypy_targets[@]}" -gt 0 ]; then mypy --strict --cache-dir=/tmp/mypy-cache "${mypy_targets[@]}"; fi; if [ "${#radon_targets[@]}" -gt 0 ]; then cc_out="$(radon cc --min B -s "${radon_targets[@]}")"; if [ -n "$cc_out" ]; then echo "$cc_out" >&2; exit 1; fi; mi_out="$(radon mi --min B -s "${radon_targets[@]}")"; if [ -n "$mi_out" ]; then echo "$mi_out" >&2; exit 1; fi; bandit -c pyproject.toml -q -r "${radon_targets[@]}"; fi'\'' _ "${files[@]}"' _ {staged_files}
 
     secret-scan:
       glob: "**/*"
-      run: ./scripts/verificar-secretos.sh {staged_files}
+      run: |-
+        bash -euo pipefail -c 'existing=(); for f in "$@"; do case "$f" in .env|*/.env|.env.*|*/.env.*) case "$f" in *.example|*.sample|*.template) ;; *) echo "🚨 ERROR CRÍTICO: Archivo sensible .env bloqueado ($f)." >&2; exit 1 ;; esac ;; esac; if [ -f "$f" ]; then existing+=("$f"); fi; done; if [ "${#existing[@]}" -eq 0 ]; then exit 0; fi; ./scripts/verificar-secretos.sh -- "${existing[@]}"' _ {staged_files}
 
 commit-msg:
   commands:

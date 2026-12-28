@@ -61,7 +61,9 @@ myapt/
 │   ├── _cli_parser.py              # Construcción de argparse + grupos Human / AI-Automation
 │   ├── _deb822_io.py               # Sanitización DEB822, escritura atómica + rollback y lectura O_NOFOLLOW
 │   ├── _http_fetch.py              # Cliente HTTP(S) stdlib con deadline total, max_bytes, Retry-After
-│   ├── _queries.py                 # Consultas dpkg-query / apt-cache / apt-mark
+│   ├── _queries.py                 # Consultas dpkg-query / apt-cache / apt-mark (helper L3 de views.py)
+│   ├── _net_policy.py              # Validación anti-SSRF IP/URL, DNS resolver y políticas NetPolicy
+│   ├── _range_fetch.py             # Motor HTTP Range multi-segmento y degradación transparente a flujo único
 │   ├── _sources.py                 # Parser de fuentes APT (.sources + .list)
 │   ├── _sysinfo.py                 # Lectura /etc/os-release (UBUNTU_CODENAME) y sondas dpkg zstd
 │   ├── cli.py                      # Dispatch CLI, _RunState, MYAPT_JSON=1 y manejo estructurado de excepciones
@@ -91,11 +93,11 @@ myapt/
 | Capa | Módulos | Política en `.agents/boundaries.json` |
 | :--- | :--- | :--- |
 | **Aislamiento de artefactos** | `src/myapt`, `scripts`, `debian`, `architecture` | Independencia estricta (`src/myapt` nunca importa `scripts`, `debian` ni `architecture`) |
-| **L0 Core / Seguridad base** | `errors`, `models`, `openpgp`, `net_guard` | Prohibido importar capas superiores (`cli`, `ops`, `repos`, `views`, `downloader`) |
-| **L1 Config, Transporte & I/O** | `config`, `locks`, `apt_runner`, `reporting`, `_http_fetch`, `_apt_conf`, `_deb822_io`, `_sysinfo`, `_sources`, `_queries`, `_catalog` | Utilidades cohesivas reutilizadas por L2/L3 (p. ej. `default_subprocess_runner` centralizado en `apt_runner.py`) |
-| **L2 Domain Engines** | `planner`, `safety`, `downloader`, `repos` | Lógica de dominio, guardrails y transporte sin dependencia de `cli`, `ops` ni `views` |
-| **L3 Orchestration** | `ops`, `views`, `agent_init` | Composición de flujos mutantes y vistas de solo lectura |
-| **L4 Presentation** | `_cli_parser`, `cli`, `__main__` | Entry point argparse + despacho + formateo de salida |
+| **L0 Core / Seguridad base** | `errors`, `models`, `openpgp`, `_net_policy`, `net_guard` | Prohibido importar capas superiores (`cli`, `ops`, `repos`, `views`, `_queries`, `downloader`, `apt_runner`, `planner`, `safety`) |
+| **L1 Helpers (Transporte, I/O, Formato & Parser)** | `_sysinfo`, `_sources`, `_apt_conf`, `_deb822_io`, `_http_fetch`, `_range_fetch`, `_catalog`, `_cli_parser`, `reporting` | Prohibido importar motores L2 ni capas L3/L4 (`cli`, `ops`, `repos`, `views`, `_queries`, `downloader`, `apt_runner`, `planner`) |
+| **L2 Domain Engines & Services** | `safety`, `locks`, `config`, `planner`, `downloader`, `repos`, `apt_runner` | Lógica de dominio, guardrails y transporte; prohibido importar L3/L4 (`cli`, `ops`, `views`, `_queries`, `agent_init`) |
+| **L3 Orchestration & View Helpers** | `ops`, `views`, `_queries` (helper de `views`), `agent_init` | Composición de flujos mutantes y vistas de solo lectura (`_queries` no importa `cli`, `ops` ni `views`) |
+| **L4 Presentation** | `cli`, `__main__` (`__init__` para `__version__`) | Entry point argparse + despacho + formateo de salida |
 
 ---
 

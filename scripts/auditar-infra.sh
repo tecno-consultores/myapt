@@ -9,8 +9,8 @@ export LC_ALL=C
 set -Eeuo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 FORCE_SCAN=false
 STATIC_ONLY=false
 
@@ -24,12 +24,12 @@ for arg in "$@"; do
       ;;
     -h | --help)
       echo "Uso: ./scripts/auditar-infra.sh [--force] [--static-only]"
-      echo "  Audita IaC (Trivy config + fs) y guardas estáticas CI/Makefile en Docker efímero."
+      echo "  Audita IaC (Trivy config offline + fs online) y guardas estáticas CI/Makefile en Docker efímero."
       exit 0
       ;;
     *)
       echo "❌ Error: Opción no reconocida: ${arg}" >&2
-      exit 1
+      exit 2
       ;;
   esac
 done
@@ -269,9 +269,20 @@ fi
 
 TRIVY_IMAGE="aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 TRIVY_CACHE_HOST_DIR="${QA11X_TRIVY_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/qa-11x-trivy}"
-if ! mkdir -p "${TRIVY_CACHE_HOST_DIR}" 2>/dev/null || [ ! -w "${TRIVY_CACHE_HOST_DIR}" ]; then
+if ! mkdir -p "${TRIVY_CACHE_HOST_DIR}" 2>/dev/null || [ ! -w "${TRIVY_CACHE_HOST_DIR}" ] || [ -L "${TRIVY_CACHE_HOST_DIR}" ] || [ ! -O "${TRIVY_CACHE_HOST_DIR}" ]; then
   TRIVY_CACHE_HOST_DIR="${TMPDIR:-/tmp}/.qa11x_trivy_cache_$(id -u 2>/dev/null || echo 0)"
+  if [ -L "${TRIVY_CACHE_HOST_DIR}" ]; then
+    echo "❌ [Trivy] Caché temporal insegura (symlink detectado): ${TRIVY_CACHE_HOST_DIR}" >&2
+    exit 1
+  fi
   mkdir -p "${TRIVY_CACHE_HOST_DIR}"
+  if [ -L "${TRIVY_CACHE_HOST_DIR}" ] || [ ! -d "${TRIVY_CACHE_HOST_DIR}" ] || [ ! -O "${TRIVY_CACHE_HOST_DIR}" ]; then
+    echo "❌ [Trivy] Caché temporal insegura (propietario o tipo inválido): ${TRIVY_CACHE_HOST_DIR}" >&2
+    exit 1
+  fi
+  chmod 700 "${TRIVY_CACHE_HOST_DIR}"
+else
+  chmod 700 "${TRIVY_CACHE_HOST_DIR}" 2>/dev/null || true
 fi
 TRIVY_DB_REPOS="public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2"
 TRIVY_SKIP_DIRS="node_modules,.git,dist,target,graphify-out,vendor,.venv"
@@ -285,10 +296,10 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-TRIVY_DOCKER_FLAGS=(run --rm --restart=no --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --memory=1g --pids-limit=256 --tmpfs '/tmp:size=64M,noexec,nosuid,nodev' -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache -v "${REPO_ROOT}:/app:ro" -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" -w /app "${TRIVY_IMAGE}")
+TRIVY_DOCKER_COMMON=(--rm --restart=no --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --memory=1g --pids-limit=256 --tmpfs '/tmp:size=64M,noexec,nosuid,nodev' -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache -v "${REPO_ROOT}:/app:ro" -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" -w /app)
 
-# 1. Escaneo de misconfiguraciones IaC (Pass-Quiet / Fail-Verbose)
-if ! IAC_OUT=$(docker "${TRIVY_DOCKER_FLAGS[@]}" config . --quiet "${TRIVY_CONFIG_ARGS[@]}" --severity HIGH,CRITICAL --exit-code 1 2>&1); then
+# 1. Escaneo de misconfiguraciones IaC 100% offline (--network none, Pass-Quiet / Fail-Verbose)
+if ! IAC_OUT=$(docker run --network none "${TRIVY_DOCKER_COMMON[@]}" "${TRIVY_IMAGE}" config . --quiet "${TRIVY_CONFIG_ARGS[@]}" --severity HIGH,CRITICAL --exit-code 1 2>&1); then
   echo "❌ [Trivy IaC] Misconfiguraciones HIGH/CRITICAL detectadas:" >&2
   echo "${IAC_OUT}" >&2
   exit 1
@@ -299,8 +310,8 @@ if [ -f "${REPO_ROOT}/.openvex.json" ]; then
   TRIVY_VEX_ARGS=(--vex .openvex.json)
 fi
 
-# 2. Escaneo de vulnerabilidades HIGH/CRITICAL (CVEs) en lockfiles y dependencias locales
-if ! FS_OUT=$(docker "${TRIVY_DOCKER_FLAGS[@]}" fs . --quiet --scanners vuln "${TRIVY_CONFIG_ARGS[@]}" ${TRIVY_VEX_ARGS[@]+"${TRIVY_VEX_ARGS[@]}"} --db-repository "${TRIVY_DB_REPOS}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1 2>&1); then
+# 2. Escaneo de vulnerabilidades HIGH/CRITICAL (CVEs) en lockfiles y dependencias locales (requiere red para trivy-db)
+if ! FS_OUT=$(docker run "${TRIVY_DOCKER_COMMON[@]}" "${TRIVY_IMAGE}" fs . --quiet --scanners vuln "${TRIVY_CONFIG_ARGS[@]}" ${TRIVY_VEX_ARGS[@]+"${TRIVY_VEX_ARGS[@]}"} --db-repository "${TRIVY_DB_REPOS}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1 2>&1); then
   echo "❌ [Trivy FS] Vulnerabilidades HIGH/CRITICAL detectadas:" >&2
   echo "${FS_OUT}" >&2
   exit 1

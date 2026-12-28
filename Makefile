@@ -9,7 +9,7 @@ PROJECT_DIR ?= $(CURDIR)
 QA_UID ?= $(shell id -u)
 QA_GID ?= $(shell id -g)
 QA_BASH_IMAGE ?= sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d
-QA_DEB_IMAGE ?= ubuntu:24.04
+QA_DEB_IMAGE ?=
 export QA_UID QA_GID
 
 qa-shell-lint:
@@ -58,7 +58,7 @@ qa-integration:
 qa-mutation:
 	@echo "🧬 [11X] Running blocking Mutation Testing gate (mutmut MSI >= 85%)..."
 	@docker compose --project-directory "$(PROJECT_DIR)" -f "$(COMPOSE_FILE)" run --rm -T -u "$(QA_UID):$(QA_GID)" $(SERVICE_NAME) \
-		bash -euo pipefail -c 'mkdir -p /tmp/mut_work && cp -r /app/pyproject.toml /app/mutmut_gates.py /app/src /app/tests /app/config /app/debian /app/architecture /app/.agents /app/.github /app/scripts /app/specs /app/.qa-11x.json /app/README.md /app/Makefile /app/CHANGELOG.md /app/docker-compose.qa.yml /tmp/mut_work/ && cd /tmp/mut_work && python3 mutmut_gates.py'
+		bash -euo pipefail -c 'ulimit -c 0 && mkdir -p /tmp/mut_work && cp -r /app/pyproject.toml /app/mutmut_gates.py /app/src /app/tests /app/config /app/debian /app/architecture /app/.agents /app/.github /app/scripts /app/specs /app/.qa-11x.json /app/README.md /app/Makefile /app/CHANGELOG.md /app/docker-compose.qa.yml /tmp/mut_work/ && cd /tmp/mut_work && python3 mutmut_gates.py'
 
 qa-lab:
 	@echo "🔬 [11X] Running external myapt-lab Ground-Truth Harness (32/32 offline scenarios)..."
@@ -69,12 +69,17 @@ qa-lab:
 	fi
 
 qa-deb:
-	@echo "📦 [11X] Running offline Debian .deb build + lintian + install smoke check..."
-	@docker run --rm --restart=no --network none --cap-drop=ALL --security-opt=no-new-privileges:true \
+	@echo "📦 [11X] Running offline Debian .deb build + lintian + chrootless install smoke check..."
+	@case "$(QA_DEB_IMAGE)" in \
+		*@sha256:[0-9a-f]*) ;; \
+		*) echo "❌ [11X] QA_DEB_IMAGE must be a pre-built @sha256-pinned Debian packaging image (debhelper, dh-python, pybuild-plugin-pyproject, python3-wheel, lintian)." >&2; exit 2 ;; \
+	esac
+	@docker run --rm --restart=no --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
 		--memory=1g --pids-limit=256 --tmpfs /tmp:size=512M,exec,nosuid,nodev \
+		-u "$(QA_UID):$(QA_GID)" -e HOME=/tmp \
 		-v "$(PROJECT_DIR):/src:ro" -w /tmp \
 		"$(QA_DEB_IMAGE)" \
-		bash -euo pipefail -c 'command -v dpkg-buildpackage >/dev/null && command -v dh >/dev/null || { echo "❌ QA_DEB_IMAGE ($(QA_DEB_IMAGE)) missing dpkg-buildpackage/dh" >&2; exit 1; }; cp -r /src /tmp/myapt-pkg && cd /tmp/myapt-pkg && dpkg-buildpackage -us -uc -b && deb="../myapt_"*"_all.deb" && if command -v lintian >/dev/null; then lintian --fail-on error $$deb; fi && dpkg -i $$deb && /usr/bin/myapt --version && /usr/bin/myapt context --json >/dev/null'
+		bash -euo pipefail -c 'for tool in dpkg-buildpackage dh lintian; do command -v "$$tool" >/dev/null || { echo "❌ QA_DEB_IMAGE missing required tool: $$tool" >&2; exit 1; }; done; mkdir -p /tmp/myapt-pkg /tmp/rootfs/var/lib/dpkg/{info,updates,triggers} && : >/tmp/rootfs/var/lib/dpkg/status && tar -C /src --exclude=.git -cf - . | tar -C /tmp/myapt-pkg -xf - && cd /tmp/myapt-pkg && dpkg-buildpackage -us -uc -b && shopt -s nullglob && deb_files=(../myapt_*_all.deb) && (( $${#deb_files[@]} == 1 )) && deb="$${deb_files[0]}" && lintian --fail-on error "$$deb" && dpkg --root=/tmp/rootfs --admindir=/tmp/rootfs/var/lib/dpkg --force-not-root --force-depends --force-script-chrootless -i "$$deb" && PYTHONPATH=/tmp/rootfs/usr/lib/python3/dist-packages /tmp/rootfs/usr/bin/myapt --version && PYTHONPATH=/tmp/rootfs/usr/lib/python3/dist-packages /tmp/rootfs/usr/bin/myapt context --json >/dev/null && dpkg --root=/tmp/rootfs --admindir=/tmp/rootfs/var/lib/dpkg --force-not-root --force-depends --force-script-chrootless --purge myapt'
 
 qa-ci: qa-lint qa-scripts-test qa-unit qa-integration
 	@echo "✅ [11X] Local Pre-Commit QA Parity (lint + scripts-test + unit + integration) passed."

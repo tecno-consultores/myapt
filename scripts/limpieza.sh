@@ -8,8 +8,8 @@ export LC_ALL=C
 set -Eeuo pipefail
 shopt -s inherit_errexit
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 cd "${REPO_ROOT}"
 
 QUIET=false
@@ -171,7 +171,7 @@ ${meta}
 EOF
     case "${wdir}" in
       "" | "<no value>") continue ;;
-      "${REPO_ROOT}" | "${REPO_ROOT}/"* | "${HOME}/.cache/qa_mcp_cleanroom_"* | /tmp/qa_mcp_cleanroom_* | "${TMPDIR:-/tmp}/qa_mcp_cleanroom_"* | /tmp/qa-11x-* | "${TMPDIR:-/tmp}/qa-11x-"* | /tmp/qa11x-* | "${TMPDIR:-/tmp}/qa11x-"*)
+      "${REPO_ROOT}" | "${REPO_ROOT}/"*)
         if [ "${cstatus}" = "restarting" ]; then
           docker update --restart=no "${cid}" >/dev/null 2>&1 || true
         fi
@@ -189,45 +189,7 @@ EOF
   done
 fi
 
-# 2. Purga determinista de restos efímeros en caché del usuario y directorios temporales
-tmp_base="${TMPDIR:-/tmp}"
-rm -rf \
-  "${HOME}/.cache/qa_mcp_cleanroom_"* \
-  "${tmp_base}/qa_mcp_cleanroom_"* /tmp/qa_mcp_cleanroom_* \
-  "${tmp_base}/qa-11x-last-failure.json" /tmp/qa-11x-last-failure.json \
-  "${tmp_base}/qa11x-certify."* /tmp/qa11x-certify.* \
-  "${tmp_base}/qa-11x-mcp-example-e2e-"* /tmp/qa-11x-mcp-example-e2e-* \
-  "${tmp_base}/qa-11x-"* /tmp/qa-11x-* \
-  "${tmp_base}/qa11x-"* /tmp/qa11x-* \
-  "${tmp_base}/qa11x_"* /tmp/qa11x_* \
-  "${tmp_base}/qa_install_skill_test_"* /tmp/qa_install_skill_test_* \
-  "${tmp_base}/qa_blueprint_test_"* /tmp/qa_blueprint_test_* \
-  "${tmp_base}/qa-t14-resilience-"* /tmp/qa-t14-resilience-* \
-  "${tmp_base}/qa-prompt-guard-e2e-"* /tmp/qa-prompt-guard-e2e-* \
-  "${tmp_base}/qa-inspect-test-"* /tmp/qa-inspect-test-* \
-  "${tmp_base}/qa-reconcile-agents-test-"* /tmp/qa-reconcile-agents-test-* \
-  "${tmp_base}/qa-init-agents-test-"* /tmp/qa-init-agents-test-* \
-  "${tmp_base}/qa-tools-test-"* /tmp/qa-tools-test-* \
-  "${tmp_base}/qa-fetcher-test-"* /tmp/qa-fetcher-test-* \
-  "${tmp_base}/qa-18-test-"* /tmp/qa-18-test-* \
-  "${tmp_base}/qa-evolution-test-"* /tmp/qa-evolution-test-* \
-  "${tmp_base}/qa-merger-test-"* /tmp/qa-merger-test-* \
-  "${tmp_base}/qa-calm-"* /tmp/qa-calm-* \
-  "${tmp_base}/mcp-edge-tests-"* /tmp/mcp-edge-tests-* \
-  "${tmp_base}/mcp-sec-test-"* /tmp/mcp-sec-test-* \
-  "${tmp_base}/mcp-gate-test-"* /tmp/mcp-gate-test-* \
-  "${tmp_base}/mcp-runner-test-"* /tmp/mcp-runner-test-* \
-  "${tmp_base}/smoke_fastapi_"* /tmp/smoke_fastapi_* \
-  "${tmp_base}/smoke_vue3_"* /tmp/smoke_vue3_* \
-  "${tmp_base}/smoke_react-frontend_"* /tmp/smoke_react-frontend_* \
-  "${tmp_base}/smoke_node-backend_"* /tmp/smoke_node-backend_* \
-  "${tmp_base}/smoke_python_"* /tmp/smoke_python_* \
-  "${tmp_base}/smoke_php_"* /tmp/smoke_php_* \
-  "${tmp_base}/smoke_bash-scripts_"* /tmp/smoke_bash-scripts_* \
-  "${tmp_base}/graphify_ast."*".log" /tmp/graphify_ast.*.log \
-  "${tmp_base}/graphify_ast_"*.log /tmp/graphify_ast_*.log 2>/dev/null || true
-
-# 3. Purga en raíz y subcarpetas (monorepos, stacks y arnés example/)
+# 2. Purga en raíz y subcarpetas estrictamente acotada al workspace actual (sin tocar /tmp ni cachés de otros repos)
 # Nota: Se preservan mcp-server/dist, .qa-11x-version, .agents/ACTIVE_TASK.md, .agents/.cache/{session_checkpoint,certify_state}.json y graphify-out/{graph.json,GRAPH_REPORT.md,graph.html,manifest.json}
 rm -f ./ACTIVE_TASK.md 2>/dev/null || true
 clean_scope_dir "." "false"
@@ -348,8 +310,7 @@ if [ "${DEEP_CLEAN}" = true ]; then
   rm -rf .agents/backups .agents/proposals .agents/.qa-evidence.json \
     .agents/.cache/coverage .agents/.cache/tmp .agents/.cache/sarif .agents/artifacts \
     ./*/.agents/backups ./*/.agents/proposals ./*/.agents/.qa-evidence.json \
-    ./*/.agents/.cache/coverage ./*/.agents/.cache/tmp ./*/.agents/.cache/sarif \
-    "${HOME}/.cache/qa-11x-blueprints" "${tmp_base}/.qa11x_trivy_cache_"* /tmp/.qa11x_trivy_cache_* 2>/dev/null || true
+    ./*/.agents/.cache/coverage ./*/.agents/.cache/tmp ./*/.agents/.cache/sarif 2>/dev/null || true
   find . \
     \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "vendor" \) -prune \
     -o -type f \( -name "*.11x-backup" -o -name "*.11x-incoming" \) \

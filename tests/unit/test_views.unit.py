@@ -10,8 +10,15 @@ from pathlib import Path
 
 import pytest
 
+from myapt._queries import run_list
 from myapt.errors import ExitCode, MyAptError
-from myapt.models import AptCommandSpec, DownloadConfig, HostGridConfig, MyAptConfig
+from myapt.models import (
+    AptCommandSpec,
+    DefaultsConfig,
+    DownloadConfig,
+    HostGridConfig,
+    MyAptConfig,
+)
 from myapt.views import (
     SystemProbe,
     detect_dpkg_zstd_support,
@@ -415,3 +422,106 @@ def test_req015_search_policy_list_and_repos(tmp_path: Path) -> None:
     with pytest.raises(MyAptError) as exc_bad_mode:
         view_list("unknown-mode", probe=probe)
     assert exc_bad_mode.value.exit_code == ExitCode.USAGE_ERROR
+
+
+def test_req015_multiarch_installed_lookup_in_search_and_manual(
+    tmp_path: Path,
+) -> None:
+    """REQ-015: Multi-Arch pkg:arch entries match bare names in search and manual list."""
+    responses = {
+        ("dpkg-query", "-W"): subprocess.CompletedProcess(
+            [],
+            0,
+            "zlib1g:amd64\t1:1.3.dfsg-3.1ubuntu2\tinstall ok installed\n"
+            "curl\t8.5.0\tinstall ok installed\n",
+            "",
+        ),
+        ("apt-cache", "search"): subprocess.CompletedProcess(
+            [],
+            0,
+            "zlib1g - compression library - runtime\n"
+            "zlib1g-dev - compression library - development\n"
+            "zlib1g:i386 - 32-bit compression library\n",
+            "",
+        ),
+        ("apt-mark", "showmanual"): subprocess.CompletedProcess(
+            [], 0, "zlib1g\ncurl\nuninstalled-manual\n", ""
+        ),
+    }
+    probe = _make_fake_probe(tmp_path, responses)
+
+    s_inst = view_search("zlib1g", installed_only=True, probe=probe)
+    assert s_inst["items"] == [
+        {
+            "name": "zlib1g",
+            "version": "1:1.3.dfsg-3.1ubuntu2",
+            "installed": True,
+            "summary": "compression library - runtime",
+        }
+    ]
+
+    s_all = view_search("zlib1g", installed_only=False, probe=probe)
+    by_name = {item["name"]: item for item in s_all["items"]}
+    assert by_name["zlib1g"]["installed"] is True
+    assert by_name["zlib1g-dev"]["installed"] is False
+    assert by_name["zlib1g:i386"]["installed"] is False
+    assert by_name["zlib1g:i386"]["version"] == ""
+
+    manual = view_list("manual", probe=probe)
+    manual_map = {item["name"]: item["version"] for item in manual["items"]}
+    assert manual_map == {
+        "zlib1g": "1:1.3.dfsg-3.1ubuntu2",
+        "curl": "8.5.0",
+        "uninstalled-manual": "",
+    }
+
+    installed = view_list("installed", probe=probe)
+    assert installed["items"] == [
+        {"name": "curl", "version": "8.5.0"},
+        {"name": "zlib1g:amd64", "version": "1:1.3.dfsg-3.1ubuntu2"},
+    ]
+
+
+def test_req004_req015_list_upgradable_passes_mandatory_apt_options(
+    tmp_path: Path,
+) -> None:
+    """REQ-004 / REQ-015: _list_upgradable invokes apt-get with mandatory -o options."""
+    captured: list[tuple[str, ...]] = []
+
+    def recording_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        captured.append(spec.args)
+        return subprocess.CompletedProcess(
+            list(spec.args),
+            0,
+            "Inst openssl [1.0] (1.1 Debian:12/bookworm-security [amd64])\n",
+            "",
+        )
+
+    probe = SystemProbe(
+        os_release_path=tmp_path / "os-release",
+        sources_list_path=tmp_path / "sources.list",
+        sources_dir=tmp_path / "sources.list.d",
+        keyrings_dir=tmp_path / "keyrings",
+        reboot_required_path=tmp_path / "reboot-required",
+        apt_cache_dir=tmp_path,
+        root_dir=tmp_path,
+        proc_root=tmp_path / "no-proc",
+        lock_paths=(),
+        runner=recording_runner,
+    )
+    res = view_list("upgradable", probe=probe)
+    assert res["items"] == [{"name": "openssl"}]
+    assert len(captured) == 1
+    args = captured[0]
+    assert args[0] == "apt-get"
+    assert "Dpkg::Options::=--force-confdef" in args
+    assert "Dpkg::Options::=--force-confold" in args
+    assert "DPkg::Lock::Timeout=60" in args
+    assert "Dpkg::Progress-Fancy=0" in args
+    assert "Acquire::Retries=3" in args
+    assert args[-2:] == ("-s", "upgrade")
+
+    custom_cfg = MyAptConfig(defaults=DefaultsConfig(lock_timeout_sec=15))
+    sec_res = run_list("security", recording_runner, config=custom_cfg)
+    assert sec_res["items"] == [{"name": "openssl"}]
+    assert "DPkg::Lock::Timeout=15" in captured[1]

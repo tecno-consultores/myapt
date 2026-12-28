@@ -19,14 +19,18 @@ from myapt.errors import ExitCode, MyAptError
 from myapt.models import (
     AptCommandSpec,
     AutoremoveRequest,
+    FixRequest,
     InstallRequest,
     LoggingConfig,
     MyAptConfig,
+    PlanResult,
     RemoveRequest,
     UpgradeRequest,
 )
 from myapt.ops import (
     OpsEnv,
+    _apply_upgrade,
+    _UpgradePlan,
     op_autoremove,
     op_clean,
     op_fix,
@@ -318,3 +322,381 @@ def test_req021_packaging_guard_g5_invariants() -> None:
     assert "PYBUILD_DISABLE=test" in rules
     assert not Path("debian/templates").exists()
     assert not Path("debian/config").exists()
+
+
+def test_req004_req014_req017_op_fix_live_order_and_dry_run_readonly(
+    tmp_path: Path,
+) -> None:
+    """REQ-004/014/017: Live op_fix runs dpkg --force-conf* --configure -a before -s -f install; dry-run stays RO."""
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+
+    # Live order: dpkg --force-confdef --force-confold --configure -a -> -s -f install -> -y -f install
+    live_calls: list[tuple[str, ...]] = []
+    live_env = _make_ops_env(tmp_path / "live", live_calls, {})
+    res = op_fix(cfg, env=live_env)
+    assert res["fixed"] is True
+    assert len(live_calls) == 3
+    assert live_calls[0] == (
+        "dpkg",
+        "--force-confdef",
+        "--force-confold",
+        "--configure",
+        "-a",
+    )
+    assert live_calls[1][0] == "apt-get"
+    assert live_calls[1][-3:] == ("-s", "-f", "install")
+    assert live_calls[2][0] == "apt-get"
+    assert live_calls[2][-3:] == ("-y", "-f", "install")
+
+    # Guardrail blocks -y -f install AFTER dpkg --configure -a and -s -f install
+    guard_calls: list[tuple[str, ...]] = []
+    guard_env = _make_ops_env(
+        tmp_path / "guard",
+        guard_calls,
+        {"-s -f install": "Remv victim-pkg [1.0]\n"},
+    )
+    with pytest.raises(MyAptError) as exc_rm:
+        op_fix(cfg, env=guard_env)
+    assert exc_rm.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+    assert exc_rm.value.data["guardrail"] == "unexpected_removals"
+    assert len(guard_calls) == 2
+    assert guard_calls[0][0] == "dpkg"
+    assert guard_calls[1][-3:] == ("-s", "-f", "install")
+
+    # Dry-run stays strictly read-only (0 dpkg calls, 0 log writes) and still enforces guards
+    dry_calls: list[tuple[str, ...]] = []
+    dry_log_dir = tmp_path / "fix-dry-logs"
+    dry_base = _make_ops_env(tmp_path / "dry", dry_calls, {})
+    dry_env = OpsEnv(
+        runner_env=RunnerEnv(
+            runner=dry_base.runner_env.runner,
+            which=lambda _c: None,
+            reboot_required_path=tmp_path / "no-reboot",
+            log_dir_override=dry_log_dir,
+        ),
+        download_env=dry_base.download_env,
+    )
+    dry_res = op_fix(cfg, request=FixRequest(dry_run=True), env=dry_env)
+    assert dry_res["dry_run"] is True
+    assert len(dry_calls) == 1
+    assert dry_calls[0][-3:] == ("-s", "-f", "install")
+    assert not dry_log_dir.exists()
+
+    # Failing dpkg --configure -a stops immediately at stage="dpkg"
+    fail_calls: list[tuple[str, ...]] = []
+
+    def _fail_dpkg(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        fail_calls.append(spec.args)
+        return subprocess.CompletedProcess(
+            list(spec.args), 1, "", "dpkg: error processing package broken\n"
+        )
+
+    fail_env = OpsEnv(
+        runner_env=RunnerEnv(
+            runner=_fail_dpkg,
+            which=lambda _c: None,
+            log_dir_override=tmp_path / "fail-logs",
+        )
+    )
+    with pytest.raises(MyAptError) as exc_dpkg:
+        op_fix(cfg, env=fail_env)
+    assert exc_dpkg.value.exit_code == ExitCode.GENERIC_ERROR
+    assert exc_dpkg.value.data["stage"] == "dpkg"
+    assert len(fail_calls) == 1
+
+
+def _find_call_with_token(
+    calls: list[tuple[str, ...]],
+    token: str,
+) -> tuple[str, ...]:
+    for call in calls:
+        if token in call:
+            return call
+    raise AssertionError(f"Missing expected token {token!r} in {calls!r}")
+
+
+def test_req014_req017_op_upgrade_security_only_targets_and_kept_back(
+    tmp_path: Path,
+) -> None:
+    """REQ-014/017: security_only passes initial targets (not transitive deps) and keeps kept_back."""
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+    calls: list[tuple[str, ...]] = []
+    env = _make_ops_env(
+        tmp_path / "transitive",
+        calls,
+        {
+            "-s upgrade": (
+                "The following packages have been kept back:\n"
+                "  linux-generic\n"
+                "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+                "Inst curl [8.0] (8.1 Ubuntu:24.04/noble-updates [amd64])\n"
+            ),
+            "-s install --only-upgrade": (
+                "Inst libssl3 [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+                "Inst openssl [3.0] (3.1 Ubuntu:24.04/noble-security [amd64])\n"
+            ),
+            "--print-uris": "",
+        },
+    )
+    upg = op_upgrade(UpgradeRequest(security_only=True), cfg, env=env)
+    assert upg["upgraded"] == 2
+    uri_call = _find_call_with_token(calls, "--print-uris")
+    exec_call = _find_call_with_token(calls, "--no-download")
+    assert uri_call[-4:] == ("install", "--only-upgrade", "--", "openssl")
+    assert exec_call[-4:] == ("install", "--only-upgrade", "--", "openssl")
+    assert "libssl3" not in uri_call
+    assert "libssl3" not in exec_call
+
+    # Empty security upgrade preserves kept_back in dry-run and skips execution in live mode
+    empty_calls: list[tuple[str, ...]] = []
+    empty_env = _make_ops_env(
+        tmp_path / "empty-sec",
+        empty_calls,
+        {
+            "-s upgrade": (
+                "The following packages have been kept back:\n"
+                "  linux-generic linux-headers-generic\n"
+                "Inst curl [8.0] (8.1 Ubuntu:24.04/noble-updates [amd64])\n"
+                "Remv unrelated-pkg [1.0]\n"
+            ),
+        },
+    )
+    dry_empty = op_upgrade(
+        UpgradeRequest(security_only=True, dry_run=True), cfg, env=empty_env
+    )
+    assert dry_empty["dry_run"] is True
+    assert dry_empty["to_upgrade"] == []
+    assert dry_empty["to_remove"] == []
+    assert dry_empty["kept_back"] == ["linux-generic", "linux-headers-generic"]
+
+    empty_calls.clear()
+    live_empty = op_upgrade(UpgradeRequest(security_only=True), cfg, env=empty_env)
+    assert live_empty["upgraded"] == 0
+    assert len(empty_calls) == 1
+
+    # Direct empty security_targets guard prevents empty `install --only-upgrade --`
+    guard_calls: list[tuple[str, ...]] = []
+    guard_env = _make_ops_env(tmp_path / "empty-target", guard_calls, {})
+    noop = _apply_upgrade(
+        UpgradeRequest(security_only=True),
+        _UpgradePlan(PlanResult("upgrade", to_install=("side-pkg",)), ()),
+        cfg,
+        guard_env,
+    )
+    assert noop["installed"] == 1
+    assert guard_calls == []
+
+
+def test_req014_req017_req018_cli_flag_forwarding_lifecycle(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-014/017/018: CLI forwards all lifecycle flags and HostGrid --allow-managed-host."""
+    agent_json = tmp_path / "agent.json"
+    agent_json.write_text('{"enrolled":true}\n', encoding="utf-8")
+    cfg_file = tmp_path / "hg.toml"
+    cfg_file.write_text(
+        f'[hostgrid]\nrespect_governance = true\nagent_config_path = "{agent_json}"\n',
+        encoding="utf-8",
+    )
+    cfg_file.chmod(0o644)
+    monkeypatch.setattr("myapt.config._check_root_owner_and_group", lambda *_a: None)
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+
+    captured: dict[str, object] = {}
+
+    def _cap(name: str, val: object) -> dict[str, object]:
+        captured[name] = val
+        return {"ok_stub": name}
+
+    monkeypatch.setattr(
+        "myapt.cli.op_install", lambda req, _c, env=None: _cap("install", req)
+    )
+    monkeypatch.setattr(
+        "myapt.cli.op_upgrade", lambda req, _c, env=None: _cap("upgrade", req)
+    )
+    monkeypatch.setattr(
+        "myapt.cli.op_remove", lambda req, _c, env=None: _cap("remove", req)
+    )
+    monkeypatch.setattr(
+        "myapt.cli.op_autoremove", lambda req, _c, env=None: _cap("autoremove", req)
+    )
+    monkeypatch.setattr(
+        "myapt.cli.op_clean",
+        lambda _c, *, autoclean=False, dry_run=False, env=None: _cap(
+            "clean", (autoclean, dry_run)
+        ),
+    )
+    monkeypatch.setattr(
+        "myapt.cli.op_fix",
+        lambda _c, *, dry_run=False, request=None, env=None: _cap("fix", request),
+    )
+
+    cases = [
+        [
+            "--config",
+            str(cfg_file),
+            "install",
+            "curl",
+            "--update",
+            "--clean",
+            "--no-recommends",
+            "--download-only",
+            "--allow-removals",
+            "--allow-protected",
+            "--json",
+        ],
+        [
+            "--config",
+            str(cfg_file),
+            "upgrade",
+            "--full",
+            "--security-only",
+            "--allow-removals",
+            "--allow-protected",
+            "--allow-managed-host",
+            "--json",
+        ],
+        [
+            "--config",
+            str(cfg_file),
+            "remove",
+            "curl",
+            "--purge",
+            "--autoremove",
+            "--yes",
+            "--allow-protected",
+            "--allow-managed-host",
+            "--json",
+        ],
+        [
+            "--config",
+            str(cfg_file),
+            "autoremove",
+            "--purge",
+            "--yes",
+            "--allow-protected",
+            "--allow-managed-host",
+            "--json",
+        ],
+        ["--config", str(cfg_file), "clean", "--autoclean", "--json"],
+        [
+            "--config",
+            str(cfg_file),
+            "fix",
+            "--allow-removals",
+            "--allow-protected",
+            "--allow-managed-host",
+            "--json",
+        ],
+    ]
+    for argv in cases:
+        assert main(argv, env={}) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    assert captured["install"] == InstallRequest(
+        packages=("curl",),
+        update=True,
+        clean=True,
+        no_recommends=True,
+        download_only=True,
+        allow_removals=True,
+        allow_protected=True,
+        dry_run=False,
+    )
+    assert captured["upgrade"] == UpgradeRequest(
+        full=True,
+        security_only=True,
+        allow_removals=True,
+        allow_protected=True,
+        dry_run=False,
+    )
+    assert captured["remove"] == RemoveRequest(
+        packages=("curl",),
+        purge=True,
+        autoremove=True,
+        allow_protected=True,
+        dry_run=False,
+    )
+    assert captured["autoremove"] == AutoremoveRequest(
+        purge=True, allow_protected=True, dry_run=False
+    )
+    assert captured["clean"] == (True, False)
+    assert captured["fix"] == FixRequest(
+        allow_removals=True, allow_protected=True, dry_run=False
+    )
+
+
+def test_req014_ops_native_install_and_dry_update_skip(tmp_path: Path) -> None:
+    """REQ-014: Live apt-native install omits --no-download; dry-run skips --update."""
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+    native_calls: list[tuple[str, ...]] = []
+    native_env = _make_ops_env(
+        tmp_path / "native-live",
+        native_calls,
+        {
+            "-s install": "Inst curl (8.5 Ubuntu:24.04/noble [amd64])\n",
+            "--print-uris": "'http://127.0.0.1/curl.deb' curl.deb 16 MD5SUM:deadbeef\n",
+        },
+    )
+    inst = op_install(InstallRequest(("curl",)), cfg, env=native_env)
+    assert inst["download_engine"] == "apt-native"
+    install_cmd = native_calls[-1]
+    assert "-y" in install_cmd
+    assert "--no-download" not in install_cmd
+
+    dry_u_calls: list[tuple[str, ...]] = []
+    dry_u_env = _make_ops_env(
+        tmp_path / "dry-upd",
+        dry_u_calls,
+        {"-s install": "Inst curl (8.5 Ubuntu:24.04/noble [amd64])\n"},
+    )
+    op_install(InstallRequest(("curl",), update=True, dry_run=True), cfg, env=dry_u_env)
+    assert all("update" not in c for c in dry_u_calls)
+
+
+def test_req014_ops_plain_variants_and_failed_update_check(tmp_path: Path) -> None:
+    """REQ-014: Cover non-purge remove/autoremove, plain clean, missing cache, and update-check fail."""
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+    plain_calls: list[tuple[str, ...]] = []
+    plain_env = _make_ops_env(
+        tmp_path / "plain",
+        plain_calls,
+        {
+            "-s remove": "Remv old-pkg [1.0]\n",
+            "-s autoremove": "Remv orphan-pkg [1.0]\n",
+        },
+    )
+    (plain_env.download_env.cache_dir / "keep.txt").write_bytes(b"ignore-me")
+    (plain_env.download_env.cache_dir / "pkg.deb").write_bytes(b"12345")
+    assert op_clean(cfg, dry_run=True, env=plain_env)["reclaimable_bytes"] == 5
+    clean_res = op_clean(cfg, autoclean=False, env=plain_env)
+    assert clean_res["autoclean"] is False
+    assert clean_res["freed_bytes"] == 5
+    assert plain_calls[-1][-1] == "clean"
+
+    rm = op_remove(RemoveRequest(("old-pkg",)), cfg, env=plain_env)
+    assert rm["purged"] is False
+    assert plain_calls[-1][-3:] == ("remove", "--", "old-pkg")
+
+    auto = op_autoremove(AutoremoveRequest(), cfg, env=plain_env)
+    assert auto["purged"] is False
+    assert plain_calls[-1][-1] == "autoremove"
+
+    def _upd_check_fail(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        rc = 100 if "-s" in spec.args else 0
+        return subprocess.CompletedProcess(list(spec.args), rc, "", "")
+
+    no_cache_env = OpsEnv(
+        runner_env=RunnerEnv(
+            runner=_upd_check_fail,
+            which=lambda _c: None,
+            log_dir_override=tmp_path / "u-logs",
+        ),
+        download_env=DownloadEnv(cache_dir=tmp_path / "missing-cache"),
+    )
+    assert op_clean(cfg, dry_run=True, env=no_cache_env)["reclaimable_bytes"] == 0
+    upd_res = op_update(cfg, env=no_cache_env)
+    assert upd_res["upgradable"] == 0
+    assert upd_res["security_upgradable"] == 0

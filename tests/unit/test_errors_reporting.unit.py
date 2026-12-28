@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from myapt.errors import ExitCode, MyAptError, redact_mapping, redact_secrets
 from myapt.models import CommandEnvelope, GlobalOptions
 from myapt.reporting import (
@@ -72,9 +74,11 @@ def test_req022_redact_mapping_and_error() -> None:
 
 def test_req003_json_and_color_env_detection() -> None:
     """REQ-003 / REQ-001: MYAPT_JSON=1 and NO_COLOR flags are honored."""
+    assert QUIET_OK_MAX_BYTES == 512
     assert is_json_mode(True, {}) is True
     assert is_json_mode(False, {"MYAPT_JSON": "1"}) is True
     assert is_json_mode(False, {"MYAPT_JSON": "true"}) is True
+    assert is_json_mode(False, {"MYAPT_JSON": "  YES  "}) is True
     assert is_json_mode(False, {"MYAPT_JSON": "0"}) is False
     assert is_color_disabled(True, {}) is True
     assert is_color_disabled(False, {"NO_COLOR": ""}) is True
@@ -250,3 +254,251 @@ def test_req003_human_ultra_compact_and_format_dispatch() -> None:
     as_json = format_output(ok_env, GlobalOptions(json_output=True))
     assert json.loads(as_json)["schema_version"] == "1.0"
     assert envelope_to_dict(fail_env)["exit_code"] == 6
+
+
+def test_req003_pretty_enforces_max_bytes_and_compact_fallback() -> None:
+    """REQ-003: --pretty never bypasses --max-bytes and falls back to compact when needed."""
+    env_list = CommandEnvelope(
+        command="search",
+        ok=True,
+        exit_code=ExitCode.OK,
+        data={"items": [{"name": f"pkg-{i}", "summary": "desc"} for i in range(60)]},
+    )
+    pretty_capped = serialize_json(
+        env_list, GlobalOptions(json_output=True, pretty=True, max_bytes=300)
+    )
+    assert len(pretty_capped.encode("utf-8")) <= 300
+    assert "\n  " in pretty_capped
+    parsed = json.loads(pretty_capped)
+    assert parsed["data"]["truncated"] is True
+    assert len(parsed["data"]["items"]) >= 1
+
+    env_untrim = CommandEnvelope(
+        command="context",
+        ok=True,
+        exit_code=ExitCode.OK,
+        data={f"k{i}": i for i in range(40)},
+    )
+    fallback = serialize_json(
+        env_untrim, GlobalOptions(json_output=True, pretty=True, max_bytes=160)
+    )
+    assert len(fallback.encode("utf-8")) <= 160
+    assert "\n" not in fallback
+    assert json.loads(fallback)["data"] == {"truncated": True}
+
+    multi_err = CommandEnvelope(
+        command="install",
+        ok=False,
+        exit_code=ExitCode.GENERIC_ERROR,
+        data={"stage": "dpkg"},
+        errors=("primary error message", "secondary overflow " + ("E" * 160)),
+    )
+    trimmed_err = serialize_json(
+        multi_err, GlobalOptions(json_output=True, max_bytes=160)
+    )
+    assert len(trimmed_err.encode("utf-8")) <= 160
+    err_doc = json.loads(trimmed_err)
+    assert err_doc["errors"] == ["primary error message"]
+    assert "hints" not in err_doc
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["missing", "guarded_removals", "protected_packages", "services_to_restart"],
+)
+def test_req003_truncatable_keys_trim_without_wiping_data(key: str) -> None:
+    """REQ-003 / REQ-013 / REQ-014 / REQ-015: New list keys trim cleanly under --max-bytes."""
+    env = CommandEnvelope(
+        command="plan",
+        ok=True,
+        exit_code=ExitCode.OK,
+        data={"keep": 1, key: [f"entry-{i:03d}" for i in range(60)]},
+    )
+    out = serialize_json(env, GlobalOptions(json_output=True, max_bytes=260))
+    assert len(out.encode("utf-8")) <= 260
+    doc = json.loads(out)
+    assert doc["data"]["keep"] == 1
+    assert doc["data"]["truncated"] is True
+    assert key in doc["data"]
+
+
+def test_req003_quiet_ok_preserves_services_locks_and_honors_max_bytes() -> None:
+    """REQ-003 / REQ-014: --quiet-ok preserves non-empty services_to_restart/active_locks and respects --max-bytes."""
+    orig_svcs = ["nginx.service"]
+    svc_env = CommandEnvelope(
+        command="install",
+        ok=True,
+        exit_code=ExitCode.OK,
+        data={
+            "installed": 2,
+            "ratio": 1.5,
+            "opt": None,
+            "services_to_restart": orig_svcs,
+            "packages": [f"pkg-{i}" for i in range(50)],
+        },
+    )
+    svc_out = serialize_json(svc_env, GlobalOptions(json_output=True, quiet_ok=True))
+    assert len(svc_out.encode("utf-8")) <= QUIET_OK_MAX_BYTES
+    svc_doc = json.loads(svc_out)
+    assert svc_doc["data"]["installed"] == 2
+    assert svc_doc["data"]["ratio"] == 1.5
+    assert svc_doc["data"]["opt"] is None
+    assert svc_doc["data"]["services_to_restart"] == ["nginx.service"]
+    assert "packages" not in svc_doc["data"]
+
+    lock_item = {"path": "/var/lib/dpkg/lock", "pid": 42, "process": "apt-get"}
+    lock_env = CommandEnvelope(
+        command="context",
+        ok=True,
+        exit_code=ExitCode.OK,
+        data={
+            "distro": "ubuntu",
+            "active_locks": [lock_item],
+            "disk_free_mb": {"root": 999},
+        },
+    )
+    lock_out = serialize_json(lock_env, GlobalOptions(json_output=True, quiet_ok=True))
+    assert len(lock_out.encode("utf-8")) <= QUIET_OK_MAX_BYTES
+    lock_doc = json.loads(lock_out)
+    assert lock_doc["data"]["active_locks"] == [lock_item]
+    assert "disk_free_mb" not in lock_doc["data"]
+
+    many_list = [f"svc-{i:02d}.service" for i in range(40)]
+    many_svc = CommandEnvelope(
+        command="upgrade",
+        ok=True,
+        exit_code=ExitCode.OK,
+        data={"upgraded": 5, "services_to_restart": many_list},
+    )
+    many_out = serialize_json(many_svc, GlobalOptions(json_output=True, quiet_ok=True))
+    assert len(many_out.encode("utf-8")) <= QUIET_OK_MAX_BYTES
+    many_doc = json.loads(many_out)
+    assert many_doc["data"]["upgraded"] == 5
+    assert many_doc["data"]["truncated"] is True
+    assert len(many_doc["data"]["services_to_restart"]) > 0
+    assert len(many_list) == 40
+
+    capped_min = serialize_json(
+        many_svc, GlobalOptions(json_output=True, quiet_ok=True, max_bytes=300)
+    )
+    assert len(capped_min.encode("utf-8")) <= 300
+    assert json.loads(capped_min)["ok"] is True
+
+    capped_pretty = serialize_json(
+        many_svc,
+        GlobalOptions(json_output=True, quiet_ok=True, pretty=True, max_bytes=300),
+    )
+    assert len(capped_pretty.encode("utf-8")) <= 300
+    assert json.loads(capped_pretty)["ok"] is True
+
+    quiet_ok_only = format_output(
+        svc_env, GlobalOptions(json_output=False, quiet_ok=True)
+    )
+    assert json.loads(quiet_ok_only)["ok"] is True
+    quiet_fail = format_output(
+        CommandEnvelope("install", False, ExitCode.GENERIC_ERROR, errors=("boom",)),
+        GlobalOptions(json_output=False, quiet_ok=True),
+    )
+    assert "[FAIL] myapt install (exit 1)" in quiet_fail
+
+
+def test_req003_reporting_utf8_string_trim_and_quiet_ok_boundaries() -> None:
+    """REQ-003: Exact UTF-8 serialization, string/list trim boundaries, and quiet-ok fallback invariants."""
+    from myapt.reporting import (
+        _find_largest_list_key,
+        _find_largest_str_key,
+        _trim_largest_list,
+        _trim_largest_string,
+        build_quiet_ok_envelope,
+    )
+
+    utf_env = CommandEnvelope("context", True, ExitCode.OK, {"note": "café"})
+    min_raw = serialize_json(utf_env, GlobalOptions(json_output=True))
+    pretty_raw = serialize_json(utf_env, GlobalOptions(json_output=True, pretty=True))
+    assert "café" in min_raw
+    assert ", " not in min_raw
+    assert ": " not in min_raw
+    assert "café" in pretty_raw
+    assert '\n  "schema_version": "1.0"' in pretty_raw
+    assert '\n   "' not in pretty_raw
+    assert "errors" not in envelope_to_dict(utf_env)
+
+    assert _find_largest_list_key({"items": []}) == (None, 0)
+    assert _find_largest_list_key({"items": ["one"]}) == ("items", 1)
+    list_data: dict[str, object] = {"items": ["a", "b", "c", "d", "e", "f"]}
+    assert _trim_largest_list(list_data) is True
+    assert list_data["items"] == ["a", "b", "c"]
+
+    assert _find_largest_str_key({"note": "a" * 64}) == (None, 0)
+    assert _find_largest_str_key({"note": "a" * 65}) == ("note", 65)
+    str_data: dict[str, object] = {"note": "X" * 65}
+    assert _trim_largest_string(str_data) is True
+    assert str_data["note"] == ("X" * 32) + "..."
+    str_data_big: dict[str, object] = {"note": "Y" * 100}
+    assert _trim_largest_string(str_data_big) is True
+    assert str_data_big["note"] == ("Y" * 50) + "..."
+
+    partial_ok = CommandEnvelope(
+        "doctor", True, ExitCode.PARTIAL_OR_MISSING, {"checks": [{"id": "a"}]}
+    )
+    assert build_quiet_ok_envelope(partial_ok) is partial_ok
+
+    oversized_scalar = CommandEnvelope("install", True, ExitCode.OK, {"big": "Z" * 600})
+    fb_env = build_quiet_ok_envelope(oversized_scalar)
+    assert fb_env.command == "install"
+    assert fb_env.ok is True
+    assert fb_env.exit_code == ExitCode.OK
+    assert fb_env.data == {"ok": True, "truncated": True}
+
+    fit_env = CommandEnvelope(
+        "upgrade",
+        True,
+        ExitCode.OK,
+        {
+            "upgraded": 1,
+            "services_to_restart": [f"s{i:02d}.service" for i in range(45)],
+        },
+    )
+    fitted = build_quiet_ok_envelope(fit_env)
+    assert fitted.command == "upgrade"
+    assert fitted.ok is True
+    assert fitted.exit_code == ExitCode.OK
+    assert fitted.data["truncated"] is True
+
+    # Exact 512-byte quiet-ok boundary fits without falling back to truncated stub
+    base_len = len(
+        serialize_json(
+            CommandEnvelope("install", True, ExitCode.OK, {"msg": ""}),
+            GlobalOptions(json_output=True),
+        ).encode("utf-8")
+    )
+    exact_512 = CommandEnvelope(
+        "install",
+        True,
+        ExitCode.OK,
+        {"msg": "M" * (QUIET_OK_MAX_BYTES - base_len)},
+    )
+    exact_built = build_quiet_ok_envelope(exact_512)
+    assert exact_built.command == "install"
+    assert "msg" in exact_built.data
+    assert (
+        len(
+            serialize_json(
+                exact_built, GlobalOptions(json_output=True, quiet_ok=True)
+            ).encode("utf-8")
+        )
+        == QUIET_OK_MAX_BYTES
+    )
+
+    long_err = CommandEnvelope(
+        "install",
+        False,
+        ExitCode.GENERIC_ERROR,
+        data={},
+        errors=("E" * 90,),
+    )
+    err_capped = serialize_json(
+        long_err, GlobalOptions(json_output=True, max_bytes=155)
+    )
+    assert len(err_capped.encode("utf-8")) <= 155
+    assert json.loads(err_capped)["errors"][0] == ("E" * 45) + "..."

@@ -1,10 +1,15 @@
 #!/bin/sh
 set -e
 
+LOG_DIR="${DPKG_ROOT:-}/var/log/myapt"
+
 case "$1" in
     configure)
-        if [ -z "$2" ] && [ -d /var/log/myapt ]; then
-            chmod 0750 /var/log/myapt
+        if [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
+            if ! command -v dpkg-statoverride >/dev/null 2>&1 ||
+                ! dpkg-statoverride --list /var/log/myapt >/dev/null 2>&1; then
+                chmod 0750 "$LOG_DIR"
+            fi
         fi
         ;;
 esac

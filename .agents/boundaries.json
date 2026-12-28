@@ -27,7 +27,11 @@
             "src/myapt/ops.py",
             "src/myapt/repos.py",
             "src/myapt/views.py",
-            "src/myapt/downloader.py"
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py",
+            "src/myapt/safety.py"
           ]
         },
         {
@@ -36,7 +40,12 @@
             "src/myapt/cli.py",
             "src/myapt/ops.py",
             "src/myapt/repos.py",
-            "src/myapt/views.py"
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py",
+            "src/myapt/safety.py"
           ]
         },
         {
@@ -45,7 +54,27 @@
             "src/myapt/cli.py",
             "src/myapt/ops.py",
             "src/myapt/repos.py",
-            "src/myapt/views.py"
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py",
+            "src/myapt/safety.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_net_policy.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/net_guard.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py",
+            "src/myapt/safety.py"
           ]
         },
         {
@@ -54,6 +83,206 @@
             "src/myapt/cli.py",
             "src/myapt/ops.py",
             "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py",
+            "src/myapt/safety.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_range_fetch.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_sysinfo.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_sources.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_apt_conf.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_deb822_io.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_http_fetch.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_catalog.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_cli_parser.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/reporting.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/repos.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/downloader.py",
+            "src/myapt/apt_runner.py",
+            "src/myapt/planner.py"
+          ]
+        },
+        {
+          "source": "src/myapt/safety.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/agent_init.py"
+          ]
+        },
+        {
+          "source": "src/myapt/locks.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/agent_init.py"
+          ]
+        },
+        {
+          "source": "src/myapt/config.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/agent_init.py"
+          ]
+        },
+        {
+          "source": "src/myapt/planner.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/agent_init.py"
+          ]
+        },
+        {
+          "source": "src/myapt/downloader.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/agent_init.py"
+          ]
+        },
+        {
+          "source": "src/myapt/repos.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/agent_init.py"
+          ]
+        },
+        {
+          "source": "src/myapt/apt_runner.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
+            "src/myapt/views.py",
+            "src/myapt/_queries.py",
+            "src/myapt/agent_init.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_queries.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
             "src/myapt/views.py"
           ]
         }

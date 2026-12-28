@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -300,9 +300,26 @@ def op_install(
     return _finalize_install(req, plan, config, active)
 
 
-def _upgrade_tail(req: UpgradeRequest, plan: PlanResult) -> list[str]:
+_DPKG_FIX_ARGS: tuple[str, ...] = (
+    "--force-confdef",
+    "--force-confold",
+    "--configure",
+    "-a",
+)
+
+
+@dataclass(frozen=True)
+class _UpgradePlan:
+    plan: PlanResult
+    security_targets: tuple[str, ...] = ()
+
+
+def _upgrade_tail(
+    req: UpgradeRequest,
+    security_targets: tuple[str, ...],
+) -> list[str]:
     if req.security_only:
-        return ["install", "--only-upgrade", "--", *plan.to_upgrade]
+        return ["install", "--only-upgrade", "--", *security_targets]
     return ["full-upgrade"] if req.full else ["upgrade"]
 
 
@@ -314,7 +331,7 @@ def _simulate_upgrade_plan(
     req: UpgradeRequest,
     config: MyAptConfig,
     env: OpsEnv,
-) -> PlanResult:
+) -> _UpgradePlan:
     sim_tail = ("full-upgrade",) if req.full else ("upgrade",)
     initial = _simulate_ops_plan(
         _SimCall(
@@ -326,33 +343,45 @@ def _simulate_upgrade_plan(
         env,
     )
     if not req.security_only:
-        return initial
+        return _UpgradePlan(initial)
     if not initial.to_upgrade:
-        return PlanResult(operation="upgrade")
-    exact_tail = ("install", "--only-upgrade", "--", *initial.to_upgrade)
-    return _simulate_ops_plan(
+        return _UpgradePlan(
+            PlanResult(operation="upgrade", kept_back=initial.kept_back)
+        )
+    targets = validate_package_specs(initial.to_upgrade)
+    exact_tail = ("install", "--only-upgrade", "--", *targets)
+    exact = _simulate_ops_plan(
         _SimCall(
-            PlanRequest("upgrade", packages=initial.to_upgrade),
+            PlanRequest("upgrade", packages=targets),
             exact_tail,
             not req.dry_run,
         ),
         config,
         env,
     )
+    merged_kept = tuple(dict.fromkeys((*initial.kept_back, *exact.kept_back)))
+    return _UpgradePlan(replace(exact, kept_back=merged_kept), targets)
+
+
+def _has_executable_upgrade(req: UpgradeRequest, upgrade_plan: _UpgradePlan) -> bool:
+    if req.security_only and not upgrade_plan.security_targets:
+        return False
+    return _plan_has_changes(upgrade_plan.plan)
 
 
 def _apply_upgrade(
     req: UpgradeRequest,
-    plan: PlanResult,
+    upgrade_plan: _UpgradePlan,
     config: MyAptConfig,
     env: OpsEnv,
 ) -> dict[str, Any]:
     started = time.monotonic()
-    if not _plan_has_changes(plan):
+    plan = upgrade_plan.plan
+    if not _has_executable_upgrade(req, upgrade_plan):
         return _build_install_metrics(
             plan, DownloadReport(download_engine="stdlib"), started, env
         )
-    tail = _upgrade_tail(req, plan)
+    tail = _upgrade_tail(req, upgrade_plan.security_targets)
     dl_report = _resolve_and_fetch(tail, config, env)
     outcome = _execute_downloaded_apt(tail, dl_report, config, env)
     metrics = _build_install_metrics(plan, dl_report, started, env)
@@ -368,9 +397,9 @@ def op_upgrade(
 ) -> dict[str, Any]:
     """Simulate, guard, parallel-download, and execute package upgrades."""
     active = OpsEnv() if env is None else env
-    plan = _simulate_upgrade_plan(req, config, active)
+    upgrade_plan = _simulate_upgrade_plan(req, config, active)
     enforce_plan_guards(
-        plan,
+        upgrade_plan.plan,
         config,
         SafetyContext(
             command="upgrade",
@@ -379,8 +408,8 @@ def op_upgrade(
         ),
     )
     if req.dry_run:
-        return {"dry_run": True, **plan.to_dict()}
-    return _apply_upgrade(req, plan, config, active)
+        return {"dry_run": True, **upgrade_plan.plan.to_dict()}
+    return _apply_upgrade(req, upgrade_plan, config, active)
 
 
 def op_remove(
@@ -491,29 +520,25 @@ def op_clean(
     }
 
 
-def op_fix(
-    config: MyAptConfig,
-    *,
-    dry_run: bool = False,
-    request: FixRequest | None = None,
-    env: OpsEnv | None = None,
-) -> dict[str, Any]:
-    """Simulate, guard removals/protected pkgs, and recover interrupted dpkg/APT state."""
-    started = time.monotonic()
-    active = OpsEnv() if env is None else env
-    eff = (
-        FixRequest(dry_run=dry_run)
-        if request is None
-        else FixRequest(
-            allow_removals=request.allow_removals,
-            allow_protected=request.allow_protected,
-            dry_run=request.dry_run or dry_run,
-        )
+def _resolve_fix_request(dry_run: bool, request: FixRequest | None) -> FixRequest:
+    if request is None:
+        return FixRequest(dry_run=dry_run)
+    return FixRequest(
+        allow_removals=request.allow_removals,
+        allow_protected=request.allow_protected,
+        dry_run=request.dry_run or dry_run,
     )
+
+
+def _simulate_and_guard_fix(
+    eff: FixRequest,
+    config: MyAptConfig,
+    env: OpsEnv,
+) -> PlanResult:
     plan = _simulate_ops_plan(
         _SimCall(PlanRequest("install"), ("-f", "install"), not eff.dry_run),
         config,
-        active,
+        env,
     )
     enforce_plan_guards(
         plan,
@@ -524,15 +549,31 @@ def op_fix(
             allow_protected=eff.allow_protected,
         ),
     )
+    return plan
+
+
+def op_fix(
+    config: MyAptConfig,
+    *,
+    dry_run: bool = False,
+    request: FixRequest | None = None,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Recover interrupted dpkg state, simulate/guard `-f install`, and apply fix."""
+    started = time.monotonic()
+    active = OpsEnv() if env is None else env
+    eff = _resolve_fix_request(dry_run, request)
     if eff.dry_run:
+        plan = _simulate_and_guard_fix(eff, config, active)
         return {"dry_run": True, **plan.to_dict()}
     dpkg_call = AptExecCall(
-        _dpkg_args(active, ["--configure", "-a"]),
+        _dpkg_args(active, _DPKG_FIX_ARGS),
         "fix-dpkg",
         config.defaults.apt_timeout_sec,
     )
     dpkg_out = execute_apt(dpkg_call, config, env=active.runner_env)
     raise_on_apt_failure(dpkg_out, config, stage="dpkg", env=active.runner_env)
+    _simulate_and_guard_fix(eff, config, active)
     apt_call = AptExecCall(
         _apt_args(config, active, ["-y", "-f", "install"]),
         "fix-apt",

@@ -44,27 +44,49 @@ _NEEDRESTART_SVC_RE = re.compile(r"^NEEDRESTART-SVC:\s*(\S+)")
 _SAFE_LABEL_RE = re.compile(r"[^a-z0-9_-]+")
 _LOG_COUNTER = 0
 _LOG_COUNTER_LOCK = threading.Lock()
+_TERM_GRACE_TIMEOUT_SEC = 2
+_KILL_DRAIN_TIMEOUT_SEC = 5
+
+
+def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+
+
+def _signal_process_group(proc: subprocess.Popen[str], sig: signal.Signals) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+
+
+def _drain_after_kill(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    try:
+        return proc.communicate(timeout=_KILL_DRAIN_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired as exc:
+        _close_proc_pipes(proc)
+        proc.poll()
+        return _decode_partial(exc.stdout), _decode_partial(exc.stderr)
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    _signal_process_group(proc, signal.SIGTERM)
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        proc.terminate()
-    try:
-        return proc.communicate(timeout=2)
+        return proc.communicate(timeout=_TERM_GRACE_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        return proc.communicate()
+        _signal_process_group(proc, signal.SIGKILL)
+        return _drain_after_kill(proc)
 
 
 def default_subprocess_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
     """Run an APT/dpkg command with shell=False, session isolation, and graceful timeout."""
     proc = subprocess.Popen(  # noqa: S603  # nosec B603
         list(spec.args),
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -75,8 +97,9 @@ def default_subprocess_runner(spec: AptCommandSpec) -> subprocess.CompletedProce
         stdout, stderr = proc.communicate(timeout=spec.timeout_sec)
     except subprocess.TimeoutExpired as exc:
         out, err = _terminate_process_group(proc)
+        safe_args = [redact_secrets(arg) for arg in spec.args]
         raise subprocess.TimeoutExpired(
-            list(spec.args), spec.timeout_sec, output=out, stderr=err
+            safe_args, spec.timeout_sec, output=out, stderr=err
         ) from exc
     return subprocess.CompletedProcess(list(spec.args), proc.returncode, stdout, stderr)
 
@@ -118,7 +141,7 @@ def build_noninteractive_env(
 
 def build_apt_base_args(config: MyAptConfig) -> list[str]:
     """Build mandatory non-interactive `apt-get` CLI flags (shell=False)."""
-    return [
+    args = [
         "apt-get",
         "-o",
         "Dpkg::Options::=--force-confdef",
@@ -131,6 +154,17 @@ def build_apt_base_args(config: MyAptConfig) -> list[str]:
         "-o",
         "Acquire::Retries=3",
     ]
+    proxy = config.download.proxy.strip()
+    if proxy:
+        args.extend(
+            [
+                "-o",
+                f"Acquire::http::Proxy={proxy}",
+                "-o",
+                f"Acquire::https::Proxy={proxy}",
+            ]
+        )
+    return args
 
 
 def _truncate_log_bytes(text: str, max_bytes: int) -> bytes:
@@ -301,7 +335,7 @@ def _format_log_content(
     stdout: str,
     stderr: str,
 ) -> str:
-    cmd_line = " ".join(args)
+    cmd_line = redact_secrets(" ".join(args))
     return (
         f"$ {cmd_line}\n"
         f"exit_code={returncode}\n"

@@ -549,16 +549,44 @@ def test_req010_req012_deb822_io_and_upstream_edge_cases(
     with pytest.raises(MyAptError) as exc_nl:
         ensure_single_line_field("URIs", "https://example.com\nTrusted: yes")
     assert exc_nl.value.exit_code == ExitCode.USAGE_ERROR
+    assert "URIs" in exc_nl.value.message
+    with pytest.raises(MyAptError) as exc_cr:
+        ensure_single_line_field("Suites", "noble\r")
+    assert exc_cr.value.exit_code == ExitCode.USAGE_ERROR
+    with pytest.raises(MyAptError) as exc_ctl:
+        ensure_single_line_field("Components", "main\x1f")
+    assert exc_ctl.value.exit_code == ExitCode.USAGE_ERROR
+    with pytest.raises(MyAptError) as exc_del:
+        ensure_single_line_field("Components", "main\x7f")
+    assert exc_del.value.exit_code == ExitCode.USAGE_ERROR
 
-    assert "Signed-By:" in render_deb822(
-        Deb822Spec("https://example.com", "noble", ("main",), Path("/k.asc"))
+    rendered_plain = render_deb822(
+        Deb822Spec("https://example.com", "noble", ("main", "universe"), Path("/k.asc"))
     )
+    assert rendered_plain == (
+        "Types: deb\n"
+        "URIs: https://example.com\n"
+        "Suites: noble\n"
+        "Components: main universe\n"
+        "Signed-By: /k.asc\n"
+    )
+    rendered_arch = render_deb822(
+        Deb822Spec(
+            "https://example.com",
+            "noble",
+            ("main",),
+            Path("/k.asc"),
+            arch="amd64",
+        )
+    )
+    assert "Architectures: amd64\n" in rendered_arch
 
     sym_dst = tmp_path / "sym.sources"
     sym_dst.symlink_to(tmp_path / "missing")
     with pytest.raises(MyAptError) as exc_sym:
         stage_temp_0644(sym_dst, "Types: deb\n")
     assert exc_sym.value.exit_code == ExitCode.USAGE_ERROR
+    assert "symlink" in exc_sym.value.message.lower()
 
     # E-33: Rollback restores previous keyring when sources os.replace fails
     armored, fpr = _make_valid_v4_key(0x21)
@@ -566,8 +594,6 @@ def test_req010_req012_deb822_io_and_upstream_edge_cases(
     kp = tmp_path / "k.asc"
     sp = tmp_path / "r.sources"
     write_key_and_sources(kp, armored, sp, "Types: deb\n")
-    orig_replace = Path.replace
-    _ = orig_replace
     real_os_replace = __import__("os").replace
     call_n = {"n": 0}
 
@@ -649,3 +675,160 @@ def test_req010_req012_deb822_io_and_upstream_edge_cases(
         env=env_val,
     )
     assert ok_k["fingerprint"] == fpr
+
+
+def test_req010_req011_suite_traversal_and_codename_fallback(
+    tmp_path: Path,
+) -> None:
+    """REQ-010/011: Suite traversal blocked and missing VERSION_CODENAME falls back cleanly."""
+    armored, fpr = _make_valid_v4_key(0x61)
+    local_key = tmp_path / "k.asc"
+    local_key.write_text(armored, encoding="utf-8")
+
+    env_trav = _make_repo_env(tmp_path / "trav", "http://127.0.0.1:9")
+    for bad_suite in (
+        "a/../../etc",
+        "..",
+        "a/..",
+        "a..b",
+        "/noble",
+        "noble/",
+        "a//b",
+        "a/./b",
+    ):
+        with pytest.raises(MyAptError) as exc_ppa:
+            add_ppa(
+                PpaAddRequest("owner/ppa", suite=bad_suite),
+                MyAptConfig(),
+                env=env_trav,
+            )
+        assert exc_ppa.value.exit_code == ExitCode.USAGE_ERROR
+
+        with pytest.raises(MyAptError) as exc_repo:
+            add_repo(
+                RepoAddRequest(
+                    "trav-repo",
+                    "http://127.0.0.1:9/repo",
+                    bad_suite,
+                    ("main",),
+                    key_file=str(local_key),
+                ),
+                env=env_trav,
+            )
+        assert exc_repo.value.exit_code == ExitCode.USAGE_ERROR
+    assert not env_trav.sources_dir.exists()
+
+    ok_sub = add_repo(
+        RepoAddRequest(
+            "sec-repo",
+            "http://127.0.0.1:9/debian-security",
+            "bullseye/updates",
+            ("main",),
+            key_file=str(local_key),
+            dry_run=True,
+        ),
+        env=env_trav,
+    )
+    assert ok_sub["suite"] == "bullseye/updates"
+
+    with _upstream_stub_server(
+        published_suites={"jammy", "noble"},
+        api_fingerprint=fpr,
+        key_payload=armored.encode("utf-8"),
+    ) as base:
+        env_no_vc = _make_repo_env(
+            tmp_path / "no-vc",
+            base,
+            os_release="ID=ubuntu\nUBUNTU_CODENAME=noble\n",
+        )
+        res_vc = add_ppa(
+            PpaAddRequest("sinfallas/stuff", dry_run=True),
+            MyAptConfig(),
+            env=env_no_vc,
+        )
+        assert res_vc["suite"] == "noble"
+        assert res_vc["suite_source"] == "ubuntu_derivative_autodetect"
+
+        env_neither = _make_repo_env(
+            tmp_path / "no-both",
+            base,
+            os_release="ID=ubuntu\n",
+        )
+        res_both = add_ppa(
+            PpaAddRequest("sinfallas/stuff", dry_run=True),
+            MyAptConfig(),
+            env=env_neither,
+        )
+        assert res_both["suite"] == "jammy"
+        assert res_both["suite_source"] == "non_ubuntu_probe"
+
+
+def test_req010_req012_deb822_0755_dir_binary_rollback_and_foreign_preserve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-010/012: Keyrings dir gets 0755 under umask 0077, binary rollback is lossless, foreign files untouched."""
+    import os
+
+    from myapt._deb822_io import stage_temp_0644, write_key_and_sources
+
+    armored, _ = _make_valid_v4_key(0x61)
+    armored2, _ = _make_valid_v4_key(0x62)
+
+    old_umask = os.umask(0o077)
+    try:
+        new_dir = tmp_path / "stig-keyrings"
+        staged = stage_temp_0644(new_dir / "myapt-test.asc", armored)
+        assert (new_dir.stat().st_mode & 0o777) == 0o755
+        assert (staged.stat().st_mode & 0o777) == 0o644
+        staged.unlink()
+    finally:
+        os.umask(old_umask)
+
+    bin_dir = tmp_path / "bin-rb"
+    bin_dir.mkdir()
+    bin_kp = bin_dir / "k.asc"
+    bin_sp = bin_dir / "r.sources"
+    raw_binary_key = b"\x99\x01\xff\xfe\x00binary-openpgp-keyring"
+    bin_kp.write_bytes(raw_binary_key)
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def fail_on_second(src: Path, dst: Path) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full on sources")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("myapt._deb822_io.os.replace", fail_on_second)
+    with pytest.raises(MyAptError) as exc_bin_rb:
+        write_key_and_sources(bin_kp, armored2, bin_sp, "Types: deb\n")
+    assert exc_bin_rb.value.exit_code == ExitCode.GENERIC_ERROR
+    assert bin_kp.read_bytes() == raw_binary_key
+
+    calls2 = {"n": 0}
+
+    def fail_second_and_third(src: Path, dst: Path) -> None:
+        calls2["n"] += 1
+        if calls2["n"] >= 2:
+            raise OSError("persistent disk error")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("myapt._deb822_io.os.replace", fail_second_and_third)
+    with pytest.raises(MyAptError):
+        write_key_and_sources(bin_kp, armored2, bin_sp, "Types: deb\n")
+    assert not list(bin_dir.glob(".myapt-apt-*"))
+    monkeypatch.setattr("myapt._deb822_io.os.replace", real_replace)
+
+    env_foreign = _make_repo_env(tmp_path / "foreign", "http://127.0.0.1:9")
+    env_foreign.sources_dir.mkdir(parents=True, exist_ok=True)
+    env_foreign.keyrings_dir.mkdir(parents=True, exist_ok=True)
+    foreign_src = env_foreign.sources_dir / "custom.sources"
+    foreign_key = env_foreign.keyrings_dir / "custom.asc"
+    foreign_src.write_text("Types: deb\n", encoding="utf-8")
+    foreign_key.write_text("foreign-key\n", encoding="utf-8")
+    with pytest.raises(MyAptError) as exc_for:
+        remove_repo("custom", env=env_foreign)
+    assert exc_for.value.exit_code == ExitCode.PARTIAL_OR_MISSING
+    assert foreign_src.read_text(encoding="utf-8") == "Types: deb\n"
+    assert foreign_key.read_text(encoding="utf-8") == "foreign-key\n"

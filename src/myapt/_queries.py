@@ -9,9 +9,10 @@ import subprocess  # nosec B404
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from myapt.apt_runner import build_noninteractive_env
+from myapt.apt_runner import build_apt_base_args, build_noninteractive_env
+from myapt.config import default_config
 from myapt.errors import ExitCode, MyAptError
-from myapt.models import AptCommandSpec
+from myapt.models import AptCommandSpec, MyAptConfig
 from myapt.planner import PlanRequest, parse_simulation_output
 from myapt.safety import validate_package_specs
 
@@ -88,29 +89,64 @@ def _validate_search_query(query: str) -> str:
     return clean_query
 
 
+def _build_bare_index(installed: dict[str, str]) -> dict[str, str]:
+    bare: dict[str, str] = {}
+    for name, ver in sorted(installed.items()):
+        bare.setdefault(name.split(":", 1)[0], ver)
+    return bare
+
+
+def _lookup_installed(
+    installed: dict[str, str],
+    bare_index: dict[str, str],
+    pkg: str,
+) -> str | None:
+    exact = installed.get(pkg)
+    if exact is not None:
+        return exact
+    return bare_index.get(pkg)
+
+
+def _parse_search_entry(
+    line: str,
+    installed: dict[str, str],
+    bare_index: dict[str, str],
+) -> dict[str, Any] | None:
+    if " - " not in line:
+        return None
+    name, summary = line.split(" - ", 1)
+    pkg = name.strip()
+    ver = _lookup_installed(installed, bare_index, pkg)
+    return {
+        "name": pkg,
+        "version": "" if ver is None else ver,
+        "installed": ver is not None,
+        "summary": summary.strip(),
+    }
+
+
+def _matches_installed_filter(
+    entry: dict[str, Any],
+    *,
+    installed_only: bool,
+) -> bool:
+    return bool(entry["installed"]) if installed_only else True
+
+
 def _parse_search_lines(
     stdout: str,
     installed: dict[str, str],
     *,
     installed_only: bool,
 ) -> list[dict[str, Any]]:
+    bare_index = _build_bare_index(installed)
     hits: list[dict[str, Any]] = []
     for line in stdout.splitlines():
-        if " - " not in line:
-            continue
-        name, summary = line.split(" - ", 1)
-        pkg = name.strip()
-        is_inst = pkg in installed
-        if installed_only and not is_inst:
-            continue
-        hits.append(
-            {
-                "name": pkg,
-                "version": installed.get(pkg, ""),
-                "installed": is_inst,
-                "summary": summary.strip(),
-            }
-        )
+        entry = _parse_search_entry(line, installed, bare_index)
+        if entry is not None and _matches_installed_filter(
+            entry, installed_only=installed_only
+        ):
+            hits.append(entry)
     return hits
 
 
@@ -241,24 +277,46 @@ def run_policy(
     return paginate_items(items, safe_limit, extra=extra)
 
 
+def _manual_entry(
+    pkg: str,
+    installed: dict[str, str],
+    bare_index: dict[str, str],
+) -> dict[str, Any]:
+    ver = _lookup_installed(installed, bare_index, pkg)
+    return {"name": pkg, "version": "" if ver is None else ver}
+
+
+def _collect_manual_items(
+    stdout: str,
+    installed: dict[str, str],
+) -> list[dict[str, Any]]:
+    bare_index = _build_bare_index(installed)
+    return [
+        _manual_entry(pkg, installed, bare_index)
+        for raw in stdout.splitlines()
+        if (pkg := raw.strip())
+    ]
+
+
 def _list_manual(runner: ProbeRunner) -> list[dict[str, Any]]:
     proc = run_probe_cmd(runner, ["apt-mark", "showmanual"], 20)
     if proc is None or proc.returncode != 0:
         raise MyAptError(ExitCode.GENERIC_ERROR, "apt-mark showmanual failed.")
-    installed = installed_versions(runner)
-    return [
-        {"name": pkg, "version": installed.get(pkg, "")}
-        for raw in proc.stdout.splitlines()
-        if (pkg := raw.strip())
-    ]
+    return _collect_manual_items(proc.stdout, installed_versions(runner))
+
+
+def _upgradable_args(config: MyAptConfig | None) -> list[str]:
+    active = default_config() if config is None else config
+    return [*build_apt_base_args(active), "-s", "upgrade"]
 
 
 def _list_upgradable(
     runner: ProbeRunner,
     *,
     security_only: bool,
+    config: MyAptConfig | None = None,
 ) -> list[dict[str, Any]]:
-    proc = run_probe_cmd(runner, ["apt-get", "-s", "upgrade"], 30)
+    proc = run_probe_cmd(runner, _upgradable_args(config), 30)
     if proc is None or proc.returncode != 0:
         raise MyAptError(ExitCode.GENERIC_ERROR, "apt-get -s upgrade failed.")
     plan = parse_simulation_output(
@@ -282,13 +340,16 @@ def run_list(
     runner: ProbeRunner,
     *,
     limit: int = 50,
+    config: MyAptConfig | None = None,
 ) -> dict[str, Any]:
     """List packages filtered by installed, manual, upgradable, or security."""
     safe_limit = validate_query_limit(limit)
     dispatch: dict[str, Callable[[], list[dict[str, Any]]]] = {
         "manual": lambda: _list_manual(runner),
-        "upgradable": lambda: _list_upgradable(runner, security_only=False),
-        "security": lambda: _list_upgradable(runner, security_only=True),
+        "upgradable": lambda: _list_upgradable(
+            runner, security_only=False, config=config
+        ),
+        "security": lambda: _list_upgradable(runner, security_only=True, config=config),
         "installed": lambda: _list_installed(runner),
     }
     handler = dispatch.get(mode)

@@ -282,7 +282,7 @@ def test_req007_range_chunking_and_200_fallback(tmp_path: Path) -> None:
     wctx = _WorkerContext(
         DownloadConfig(max_connections_per_host=4, ppa_connections_per_host=2),
         HttpRequestOptions(policy=NetPolicy(require_https=False)),
-        proxy_used=False,
+        proxies={"http": "", "https": ""},
     )
     ppa_sem = wctx.host_semaphore("https://ppa.launchpadcontent.net/o/p/ubuntu/a.deb")
     ppa_sem2 = wctx.host_semaphore("https://PPA.LAUNCHPADCONTENT.NET/o/p/ubuntu/b.deb")
@@ -426,11 +426,14 @@ def test_req006_req009_apt_native_fallback_and_proxy_detection(tmp_path: Path) -
     )
     env.apt_conf_file.write_text(
         '// Acquire::http::Proxy "http://commented.invalid:3142";\n'
-        '# Acquire::http::Proxy "http://hash-commented.invalid:3142";\n'
-        'Acquire::http::Proxy "DIRECT";\nAcquire::https::Proxy "false";\n',
+        '# Acquire::http::Proxy "http://hash-commented.invalid:3142";\n',
         encoding="utf-8",
     )
     env.apt_conf_dir.mkdir(parents=True)
+    (env.apt_conf_dir / "00base").write_text(
+        'Acquire::http::Proxy "DIRECT";\nAcquire::https::Proxy "false";\n',
+        encoding="utf-8",
+    )
     (env.apt_conf_dir / "01proxy.dpkg-old").write_text(
         'Acquire::http::Proxy "http://stale.invalid:3142";\n',
         encoding="utf-8",
@@ -457,6 +460,7 @@ def test_req006_req009_apt_native_fallback_and_proxy_detection(tmp_path: Path) -
     )
     (env.apt_conf_dir / "01proxy").unlink()
     assert detect_active_proxy(MyAptConfig(), env) == ""
+    (env.apt_conf_dir / "00base").unlink()
     (env.apt_conf_dir / "01proxy").write_text(
         'Acquire::http::Proxy "http://10.0.0.5:3142";\n',
         encoding="utf-8",
@@ -587,7 +591,7 @@ def test_req006_req007_http_fetch_retry_after_range_degrade_and_symlink_cache(
     with pytest.raises(TimeoutError):
         _check_deadline(0.0, 1)
 
-    assert _content_range_matches({}, (0, 9), 10) is True
+    assert _content_range_matches({}, (0, 9), 10) is False
     assert _content_range_matches({"content-range": "bytes 0-9/10"}, (0, 9), 10) is True
     assert (
         _content_range_matches({"content-range": "bytes 0-4/10"}, (0, 9), 10) is False
@@ -625,3 +629,330 @@ def test_req006_req007_http_fetch_retry_after_range_degrade_and_symlink_cache(
     assert rep.downloaded_count == 1
     assert rep.cached_count == 0
     assert not (env_sym.cache_dir / "sym.deb").is_symlink()
+
+
+def test_req006_live_concurrent_inflight_cap_and_batch_cancellation(
+    tmp_path: Path,
+) -> None:
+    """REQ-006: Live HTTP counter proves concurrency > 1, <= max_connections_per_host, and batch cancel."""
+    blobs = {f"p{i}_1.0_all.deb": f"payload-{i}-".encode() * 32 for i in range(6)}
+    lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0}
+    first_wave = threading.Barrier(2, timeout=2.0)
+
+    class _ConcurrentHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            name = self.path.lstrip("/")
+            if name == "fail.deb":
+                self.send_response(404)
+                self.end_headers()
+                return
+            with lock:
+                state["in_flight"] += 1
+                state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+            try:
+                if name in {"p0_1.0_all.deb", "p1_1.0_all.deb"}:
+                    first_wave.wait()
+                data = blobs[name]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            finally:
+                with lock:
+                    state["in_flight"] -= 1
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ConcurrentHandler)
+    thread = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_port}"
+        env = _dl_env(tmp_path / "conc")
+        items = [
+            DownloadItem(f"{base}/{k}", k, len(v), "SHA256", _sha256(v))
+            for k, v in blobs.items()
+        ]
+        cfg = MyAptConfig(
+            download=DownloadConfig(workers=6, max_connections_per_host=3, retries=0)
+        )
+        rep = fetch_all(items, cfg, env=env)
+        assert rep.downloaded_count == 6
+        assert state["max_in_flight"] > 1
+        assert state["max_in_flight"] <= 3
+
+        # Multi-item batch cancellation on failure leaves zero staging dirs
+        env_fail = _dl_env(tmp_path / "cancel")
+        mixed = [
+            DownloadItem(f"{base}/fail.deb", "fail.deb", 10, "SHA256", "0" * 64),
+            *items[:4],
+        ]
+        with pytest.raises(MyAptError) as exc_batch:
+            fetch_all(
+                mixed,
+                MyAptConfig(
+                    download=DownloadConfig(
+                        workers=2, max_connections_per_host=2, retries=0
+                    )
+                ),
+                env=env_fail,
+            )
+        assert exc_batch.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert not list(env_fail.cache_dir.glob(".myapt-staging-*"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+class _RangeEdgeHandler(http.server.BaseHTTPRequestHandler):
+    big_blob: bytes = b""
+    mode_val: str = "no-cr"
+
+    def log_message(self, _fmt: str, *_args: object) -> None:
+        return
+
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.big_blob)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def _send_range_chunk(self, start: int, end: int) -> None:
+        chunk = self.big_blob[start : end + 1]
+        self.send_response(206)
+        if self.mode_val == "no-cr":
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
+        payload = _mutated_range_payload(chunk, self.mode_val, start)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Range", f"bytes {start}-{end}/{len(self.big_blob)}")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self) -> None:
+        rng = self.headers.get("Range")
+        if not rng or not rng.startswith("bytes="):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(self.big_blob)))
+            self.end_headers()
+            self.wfile.write(self.big_blob)
+            return
+        start_s, end_s = rng[6:].split("-", 1)
+        self._send_range_chunk(int(start_s), int(end_s))
+
+
+def _mutated_range_payload(chunk: bytes, mode: str, start: int) -> bytes:
+    if start <= 0:
+        return chunk
+    if mode == "bad-chunk1":
+        return chunk[:-10]
+    if mode == "oversized-chunk1":
+        return chunk + b"X" * 1024
+    return chunk
+
+
+def test_req007_range_missing_content_range_mismatch_and_oversized_chunk(
+    tmp_path: Path,
+) -> None:
+    """REQ-007: Missing Content-Range, truncated chunk, or oversized chunk degrades/aborts cleanly with 0 .part leaks."""
+    big_blob = bytes(range(256)) * 512  # 131072 bytes
+    handler_cls = type(
+        "_BoundRangeEdgeHandler",
+        (_RangeEdgeHandler,),
+        {"big_blob": big_blob, "mode_val": "no-cr"},
+    )
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_port}"
+        cfg = MyAptConfig(
+            download=DownloadConfig(
+                workers=2, range_min_bytes=65536, range_chunks=4, retries=0
+            )
+        )
+        item = DownloadItem(
+            f"{base}/big.deb", "big.deb", len(big_blob), "SHA256", _sha256(big_blob)
+        )
+
+        handler_cls.mode_val = "no-cr"
+        env1 = _dl_env(tmp_path / "nocr")
+        rep1 = fetch_all([item], cfg, env=env1)
+        assert rep1.range_used_count == 0
+        assert (env1.cache_dir / "big.deb").read_bytes() == big_blob
+        assert not list(env1.cache_dir.rglob("*.part*"))
+
+        handler_cls.mode_val = "bad-chunk1"
+        env2 = _dl_env(tmp_path / "badc1")
+        rep2 = fetch_all([item], cfg, env=env2)
+        assert rep2.range_used_count == 0
+        assert (env2.cache_dir / "big.deb").read_bytes() == big_blob
+        assert not list(env2.cache_dir.rglob("*.part*"))
+
+        handler_cls.mode_val = "oversized-chunk1"
+        env3 = _dl_env(tmp_path / "overc1")
+        with pytest.raises(MyAptError) as exc_oc:
+            fetch_all([item], cfg, env=env3)
+        assert exc_oc.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "exceeded expected size" in exc_oc.value.message.lower()
+        assert not list(env3.cache_dir.rglob("*.part*"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_req009_apt_conf_token_parser_https_false_and_precedence(
+    tmp_path: Path,
+) -> None:
+    """REQ-009: Brace-depth apt.conf parser handles inline/sibling blocks, https=false, and apt.conf.d<apt.conf."""
+    from myapt._apt_conf import resolve_apt_proxies, resolve_apt_proxy
+
+    apt_dir = tmp_path / "apt.conf.d"
+    apt_dir.mkdir()
+    apt_file = tmp_path / "apt.conf"
+
+    # Inline nested block + sibling Languages block + separate https "false" + per-host override
+    (apt_dir / "10inline").write_text(
+        '/* block comment with Acquire::http::Proxy "http://ignored:3142"; */\n'
+        'Acquire::http { Proxy "http://10.0.0.10:3142"; };\n',
+        encoding="utf-8",
+    )
+    assert resolve_apt_proxies(MyAptConfig(), apt_file, apt_dir) == {
+        "http": "http://10.0.0.10:3142",
+        "https": "http://10.0.0.10:3142",
+    }
+
+    (apt_dir / "20sibling").write_text(
+        "Acquire {\n"
+        '  Languages { "none"; };\n'
+        '  http { Timeout "10"; Proxy "http://10.0.0.11:3142"; };\n'
+        '  https { Proxy "false"; };\n'
+        "};\n"
+        'Acquire::http::Proxy::direct.example.com "DIRECT";\n',
+        encoding="utf-8",
+    )
+    assert resolve_apt_proxies(MyAptConfig(), apt_file, apt_dir) == {
+        "http": "http://10.0.0.11:3142",
+        "https": "",
+    }
+    assert (
+        resolve_apt_proxy(MyAptConfig(), apt_file, apt_dir, scheme="http")
+        == "http://10.0.0.11:3142"
+    )
+    assert resolve_apt_proxy(MyAptConfig(), apt_file, apt_dir, scheme="https") == ""
+    assert (
+        resolve_apt_proxy(MyAptConfig(), apt_file, apt_dir) == "http://10.0.0.11:3142"
+    )
+
+    # apt.conf(5): main /etc/apt/apt.conf is read AFTER /etc/apt/apt.conf.d/* and overrides it
+    apt_file.write_text(
+        'Acquire::http::Proxy "http://10.0.0.99:3142";\n'
+        'Acquire::https::Proxy "http://10.0.0.98:3142";\n',
+        encoding="utf-8",
+    )
+    assert resolve_apt_proxies(MyAptConfig(), apt_file, apt_dir) == {
+        "http": "http://10.0.0.99:3142",
+        "https": "http://10.0.0.98:3142",
+    }
+
+    # Empty batch reports proxy_used from active proxies
+    env_empty = DownloadEnv(
+        cache_dir=tmp_path / "empty-cache",
+        auth_conf_file=tmp_path / "no-auth",
+        auth_conf_dir=tmp_path / "no-auth.d",
+        apt_conf_file=apt_file,
+        apt_conf_dir=apt_dir,
+        allow_loopback=True,
+    )
+    rep_empty = fetch_all([], MyAptConfig(), env=env_empty)
+    assert rep_empty.proxy_used is True
+    assert rep_empty.downloaded_count == 0
+
+
+class _FakeSocket:
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+
+    def settimeout(self, timeout: float) -> None:
+        self.timeouts.append(timeout)
+
+
+class _FakeChunkedResp:
+    def __init__(self, chunks: list[bytes], sock: _FakeSocket) -> None:
+        self._chunks = list(chunks)
+        self.fp = type("_FP", (), {"raw": type("_Raw", (), {"_sock": sock})()})()
+
+    def read1(self, _n: int) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def read(self, n: int) -> bytes:
+        return self.read1(n)
+
+
+def test_req006_http_fetch_stream_inactivity_vs_metadata_hard_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-006: Deterministic unit checks for socket timeout tightening and stream total timeout."""
+    from myapt._http_fetch import (
+        _read_bounded_bytes,
+        _set_socket_timeout,
+        _stream_response_to_file,
+        _stream_total_timeout,
+        _StreamLimits,
+    )
+
+    assert _stream_total_timeout(30) == 600.0
+    assert _stream_total_timeout(60) == 1200.0
+    _set_socket_timeout(object(), 1.0)
+
+    # Metadata fetch tightens socket timeout per read1 chunk and aborts past deadline
+    ticks = iter([10.0, 10.6, 11.2])
+    monkeypatch.setattr("myapt._http_fetch.time.monotonic", lambda: next(ticks))
+    sock_meta = _FakeSocket()
+    resp_meta = _FakeChunkedResp([b"a", b"b", b"c"], sock_meta)
+    with pytest.raises(TimeoutError, match="total timeout"):
+        _read_bounded_bytes(resp_meta, 100, deadline=11.0, timeout_sec=1)
+    assert sock_meta.timeouts == [pytest.approx(1.0), pytest.approx(0.4)]
+
+    # Active stream uses idle_timeout_sec capped by remaining total deadline
+    stream_ticks = iter([100.0, 100.5, 101.0, 101.5])
+    monkeypatch.setattr("myapt._http_fetch.time.monotonic", lambda: next(stream_ticks))
+    sock_stream = _FakeSocket()
+    resp_stream = _FakeChunkedResp([b"0123456789", b"abcdefghij", b""], sock_stream)
+    dest_ok = tmp_path / "active.deb"
+    written = _stream_response_to_file(
+        resp_stream,
+        dest_ok,
+        _StreamLimits(
+            max_bytes=50,
+            deadline=700.0,
+            idle_timeout_sec=1,
+            total_timeout_sec=600.0,
+        ),
+    )
+    assert written == 20
+    assert dest_ok.read_bytes() == b"0123456789abcdefghij"
+    assert sock_stream.timeouts == [1.0, 1.0, 1.0]
+
+    # Stream exceeding total deadline raises TimeoutError
+    monkeypatch.setattr("myapt._http_fetch.time.monotonic", lambda: 705.0)
+    with pytest.raises(TimeoutError, match="total timeout"):
+        _stream_response_to_file(
+            _FakeChunkedResp([b"x"], _FakeSocket()),
+            tmp_path / "expired.deb",
+            _StreamLimits(
+                max_bytes=50,
+                deadline=700.0,
+                idle_timeout_sec=1,
+                total_timeout_sec=600.0,
+            ),
+        )

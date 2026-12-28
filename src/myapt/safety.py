@@ -102,11 +102,14 @@ def is_read_only_active(
 def is_hostgrid_enrolled(config: MyAptConfig) -> bool:
     """Return True when the HostGrid agent configuration exists (fail-closed on EACCES)."""
     try:
-        return Path(config.hostgrid.agent_config_path).exists()
+        os.stat(config.hostgrid.agent_config_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     except PermissionError:
         return True
     except OSError:
         return False
+    return True
 
 
 def _check_read_only(

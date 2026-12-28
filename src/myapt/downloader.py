@@ -14,18 +14,27 @@ import time
 import urllib.parse
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from myapt._apt_conf import resolve_apt_proxy, scan_auth_conf_hosts
+from myapt._apt_conf import (
+    resolve_apt_proxies,
+    resolve_apt_proxy,
+    scan_auth_conf_hosts,
+)
 from myapt._http_fetch import (
     STREAM_CHUNK_BYTES,
     HttpRequestOptions,
     probe_range_support,
     stream_to_file,
-    stream_to_file_with_headers,
     with_max_bytes,
 )
+from myapt._range_fetch import (
+    RangeWorkerPort,
+    compute_byte_ranges,
+    download_with_ranges,
+)
+from myapt._range_fetch import content_range_matches as _content_range_matches
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import DownloadConfig, DownloadItem, DownloadReport, MyAptConfig
 from myapt.net_guard import DnsResolver, NetPolicy, validate_url
@@ -152,139 +161,30 @@ def should_use_range(
     return host not in CONSERVATIVE_HOSTS
 
 
-def compute_byte_ranges(size: int, chunks: int) -> list[tuple[int, int]]:
-    """Split `size` bytes into `chunks` contiguous inclusive `(start, end)` ranges."""
-    step = max(1, size // chunks)
-    ranges: list[tuple[int, int]] = []
-    start = 0
-    for idx in range(chunks):
-        end = size - 1 if idx == chunks - 1 else min(size - 1, start + step - 1)
-        if start <= end:
-            ranges.append((start, end))
-        start = end + 1
-    return ranges
-
-
-def _assemble_parts(parts: Sequence[Path], dest: Path) -> None:
-    try:
-        with dest.open("wb") as out_handle:
-            for part in parts:
-                with part.open("rb") as in_handle:
-                    shutil.copyfileobj(in_handle, out_handle, length=STREAM_CHUNK_BYTES)
-                part.unlink(missing_ok=True)
-    except OSError as exc:
-        dest.unlink(missing_ok=True)
-        raise MyAptError(
-            ExitCode.GENERIC_ERROR,
-            f"Failed assembling staged artifact '{dest.name}': {exc}",
-        ) from exc
-
-
-def _content_range_matches(
-    headers: dict[str, str],
-    byte_range: tuple[int, int],
-    total_size: int,
-) -> bool:
-    cr = headers.get("content-range", "").strip()
-    if not cr:
-        return True
-    expected = f"bytes {byte_range[0]}-{byte_range[1]}/{total_size}"
-    return cr.lower() == expected.lower()
-
-
-def _download_range_chunk(
-    url: str,
-    part_path: Path,
-    byte_range: tuple[int, int],
-    ctx: _WorkerContext,
-) -> tuple[int, Path, dict[str, str]]:
-    sem = ctx.host_semaphore(url)
+def _download_single(
+    item: DownloadItem,
+    staged_path: Path,
+    ctx: RangeWorkerPort,
+) -> None:
+    opts = ctx.opts_for(item.url, max_bytes=item.size)
+    sem = ctx.host_semaphore(item.url)
     with sem:
-        status, _, headers = stream_to_file_with_headers(
-            url, part_path, ctx.http_opts, byte_range=byte_range
-        )
-    return status, part_path, headers
-
-
-def _cleanup_parts(parts: Sequence[Path]) -> None:
-    for part in parts:
-        part.unlink(missing_ok=True)
-
-
-def _download_remaining_ranges(
-    item: DownloadItem,
-    staged_path: Path,
-    rest: Sequence[tuple[int, int]],
-    ctx: _WorkerContext,
-) -> list[Path] | None:
-    parts: list[Path] = []
-    with ThreadPoolExecutor(max_workers=max(1, len(rest))) as pool:
-        futures = [
-            (
-                brange,
-                pool.submit(
-                    _download_range_chunk,
-                    item.url,
-                    staged_path.with_name(f"{staged_path.name}.part{i}"),
-                    brange,
-                    ctx,
-                ),
-            )
-            for i, brange in enumerate(rest, start=1)
-        ]
-        for brange, fut in futures:
-            st, ppath, headers = fut.result()
-            parts.append(ppath)
-            if st != 206 or not _content_range_matches(headers, brange, item.size):
-                _cleanup_parts(parts)
-                return None
-    return parts
-
-
-def _fallback_single_after_range(
-    first_part: Path,
-    item: DownloadItem,
-    staged_path: Path,
-    ctx: _WorkerContext,
-) -> bool:
-    first_part.unlink(missing_ok=True)
-    _download_single(item, staged_path, ctx)
-    return False
+        stream_to_file(item.url, staged_path, opts)
 
 
 def _download_with_ranges(
     item: DownloadItem,
     staged_path: Path,
-    ctx: _WorkerContext,
+    ctx: RangeWorkerPort,
 ) -> bool:
-    bounded_ctx = ctx.with_max_bytes(item.size)
-    ranges = compute_byte_ranges(item.size, bounded_ctx.dl_cfg.range_chunks)
-    first_part = staged_path.with_name(f"{staged_path.name}.part0")
-    st0, _, h0 = _download_range_chunk(item.url, first_part, ranges[0], bounded_ctx)
-    if st0 == 200:
-        os.replace(first_part, staged_path)
-        return False
-    valid_first = st0 == 206 and _content_range_matches(h0, ranges[0], item.size)
-    rest_parts = (
-        _download_remaining_ranges(item, staged_path, ranges[1:], bounded_ctx)
-        if valid_first
-        else None
-    )
-    if rest_parts is None:
-        return _fallback_single_after_range(first_part, item, staged_path, bounded_ctx)
-    _assemble_parts([first_part, *rest_parts], staged_path)
-    return True
+    return download_with_ranges(item, staged_path, ctx, _download_single)
 
 
-def _download_single(
-    item: DownloadItem,
-    staged_path: Path,
-    ctx: _WorkerContext,
-) -> None:
-    opts = with_max_bytes(ctx.http_opts, item.size)
-    sem = ctx.host_semaphore(item.url)
-    with sem:
-        stream_to_file(item.url, staged_path, opts)
+_REEXPORTS = (compute_byte_ranges, _content_range_matches)
+
+
+def _scheme_proxy(url: str, proxies: dict[str, str]) -> str:
+    return proxies.get(urllib.parse.urlsplit(url).scheme.lower(), "")
 
 
 class _WorkerContext:
@@ -295,19 +195,39 @@ class _WorkerContext:
         dl_cfg: DownloadConfig,
         http_opts: HttpRequestOptions,
         *,
-        proxy_used: bool,
+        proxies: dict[str, str] | None = None,
     ) -> None:
         self.dl_cfg = dl_cfg
         self.http_opts = http_opts
-        self.proxy_used = proxy_used
+        self.proxies: dict[str, str] = (
+            {"http": http_opts.proxy_url, "https": http_opts.proxy_url}
+            if proxies is None
+            else dict(proxies)
+        )
         self._lock = threading.Lock()
         self._sems: dict[str, threading.BoundedSemaphore] = {}
+
+    def proxy_for(self, url: str) -> str:
+        return _scheme_proxy(url, self.proxies)
+
+    def opts_for(
+        self,
+        url: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> HttpRequestOptions:
+        effective_max = self.http_opts.max_bytes if max_bytes is None else max_bytes
+        return replace(
+            self.http_opts,
+            proxy_url=self.proxy_for(url),
+            max_bytes=effective_max,
+        )
 
     def with_max_bytes(self, max_bytes: int) -> _WorkerContext:
         clone = _WorkerContext(
             self.dl_cfg,
             with_max_bytes(self.http_opts, max_bytes),
-            proxy_used=self.proxy_used,
+            proxies=self.proxies,
         )
         clone._lock = self._lock
         clone._sems = self._sems
@@ -329,7 +249,7 @@ class _WorkerContext:
 def _probe_range_within_sem(item: DownloadItem, ctx: _WorkerContext) -> bool:
     sem = ctx.host_semaphore(item.url)
     with sem:
-        return probe_range_support(item.url, item.size, ctx.http_opts)
+        return probe_range_support(item.url, item.size, ctx.opts_for(item.url))
 
 
 def _promote_staged_file(staged: Path, dest: Path) -> None:
@@ -352,7 +272,8 @@ def _fetch_verify_and_promote(
 ) -> tuple[int, bool]:
     staged = staging_dir / item.filename
     used_range = False
-    if should_use_range(item, ctx.dl_cfg, proxy_used=ctx.proxy_used):
+    proxy_used = bool(ctx.proxy_for(item.url))
+    if should_use_range(item, ctx.dl_cfg, proxy_used=proxy_used):
         if _probe_range_within_sem(item, ctx):
             used_range = _download_with_ranges(item, staged, ctx)
         else:
@@ -435,6 +356,15 @@ def _run_parallel_batch(
     return len(pending), dl_bytes, range_used
 
 
+def _batch_uses_proxy(
+    items: Sequence[DownloadItem],
+    proxies: dict[str, str],
+) -> bool:
+    if not items:
+        return bool(proxies.get("http") or proxies.get("https"))
+    return any(bool(_scheme_proxy(item.url, proxies)) for item in items)
+
+
 def fetch_all(
     items: Sequence[DownloadItem],
     config: MyAptConfig,
@@ -444,8 +374,10 @@ def fetch_all(
     """Download missing `.deb` items in parallel with same-FS staging and SHA-256 check."""
     started = time.monotonic()
     active_env = DownloadEnv() if env is None else env
-    proxy_url = detect_active_proxy(config, active_env)
-    proxy_used = bool(proxy_url)
+    proxies = resolve_apt_proxies(
+        config, active_env.apt_conf_file, active_env.apt_conf_dir
+    )
+    proxy_used = _batch_uses_proxy(items, proxies)
     auth_hosts = detect_auth_conf_hosts(active_env)
     fallback = check_apt_native_fallback(items, auth_hosts)
     if fallback:
@@ -476,18 +408,17 @@ def fetch_all(
             item.url,
             policy,
             resolver=active_env.resolver,
-            skip_dns_for_proxy=proxy_used,
+            skip_dns_for_proxy=bool(_scheme_proxy(item.url, proxies)),
         )
     http_opts = HttpRequestOptions(
         policy=policy,
         timeout_sec=config.download.http_timeout_sec,
         retries=config.download.retries,
-        proxy_url=proxy_url,
         resolver=active_env.resolver,
         ssl_context=active_env.ssl_context,
         sleep_fn=active_env.sleep_fn,
     )
-    ctx = _WorkerContext(config.download, http_opts, proxy_used=proxy_used)
+    ctx = _WorkerContext(config.download, http_opts, proxies=proxies)
     staging_dir = _create_staging_dir(active_env.cache_dir)
     try:
         dl_count, dl_bytes, range_used = _run_parallel_batch(

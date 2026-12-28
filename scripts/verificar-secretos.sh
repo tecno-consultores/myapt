@@ -8,7 +8,13 @@ set -euo pipefail
 
 BASH_QA_IMAGE="${QA_BASH_IMAGE:-sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d}"
 QA_DOCKERENV_FILE="${QA11X_DOCKERENV_PATH:-/.dockerenv}"
-WORK_ROOT="$(pwd -P)"
+CUR_DIR="$(pwd -P)"
+git_top=""
+if command -v git >/dev/null 2>&1 && git_top="$(git -c safe.directory='*' rev-parse --show-toplevel 2>/dev/null)" && [ -n "${git_top}" ]; then
+  WORK_ROOT="$(cd "${git_top}" && pwd -P)"
+else
+  WORK_ROOT="${CUR_DIR}"
+fi
 
 EXPLICIT_TARGETS=0
 STOP_OPTS=0
@@ -40,7 +46,7 @@ for arg in "$@"; do
 done
 
 relativize_repo_targets() {
-  local arg="" dir_part="" base_part="" abs_dir="" abs_arg="" rel_arg=""
+  local arg="" dir_part="" base_part="" abs_dir="" abs_arg="" rel_arg="" sub_prefix=""
   REL_TARGETS=()
   for arg in "$@"; do
     [ -n "${arg}" ] || continue
@@ -72,6 +78,10 @@ relativize_repo_targets() {
           ;;
       esac
       rel_arg="${arg#./}"
+      if [ "${CUR_DIR}" != "${WORK_ROOT}" ] && [[ "${CUR_DIR}" == "${WORK_ROOT}/"* ]]; then
+        sub_prefix="${CUR_DIR#"${WORK_ROOT}/"}"
+        rel_arg="${sub_prefix}/${rel_arg}"
+      fi
     fi
     REL_TARGETS+=("${rel_arg}")
   done
@@ -87,11 +97,13 @@ if [ ! -f "${QA_DOCKERENV_FILE}" ] && [ "${QA11X_INSIDE_DOCKER:-0}" != "1" ]; th
     echo "❌ [Secretos] Se requiere Docker para ejecutar verificar-secretos.sh bajo Regla Cero." >&2
     exit 1
   fi
-  SCRIPT_ABS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-  exec docker run --rm --network none --restart=no --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --tmpfs /tmp:size=32M,noexec,nosuid,nodev -u "$(id -u):$(id -g)" -e HOME=/tmp -e QA11X_INSIDE_DOCKER=1 -e QA11X_EXPLICIT_TARGETS="${EXPLICIT_TARGETS}" -v "${WORK_ROOT}:/repo:ro" -v "${SCRIPT_ABS}:/qa-bin/verificar-secretos.sh:ro" -w /repo "${BASH_QA_IMAGE}" bash /qa-bin/verificar-secretos.sh -- "${REL_TARGETS[@]+"${REL_TARGETS[@]}"}"
+  SCRIPT_ABS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
+  exec docker run --rm --network none --restart=no --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --memory=512m --pids-limit=128 --tmpfs /tmp:size=32M,noexec,nosuid,nodev -u "$(id -u):$(id -g)" -e HOME=/tmp -e QA11X_INSIDE_DOCKER=1 -e QA11X_EXPLICIT_TARGETS="${EXPLICIT_TARGETS}" -v "${WORK_ROOT}:/repo:ro" -v "${SCRIPT_ABS}:/qa-bin/verificar-secretos.sh:ro" -w /repo "${BASH_QA_IMAGE}" bash /qa-bin/verificar-secretos.sh -- "${REL_TARGETS[@]+"${REL_TARGETS[@]}"}"
 fi
 
-if [ "${QA11X_EXPLICIT_TARGETS:-0}" -eq 1 ]; then
+cd "${WORK_ROOT}"
+
+if [ "${QA11X_EXPLICIT_TARGETS:-0}" = "1" ]; then
   EXPLICIT_TARGETS=1
 fi
 
@@ -184,7 +196,7 @@ is_test_file() {
     [[ "$path" =~ \.feature$ ]]
 }
 
-SECRET_REGEX='-----BEGIN (RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----|(^|[^A-Za-z0-9_-])((npm|ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|pypi-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|sk-proj-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{12,}|xox[baprs]-[0-9A-Za-z-]{10,})|(password|passwd|secret|api_key|token)["'\'']?[[:space:]]*[=:][[:space:]]*["'\'']?[A-Za-z0-9_/+.-]{16,}["'\'']?'
+SECRET_REGEX='-----BEGIN ((RSA |EC |OPENSSH |DSA |ENCRYPTED |ED25519 )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(^|[^A-Za-z0-9_-])((npm|ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|pypi-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|sk-proj-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{12,}|xox[baprs]-[0-9A-Za-z-]{10,}|AGE-SECRET-KEY-1[A-Z0-9]{50,})|(password|passwd|secret|api_key|token)["'\'']?[[:space:]]*[=:][[:space:]]*["'\'']?[A-Za-z0-9_/+.-]{16,}["'\'']?'
 SAFE_URL_REGEX='https?://(127\.0\.0\.1|0\.0\.0\.0|\[::1\]|([A-Za-z0-9-]+\.)?example\.(com|org|net))[^[:space:]"'\'']*'
 PLACEHOLDER_REGEX='(TU_TOKEN|tu_clave_aqui|tu_token_aqui|CHANGE[_-]?ME|EXAMPLE_ONLY|example_placeholder|YOUR_TOKEN_EXAMPLE|TU_TOKEN_EXAMPLE|sk-proj-placeholder|<[^>]+>|https?://(127\.0\.0\.1|0\.0\.0\.0|\[::1\]|([a-z0-9-]+\.)?example\.(com|org|net))|process\.env\.[A-Z0-9_]+|os\.environ|\$\{[A-Z0-9_:-]+\}|__[A-Z0-9_]{3,}__)'
 

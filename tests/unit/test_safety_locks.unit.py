@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -155,13 +157,54 @@ def test_req018_hostgrid_day2_governance_guard(tmp_path: Path) -> None:
         {},
     )
 
-    # BUG-09: is_hostgrid_enrolled is fail-closed on PermissionError
-    from unittest.mock import patch
 
-    with patch.object(Path, "exists", side_effect=PermissionError("denied")):
+def test_req018_hostgrid_enrolled_real_eacces_fail_closed(tmp_path: Path) -> None:
+    """REQ-018: Real chmod 0o000 directory hits os.stat EACCES and fails closed."""
+    if os.geteuid() == 0:
+        pytest.skip("Root ignores chmod 0o000 directory permissions")
+    locked_dir = tmp_path / "hostgrid-locked"
+    locked_dir.mkdir(mode=0o700)
+    locked_agent = locked_dir / "agent.json"
+    locked_agent.write_text('{"host_id":"node-1"}', encoding="utf-8")
+    cfg = MyAptConfig(
+        hostgrid=HostGridConfig(
+            respect_governance=True,
+            agent_config_path=str(locked_agent),
+        )
+    )
+    locked_dir.chmod(0o000)
+    try:
         assert is_hostgrid_enrolled(cfg) is True
-    with patch.object(Path, "exists", side_effect=OSError("io-err")):
-        assert is_hostgrid_enrolled(cfg) is False
+        with pytest.raises(MyAptError) as exc_hg:
+            enforce_pre_mutation_guards(
+                cfg,
+                SafetyContext(command="upgrade", euid=0),
+                {},
+            )
+        assert exc_hg.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+        assert exc_hg.value.data["guardrail"] == "hostgrid_managed_host"
+    finally:
+        locked_dir.chmod(0o700)
+
+
+def test_req018_hostgrid_enrolled_stat_error_branches(tmp_path: Path) -> None:
+    """REQ-018: is_hostgrid_enrolled handles ENOENT, ENOTDIR, EACCES, and OSError."""
+    missing_cfg = MyAptConfig(
+        hostgrid=HostGridConfig(agent_config_path=str(tmp_path / "missing.json"))
+    )
+    assert is_hostgrid_enrolled(missing_cfg) is False
+
+    regular_file = tmp_path / "not-a-dir"
+    regular_file.write_text("x", encoding="utf-8")
+    not_dir_cfg = MyAptConfig(
+        hostgrid=HostGridConfig(agent_config_path=str(regular_file / "agent.json"))
+    )
+    assert is_hostgrid_enrolled(not_dir_cfg) is False
+
+    with patch("os.stat", side_effect=PermissionError(errno.EACCES, "denied")):
+        assert is_hostgrid_enrolled(missing_cfg) is True
+    with patch("os.stat", side_effect=OSError(errno.EIO, "io-err")):
+        assert is_hostgrid_enrolled(missing_cfg) is False
 
 
 def test_req017_non_tty_removals_and_protected_packages() -> None:

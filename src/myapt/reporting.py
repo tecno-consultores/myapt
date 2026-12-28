@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from myapt.errors import ExitCode, redact_mapping, redact_secrets
 from myapt.models import CommandEnvelope, GlobalOptions
 
 QUIET_OK_MAX_BYTES = 512
+_QUIET_PRESERVED_LIST_KEYS: frozenset[str] = frozenset(
+    {"services_to_restart", "active_locks"}
+)
 _TRUNCATABLE_KEYS: tuple[str, ...] = (
     "items",
     "packages",
@@ -21,12 +24,16 @@ _TRUNCATABLE_KEYS: tuple[str, ...] = (
     "ppas",
     "checks",
     "active_locks",
+    "services_to_restart",
     "errors_extra",
     "to_install",
     "to_upgrade",
     "to_remove",
     "kept_back",
+    "guarded_removals",
     "conflicts",
+    "missing",
+    "protected_packages",
 )
 
 
@@ -166,11 +173,14 @@ def _trim_once(payload: dict[str, Any]) -> bool:
     return _trim_payload_messages(payload)
 
 
+_MAX_TRIM_ITERATIONS = 64
+
+
 def _enforce_max_bytes(payload: dict[str, Any], max_bytes: int) -> str:
     encoded = _dump_minified(payload)
-    if len(encoded.encode("utf-8")) <= max_bytes:
-        return encoded
-    while len(encoded.encode("utf-8")) > max_bytes:
+    for _ in range(_MAX_TRIM_ITERATIONS):
+        if len(encoded.encode("utf-8")) <= max_bytes:
+            return encoded
         if _trim_once(payload):
             encoded = _dump_minified(payload)
             continue
@@ -186,23 +196,44 @@ def _is_quiet_scalar(val: Any) -> bool:
     return isinstance(val, (bool, int, float, str)) or val is None or val == []
 
 
+def _is_quiet_kept(key: str, val: Any) -> bool:
+    if key in _QUIET_PRESERVED_LIST_KEYS and isinstance(val, list):
+        return True
+    return _is_quiet_scalar(val)
+
+
 def _extract_quiet_scalars(data: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in data.items() if _is_quiet_scalar(v)}
+    return {
+        k: list(v) if isinstance(v, list) else v
+        for k, v in data.items()
+        if _is_quiet_kept(k, v)
+    }
+
+
+def _fit_quiet_lists(
+    command: str,
+    data: dict[str, Any],
+) -> CommandEnvelope | None:
+    candidate = CommandEnvelope(command, True, ExitCode.OK, data)
+    payload = envelope_to_dict(candidate, pretty=False)
+    for _ in range(_MAX_TRIM_ITERATIONS):
+        if len(_dump_minified(payload).encode("utf-8")) <= QUIET_OK_MAX_BYTES:
+            return candidate
+        if not _trim_largest_list(data):
+            return None
+        candidate = CommandEnvelope(command, True, ExitCode.OK, data)
+        payload = envelope_to_dict(candidate, pretty=False)
+    return None
 
 
 def build_quiet_ok_envelope(envelope: CommandEnvelope) -> CommandEnvelope:
     """Compact a successful envelope to stay strictly <= 512 bytes when minified."""
     if not (envelope.ok and envelope.exit_code == ExitCode.OK):
         return envelope
-    compact = CommandEnvelope(
-        command=envelope.command,
-        ok=True,
-        exit_code=ExitCode.OK,
-        data=_extract_quiet_scalars(envelope.data),
-    )
-    payload = envelope_to_dict(compact, pretty=False)
-    if len(_dump_minified(payload).encode("utf-8")) <= QUIET_OK_MAX_BYTES:
-        return compact
+    compact_data = _extract_quiet_scalars(envelope.data)
+    fitted = _fit_quiet_lists(envelope.command, compact_data)
+    if fitted is not None:
+        return fitted
     return CommandEnvelope(
         command=envelope.command,
         ok=True,
@@ -211,27 +242,82 @@ def build_quiet_ok_envelope(envelope: CommandEnvelope) -> CommandEnvelope:
     )
 
 
+def _dump_pretty(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _binary_fit_prefix(
+    payload: dict[str, Any],
+    key: str,
+    dump_fn: Callable[[dict[str, Any]], str],
+    limit: int,
+) -> bool:
+    data = payload["data"]
+    orig = list(data[key])
+    data["truncated"] = True
+    lo, hi, best = 0, len(orig) - 1, 0
+    for _ in range(len(orig).bit_length() + 1):
+        if lo > hi:
+            break
+        mid = (lo + hi) // 2
+        data[key] = orig[:mid]
+        if len(dump_fn(payload).encode("utf-8")) <= limit:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    data[key] = orig[:best]
+    return best < len(orig)
+
+
+def _trim_pretty_once(payload: dict[str, Any], limit: int) -> bool:
+    data = payload.get("data")
+    if isinstance(data, dict):
+        best_key, _ = _find_largest_list_key(data)
+        if best_key is not None and _binary_fit_prefix(
+            payload, best_key, _dump_pretty, limit
+        ):
+            return True
+        if _trim_largest_string(data):
+            return True
+    return _trim_payload_messages(payload)
+
+
+def _clone_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    cloned = dict(payload)
+    if isinstance(cloned.get("data"), dict):
+        cloned["data"] = dict(cloned["data"])
+    if isinstance(cloned.get("errors"), list):
+        cloned["errors"] = list(cloned["errors"])
+    if isinstance(cloned.get("hints"), list):
+        cloned["hints"] = list(cloned["hints"])
+    return cloned
+
+
 def _format_pretty_if_allowed(
     payload: dict[str, Any],
     *,
-    use_quiet: bool,
     limit: int,
 ) -> str | None:
-    pretty_text = json.dumps(payload, indent=2, ensure_ascii=False)
-    if not use_quiet or len(pretty_text.encode("utf-8")) <= limit:
-        return pretty_text
-    return None
+    candidate = _clone_payload(payload)
+    pretty_text = _dump_pretty(candidate)
+    for _ in range(_MAX_TRIM_ITERATIONS):
+        if len(pretty_text.encode("utf-8")) <= limit:
+            return pretty_text
+        if not _trim_pretty_once(candidate, limit):
+            break
+        pretty_text = _dump_pretty(candidate)
+    return pretty_text if len(pretty_text.encode("utf-8")) <= limit else None
 
 
 def _serialize_payload(
     payload: dict[str, Any],
     *,
     pretty: bool,
-    use_quiet: bool,
     limit: int,
 ) -> str:
     if pretty:
-        formatted = _format_pretty_if_allowed(payload, use_quiet=use_quiet, limit=limit)
+        formatted = _format_pretty_if_allowed(payload, limit=limit)
         if formatted is not None:
             return formatted
     return _enforce_max_bytes(payload, limit)
@@ -242,10 +328,10 @@ def serialize_json(envelope: CommandEnvelope, options: GlobalOptions) -> str:
     use_quiet = options.quiet_ok and envelope.ok
     effective = build_quiet_ok_envelope(envelope) if use_quiet else envelope
     payload = envelope_to_dict(effective, pretty=options.pretty)
-    limit = QUIET_OK_MAX_BYTES if use_quiet else options.max_bytes
-    return _serialize_payload(
-        payload, pretty=options.pretty, use_quiet=use_quiet, limit=limit
+    limit = (
+        min(QUIET_OK_MAX_BYTES, options.max_bytes) if use_quiet else options.max_bytes
     )
+    return _serialize_payload(payload, pretty=options.pretty, limit=limit)
 
 
 def _format_human_dict(val: dict[Any, Any]) -> str:

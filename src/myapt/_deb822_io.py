@@ -14,6 +14,7 @@ from myapt.errors import ExitCode, MyAptError
 from myapt.openpgp import extract_canonical_armor
 
 _MAX_LOCAL_KEY_BYTES = 2 * 1024 * 1024
+_KEYRING_DIR_MODE = 0o755
 
 
 @dataclass(frozen=True)
@@ -56,14 +57,21 @@ def render_deb822(spec: Deb822Spec) -> str:
     return "\n".join(lines) + "\n"
 
 
-def stage_temp_0644(target: Path, content: str) -> Path:
-    """Write `content` atomically to a fsynced `0644` sibling temp file."""
+def _ensure_parent_dir_0755(parent: Path) -> None:
+    existed = parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if not existed:
+        os.chmod(parent, _KEYRING_DIR_MODE)
+
+
+def stage_temp_bytes_0644(target: Path, content: bytes) -> Path:
+    """Write raw `content` bytes atomically to a fsynced `0644` sibling temp file."""
     if target.is_symlink():
         raise MyAptError(
             ExitCode.USAGE_ERROR, f"Refusing to overwrite symlink path: {target}"
         )
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_parent_dir_0755(target.parent)
         fd, tmp_name = tempfile.mkstemp(prefix=".myapt-apt-", dir=str(target.parent))
     except OSError as exc:
         raise MyAptError(
@@ -71,7 +79,7 @@ def stage_temp_0644(target: Path, content: str) -> Path:
         ) from exc
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -82,6 +90,11 @@ def stage_temp_0644(target: Path, content: str) -> Path:
             ExitCode.GENERIC_ERROR, f"Failed writing '{target}': {exc}"
         ) from exc
     return tmp_path
+
+
+def stage_temp_0644(target: Path, content: str) -> Path:
+    """Write `content` atomically to a fsynced `0644` sibling temp file."""
+    return stage_temp_bytes_0644(target, content.encode("utf-8"))
 
 
 def _read_backup_bytes(path: Path) -> bytes | None:
@@ -95,11 +108,13 @@ def _restore_or_unlink(target: Path, backup: bytes | None) -> None:
     if backup is None:
         target.unlink(missing_ok=True)
         return
+    restored: Path | None = None
     try:
-        restored = stage_temp_0644(target, backup.decode("utf-8", errors="replace"))
+        restored = stage_temp_bytes_0644(target, backup)
         os.replace(restored, target)
     except (MyAptError, OSError):
-        pass
+        if restored is not None:
+            restored.unlink(missing_ok=True)
 
 
 def write_key_and_sources(

@@ -78,6 +78,8 @@ def _redirect_server() -> Iterator[str]:
         "169.254.0.1",
         "fe80::1",
         "::ffff:169.254.169.254",
+        "::169.254.169.254",
+        "::ffff:0:169.254.169.254",
         "64:ff9b::a9fe:a9fe",
         "2002:a9fe:a9fe::1",
         "0.0.0.0",  # noqa: S104
@@ -85,12 +87,14 @@ def _redirect_server() -> Iterator[str]:
     ],
 )
 def test_req009_metadata_and_link_local_always_blocked(ip_str: str) -> None:
-    """REQ-009: Cloud metadata and link-local IPs (incl. NAT64/6to4) are always blocked."""
+    """REQ-009: Cloud metadata and link-local IPs (incl. SIIT/compat/NAT64/6to4) are always blocked."""
     permissive_lan = NetPolicy(
         require_https=False, allow_private_lan=True, allow_loopback=True
     )
     embedded_meta = {
         "::ffff:169.254.169.254",
+        "::169.254.169.254",
+        "::ffff:0:169.254.169.254",
         "64:ff9b::a9fe:a9fe",
         "2002:a9fe:a9fe::1",
     }
@@ -334,3 +338,198 @@ def test_req009_safe_redirect_blocks_ssrf_and_loops() -> None:
             skip_dns_for_proxy=True,
         )
     assert exc_lit.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+
+@pytest.mark.parametrize(
+    "blocked_ip",
+    [
+        "::127.0.0.1",
+        "::10.0.0.1",
+        "::ffff:0:10.0.0.1",
+        "::93.184.216.34",
+        "1000::1",
+        "200::1",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+    ],
+)
+def test_req009_reserved_ipv6_deprecated_embedded_and_teredo_blocked(
+    blocked_ip: str,
+) -> None:
+    """REQ-009: Reserved IPv6, SIIT/IPv4-compatible wrappers, and Teredo are blocked under all policies."""
+    lan_policy = NetPolicy(require_https=False, allow_private_lan=True)
+    permissive = NetPolicy(
+        require_https=False, allow_private_lan=True, allow_loopback=True
+    )
+    for policy in (GLOBAL_HTTPS_POLICY, lan_policy, permissive):
+        with pytest.raises(MyAptError) as exc:
+            validate_ip_address(blocked_ip, policy)
+        assert exc.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # Teredo embedding cloud metadata (169.254.169.254) triggers always-forbidden metadata block
+    for policy in (GLOBAL_HTTPS_POLICY, permissive):
+        with pytest.raises(MyAptError) as exc_teredo:
+            validate_ip_address("2001::a9fe:a9fe:0:0:5601:5601", policy)
+        assert exc_teredo.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "link-local or cloud metadata" in exc_teredo.value.message
+
+    # Legitimate NAT64 wrapping global IPv4 (93.184.216.34) passes validation
+    nat64_addr = validate_ip_address("64:ff9b::5db8:d822", GLOBAL_HTTPS_POLICY)
+    assert str(nat64_addr) == "93.184.216.34"
+
+
+class _InspectProxyHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        _ = (format, args)
+
+    def do_GET(self) -> None:
+        records: list[tuple[str, str | None]] = getattr(self.server, "records", [])
+        records.append((self.path, self.headers.get("Proxy-Authorization")))
+        self.send_response(200)
+        self.send_header("Content-Length", "7")
+        self.end_headers()
+        self.wfile.write(b"proxied")
+
+
+def test_req009_strict_proxy_ignores_no_proxy_and_strips_redirect_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-009: Explicit proxy ignores env `no_proxy` and keeps Proxy-Authorization unredirected."""
+    import base64
+
+    from myapt.net_guard import SafeRedirectHandler, _StrictProxyHandler
+
+    proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InspectProxyHandler)
+    records: list[tuple[str, str | None]] = []
+    proxy_srv.records = records  # type: ignore[attr-defined]
+    thread = threading.Thread(
+        target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        monkeypatch.setenv("no_proxy", "*")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,example.com")
+        proxy_url = f"http://puser:ppass@127.0.0.1:{proxy_srv.server_port}"
+        opener = build_safe_opener(
+            NetPolicy(require_https=False, allow_private_lan=True),
+            proxy_url=proxy_url,
+        )
+        with opener.open("http://localhost:9/pkg.deb", timeout=5) as resp:
+            assert resp.read() == b"proxied"
+        expected_auth = "Basic " + base64.b64encode(b"puser:ppass").decode("ascii")
+        assert records == [("http://localhost:9/pkg.deb", expected_auth)]
+    finally:
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+
+    # Proxy-Authorization is stored strictly in unredirected_hdrs, never req.headers
+    strict_handler = _StrictProxyHandler({"http": "https://u:p@10.0.0.5:3142"})
+    reopened: list[urllib.request.Request] = []
+
+    class _StubParent:
+        def open(self, req: urllib.request.Request, timeout: object = None) -> str:
+            _ = timeout
+            reopened.append(req)
+            return "reopened"
+
+    strict_handler.add_parent(_StubParent())  # type: ignore[arg-type]
+    req_in = urllib.request.Request("http://example.com/a.deb")
+    req_in.add_header("Proxy-authorization", "Basic stale")
+    res = strict_handler.proxy_open(req_in, "https://u:p@10.0.0.5:3142", "http")
+    assert res == "reopened"
+    assert len(reopened) == 1
+    assert "Proxy-authorization" not in req_in.headers
+    assert req_in.unredirected_hdrs["Proxy-authorization"].startswith("Basic ")
+
+    # SafeRedirectHandler strips Proxy-Authorization always and Authorization cross-origin
+    redir = SafeRedirectHandler(
+        NetPolicy(require_https=False, allow_private_lan=True, allow_loopback=True),
+        resolver=lambda _h, _p: ["127.0.0.1"],
+    )
+    orig_req = urllib.request.Request(
+        "http://127.0.0.1:8001/start",
+        headers={
+            "Authorization": "Bearer secret-token",
+            "Proxy-authorization": "Basic leak-me",
+        },
+    )
+    cross_req = redir.redirect_request(
+        orig_req, None, 302, "Found", {}, "http://127.0.0.1:8002/dest"
+    )
+    assert cross_req is not None
+    assert not cross_req.has_header("Authorization")
+    assert not cross_req.has_header("Proxy-authorization")
+
+    same_req = redir.redirect_request(
+        orig_req, None, 302, "Found", {}, "http://127.0.0.1:8001/next"
+    )
+    assert same_req is not None
+    assert same_req.get_header("Authorization") == "Bearer secret-token"
+    assert not same_req.has_header("Proxy-authorization")
+
+
+def test_req009_pinned_socket_multi_ip_fallback_and_nat64_dialing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-009: Pinned socket validates all IPs fail-closed, dials original NAT64 IP, and falls back on OSError."""
+    import ssl
+
+    from myapt.net_guard import _connect_pinned_socket, _PinConfig
+
+    dialed: list[tuple[str, int]] = []
+    sentinel = object()
+
+    def fake_create_conn(
+        addr: tuple[str, int],
+        timeout: float | None = None,
+    ) -> object:
+        _ = timeout
+        dialed.append(addr)
+        if addr[0] == "2606:2800:220:1:248:1893:25c8:1946":
+            raise OSError("IPv6 unreachable")
+        return sentinel
+
+    monkeypatch.setattr("socket.create_connection", fake_create_conn)
+    ctx = _PinConfig(
+        policy=GLOBAL_HTTPS_POLICY,
+        resolver=lambda _h, _p: [
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "93.184.216.34",
+        ],
+        ssl_context=ssl.create_default_context(),
+    )
+    sock = _connect_pinned_socket("dual.example.com", 443, 5.0, ctx)
+    assert sock is sentinel
+    assert dialed == [
+        ("2606:2800:220:1:248:1893:25c8:1946", 443),
+        ("93.184.216.34", 443),
+    ]
+
+    # NAT64 original IPv6 address is preserved for dialing (not rewritten to raw IPv4)
+    dialed.clear()
+    ctx_nat64 = _PinConfig(
+        policy=GLOBAL_HTTPS_POLICY,
+        resolver=lambda _h, _p: ["64:ff9b::5db8:d822"],
+        ssl_context=ssl.create_default_context(),
+    )
+    assert _connect_pinned_socket("nat64.example.com", 443, 5.0, ctx_nat64) is sentinel
+    assert dialed == [("64:ff9b::5db8:d822", 443)]
+
+    # Fail-closed before any dial if ANY resolved IP violates policy
+    dialed.clear()
+    ctx_mixed = _PinConfig(
+        policy=GLOBAL_HTTPS_POLICY,
+        resolver=lambda _h, _p: ["93.184.216.34", "169.254.169.254"],
+        ssl_context=ssl.create_default_context(),
+    )
+    with pytest.raises(MyAptError) as exc_mix:
+        _connect_pinned_socket("mixed.example.com", 443, 5.0, ctx_mixed)
+    assert exc_mix.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert dialed == []
+
+    # When every validated candidate fails with OSError, re-raise last OSError
+    def always_fail(_addr: tuple[str, int], _timeout: float | None = None) -> object:
+        raise OSError("all candidates unreachable")
+
+    monkeypatch.setattr("socket.create_connection", always_fail)
+    with pytest.raises(OSError, match="all candidates unreachable"):
+        _connect_pinned_socket("dual.example.com", 443, 5.0, ctx)

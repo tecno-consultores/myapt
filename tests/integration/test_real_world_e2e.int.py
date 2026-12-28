@@ -4,17 +4,18 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -29,12 +30,14 @@ from myapt.errors import ExitCode, MyAptError
 from myapt.locks import inspect_active_locks
 from myapt.models import (
     AutoremoveRequest,
+    DefaultsConfig,
     DownloadConfig,
     DownloadItem,
     FixRequest,
     InstallRequest,
     LoggingConfig,
     MyAptConfig,
+    PpaAddRequest,
     RepoAddRequest,
     UpgradeRequest,
 )
@@ -48,7 +51,7 @@ from myapt.ops import (
     op_upgrade,
 )
 from myapt.planner import PlanRequest, simulate_plan
-from myapt.repos import RepoEnv, add_repo
+from myapt.repos import RepoEnv, add_ppa, add_repo
 
 
 def _build_deb_with_payload(
@@ -58,6 +61,7 @@ def _build_deb_with_payload(
     version: str,
     payload_bytes: bytes = b"",
     depends: str = "",
+    postinst: str = "",
 ) -> Path:
     pkg_root = work_dir / f"{name}_{version}"
     (pkg_root / "DEBIAN").mkdir(parents=True, exist_ok=True)
@@ -80,6 +84,10 @@ def _build_deb_with_payload(
     (pkg_root / "DEBIAN" / "control").write_text(
         "\n".join(lines) + "\n", encoding="utf-8"
     )
+    if postinst:
+        script = pkg_root / "DEBIAN" / "postinst"
+        script.write_text(postinst, encoding="utf-8")
+        script.chmod(0o755)
     deb_path = work_dir / f"{name}_{version}_all.deb"
     cmd = [
         "dpkg-deb",
@@ -225,6 +233,7 @@ def _generate_real_gpg_key_and_sign(
 class _StaticServer(http.server.ThreadingHTTPServer):
     root_dir: Path
     range_hits: int
+    hits_lock: threading.Lock
 
 
 class _StaticHandler(http.server.BaseHTTPRequestHandler):
@@ -260,7 +269,8 @@ class _StaticHandler(http.server.BaseHTTPRequestHandler):
         data = target.read_bytes()
         rng = self.headers.get("Range")
         if rng and rng.startswith("bytes="):
-            self.server.range_hits += 1
+            with self.server.hits_lock:
+                self.server.range_hits += 1
             start_s, end_s = rng[6:].split("-", 1)
             start, end = int(start_s), int(end_s)
             chunk = data[start : end + 1]
@@ -286,6 +296,7 @@ def _serve_dir(
     server = _StaticServer(("127.0.0.1", 0), _StaticHandler)
     server.root_dir = root_dir
     server.range_hits = 0
+    server.hits_lock = threading.Lock()
     if ssl_ctx is not None:
         server.socket = ssl_ctx.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(
@@ -304,6 +315,7 @@ def _create_strict_signed_apt_env(
     tmp_path: Path,
     *,
     allow_insecure: bool = False,
+    chrootless: bool = False,
 ) -> tuple[OpsEnv, Path, Path, Path, MyAptConfig]:
     rootfs = tmp_path / "rootfs"
     dpkg_dir = rootfs / "var" / "lib" / "dpkg"
@@ -360,12 +372,15 @@ def _create_strict_signed_apt_env(
                 "APT::Get::AllowUnauthenticated=true",
             ]
         )
-    extra_dpkg = (
+    extra_dpkg = [
         f"--root={rootfs}",
         f"--admindir={dpkg_dir}",
         "--force-not-root",
         f"--log={tmp_path / 'dpkg.log'}",
-    )
+    ]
+    if chrootless:
+        extra_apt.extend(["-o", "Dpkg::Options::=--force-script-chrootless"])
+        extra_dpkg.append("--force-script-chrootless")
     cfg = MyAptConfig(logging=LoggingConfig(dir=str(log_dir)))
     ops_env = OpsEnv(
         runner_env=RunnerEnv(
@@ -383,7 +398,7 @@ def _create_strict_signed_apt_env(
             sleep_fn=lambda _s: None,
         ),
         extra_apt_args=tuple(extra_apt),
-        extra_dpkg_args=extra_dpkg,
+        extra_dpkg_args=tuple(extra_dpkg),
     )
     return ops_env, rootfs, sources_dir, keyrings_dir, cfg
 
@@ -658,44 +673,62 @@ def test_e2e_real_tls_https_sni_pinning_and_untrusted_ca_fail_closed(
         assert not (bad_env.cache_dir / "tls_1.0_all.deb").exists()
 
 
+@contextmanager
+def _hold_fcntl_lock(lock_file: Path) -> Iterator[subprocess.Popen[str]]:
+    holder_code = (
+        "import fcntl, sys; "
+        f"f = open({str(lock_file)!r}, 'r+b'); "
+        "fcntl.lockf(f.fileno(), fcntl.LOCK_EX); "
+        "print('LOCKED', flush=True); "
+        "sys.stdin.read()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready = proc.stdout.readline().strip()
+        assert ready == "LOCKED", "Lock holder child did not signal readiness"
+        yield proc
+    finally:
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                pipe.close()
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 @pytest.mark.integration
 def test_e2e_real_fcntl_lock_and_proc_locks_inspection(tmp_path: Path) -> None:
     """REQ-019: Real POSIX fcntl write lock in child process is detected via live /proc/locks."""
     lock_file = tmp_path / "lock-frontend"
     lock_file.write_text("", encoding="utf-8")
-    ready_file = tmp_path / "locked.ready"
-    holder_code = (
-        "import fcntl, pathlib, time; "
-        f"f = open({str(lock_file)!r}, 'r+b'); "
-        "fcntl.lockf(f.fileno(), fcntl.LOCK_EX); "
-        f"pathlib.Path({str(ready_file)!r}).write_text('ok'); "
-        "time.sleep(15)"
-    )
-    proc = subprocess.Popen([sys.executable, "-c", holder_code])
-    try:
-        deadline = time.monotonic() + 5.0
-        while not ready_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert ready_file.exists(), "Lock holder child did not signal readiness"
+    with _hold_fcntl_lock(lock_file) as proc:
         active = inspect_active_locks([lock_file])
         assert len(active) == 1
         assert active[0].pid == proc.pid
         assert active[0].process is not None
         assert "python" in active[0].process.lower()
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
     assert inspect_active_locks([lock_file]) == []
-    _ = fcntl  # explicit reference
+
+
+class _ForwardProxyServer(http.server.ThreadingHTTPServer):
+    proxy_hits: list[str]
+    hits_lock: threading.Lock
 
 
 class _ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
+    server: _ForwardProxyServer  # type: ignore[assignment]
+
     def log_message(self, _fmt: str, *_args: object) -> None:
         return
 
     def do_GET(self) -> None:
-        hits: list[str] = getattr(self.server, "proxy_hits", [])
-        hits.append(self.path)
+        with self.server.hits_lock:
+            self.server.proxy_hits.append(self.path)
         with urllib.request.urlopen(self.path, timeout=5) as resp:  # noqa: S310
             data = resp.read()
             self.send_response(resp.status)
@@ -714,9 +747,9 @@ def test_e2e_real_loopback_http_proxy_with_production_default_policy(
     blob = b"proxied-artifact-bytes" * 400
     (origin_dir / "proxied.deb").write_bytes(blob)
 
-    proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ForwardProxyHandler)
-    proxy_hits: list[str] = []
-    proxy_srv.proxy_hits = proxy_hits  # type: ignore[attr-defined]
+    proxy_srv = _ForwardProxyServer(("127.0.0.1", 0), _ForwardProxyHandler)
+    proxy_srv.proxy_hits = []
+    proxy_srv.hits_lock = threading.Lock()
     proxy_thread = threading.Thread(
         target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     )
@@ -751,7 +784,7 @@ def test_e2e_real_loopback_http_proxy_with_production_default_policy(
             assert rep.proxy_used is True
             assert rep.range_used_count == 0
             assert rep.downloaded_count == 1
-            assert len(proxy_hits) == 1
+            assert len(proxy_srv.proxy_hits) == 1
             assert (env.cache_dir / "proxied.deb").read_bytes() == blob
     finally:
         proxy_srv.shutdown()
@@ -851,7 +884,14 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
 def test_e2e_real_deb_package_install_postinst_entrypoint_and_purge(
     tmp_path: Path,
 ) -> None:
-    """REQ-021: Assemble real myapt .deb, install via dpkg (--root), run /usr/bin/myapt, verify postinst/conffile/postrm."""
+    """REQ-021: Assemble real myapt .deb, install via dpkg (--root), execute /usr/bin/myapt, verify postinst/postrm."""
+    changelog_text = Path("debian/changelog").read_text(encoding="utf-8")
+    changelog_first = changelog_text.splitlines()[0]
+    ver_match = re.match(r"^myapt\s+\(([^)]+)\)", changelog_first)
+    assert ver_match is not None, f"Cannot parse version from {changelog_first!r}"
+    deb_version = ver_match.group(1)
+    upstream_version = deb_version.split("-", 1)[0]
+
     pkg = tmp_path / "deb-build"
     (pkg / "DEBIAN").mkdir(parents=True)
     py_dest = pkg / "usr" / "lib" / "python3" / "dist-packages" / "myapt"
@@ -860,22 +900,20 @@ def test_e2e_real_deb_package_install_postinst_entrypoint_and_purge(
     bin_dir.mkdir(parents=True)
     entrypoint = bin_dir / "myapt"
     entrypoint.write_text(
-        f"#!{sys.executable}\n"
-        "import sys\n"
-        "sys.path.insert(0, '/usr/lib/python3/dist-packages')\n"
-        "from myapt.cli import main\n"
-        "raise SystemExit(main())\n",
+        f"#!{sys.executable}\nfrom myapt.cli import main\nraise SystemExit(main())\n",
         encoding="utf-8",
     )
     entrypoint.chmod(0o755)
     (pkg / "etc" / "myapt").mkdir(parents=True)
     shutil.copy2(Path("config/config.toml"), pkg / "etc" / "myapt" / "config.toml")
-    (pkg / "var" / "log" / "myapt").mkdir(parents=True)
+    pkg_log_dir = pkg / "var" / "log" / "myapt"
+    pkg_log_dir.mkdir(parents=True)
+    pkg_log_dir.chmod(0o755)
     (pkg / "DEBIAN" / "conffiles").write_text(
         "/etc/myapt/config.toml\n", encoding="utf-8"
     )
     (pkg / "DEBIAN" / "control").write_text(
-        "Package: myapt\nVersion: 0.1.0-1\nArchitecture: all\n"
+        f"Package: myapt\nVersion: {deb_version}\nArchitecture: all\n"
         "Maintainer: Jesus Palencia <sinfallas@gmail.com>\n"
         "Description: Token-efficient parallel APT CLI\n",
         encoding="utf-8",
@@ -887,7 +925,7 @@ def test_e2e_real_deb_package_install_postinst_entrypoint_and_purge(
         dst.write_text(src_text.replace("#DEBHELPER#", ""), encoding="utf-8")
         dst.chmod(0o755)
 
-    deb_file = tmp_path / "myapt_0.1.0-1_all.deb"
+    deb_file = tmp_path / f"myapt_{deb_version}_all.deb"
     build = subprocess.run(
         ["dpkg-deb", "--root-owner-group", "--build", str(pkg), str(deb_file)],
         capture_output=True,
@@ -918,27 +956,39 @@ def test_e2e_real_deb_package_install_postinst_entrypoint_and_purge(
     )
     assert inst.returncode == 0, inst.stderr
     assert (rootfs / "etc" / "myapt" / "config.toml").is_file()
-    assert (rootfs / "var" / "log" / "myapt").is_dir()
+    installed_log_dir = rootfs / "var" / "log" / "myapt"
+    assert installed_log_dir.is_dir()
+    assert (installed_log_dir.stat().st_mode & 0o777) == 0o750
 
-    # Execute installed entrypoint using installed dist-packages inside rootfs
+    # Execute installed /usr/bin/myapt directly with PYTHONPATH pointing to rootfs dist-packages
     installed_bin = rootfs / "usr" / "bin" / "myapt"
+    assert installed_bin.is_file()
+    run_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(rootfs / "usr" / "lib" / "python3" / "dist-packages"),
+    }
     run_ver = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"import sys; sys.path.insert(0, {str(rootfs / 'usr/lib/python3/dist-packages')!r}); "
-            "from myapt.cli import main; raise SystemExit(main(['capabilities', '--json']))",
-        ],
+        [str(installed_bin), "--version"],
         capture_output=True,
         text=True,
-        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)},
+        env=run_env,
         check=False,
     )
-    assert installed_bin.is_file()
     assert run_ver.returncode == 0, run_ver.stderr
-    assert json.loads(run_ver.stdout)["data"]["version"] == "0.1.0"
+    assert f"myapt {upstream_version}" in run_ver.stdout
 
-    # Verify conffile registration via real dpkg-query and purge via debian/postrm
+    run_cap = subprocess.run(
+        [str(installed_bin), "capabilities", "--json"],
+        capture_output=True,
+        text=True,
+        env=run_env,
+        check=False,
+    )
+    assert run_cap.returncode == 0, run_cap.stderr
+    assert json.loads(run_cap.stdout)["data"]["version"] == upstream_version
+
+    # Verify conffile registration via real dpkg-query and full log-dir purge via debian/postrm
     cf = subprocess.run(
         ["dpkg-query", f"--admindir={dpkg_dir}", "-W", "-f=${Conffiles}\n", "myapt"],
         capture_output=True,
@@ -947,6 +997,7 @@ def test_e2e_real_deb_package_install_postinst_entrypoint_and_purge(
     ).stdout
     assert "/etc/myapt/config.toml" in cf
 
+    (installed_log_dir / "sample.log").write_text("sample log\n", encoding="utf-8")
     purge = subprocess.run(
         [
             "dpkg",
@@ -963,17 +1014,26 @@ def test_e2e_real_deb_package_install_postinst_entrypoint_and_purge(
     )
     assert purge.returncode == 0, purge.stderr
     assert not (rootfs / "etc" / "myapt" / "config.toml").exists()
+    assert not installed_log_dir.exists()
+
+
+class _FlakySlowServer(http.server.ThreadingHTTPServer):
+    counts: dict[str, int]
+    counts_lock: threading.Lock
+    stop_event: threading.Event
 
 
 class _FlakySlowHandler(http.server.BaseHTTPRequestHandler):
+    server: _FlakySlowServer  # type: ignore[assignment]
+
     def log_message(self, _fmt: str, *_args: object) -> None:
         return
 
     def do_GET(self) -> None:
-        counts: dict[str, int] = getattr(self.server, "counts", {})
-        counts[self.path] = counts.get(self.path, 0) + 1
+        with self.server.counts_lock:
+            self.server.counts[self.path] = self.server.counts.get(self.path, 0) + 1
         if self.path == "/slow.deb":
-            time.sleep(2.5)
+            self.server.stop_event.wait(2.5)
             return
         if self.path == "/retry429.deb":
             self.send_response(429)
@@ -989,9 +1049,10 @@ class _FlakySlowHandler(http.server.BaseHTTPRequestHandler):
 @pytest.mark.integration
 def test_e2e_real_http_timeout_and_retry_exhaustion_429_502(tmp_path: Path) -> None:
     """Real slow socket timeout and 429/502 retry exhaustion fail closed with exit code 4."""
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FlakySlowHandler)
-    counts: dict[str, int] = {}
-    srv.counts = counts  # type: ignore[attr-defined]
+    srv = _FlakySlowServer(("127.0.0.1", 0), _FlakySlowHandler)
+    srv.counts = {}
+    srv.counts_lock = threading.Lock()
+    srv.stop_event = threading.Event()
     thread = threading.Thread(
         target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     )
@@ -1034,8 +1095,343 @@ def test_e2e_real_http_timeout_and_retry_exhaustion_429_502(tmp_path: Path) -> N
                     env=env,
                 )
             assert exc_retry.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
-            assert counts[path] == 3
+            assert srv.counts[path] == 3
         assert 0.0 in sleeps  # honored Retry-After: 0 on 429
+    finally:
+        srv.stop_event.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.integration
+def test_e2e_real_op_fix_recovers_interrupted_unconfigured_dpkg(
+    tmp_path: Path,
+) -> None:
+    """REQ-004 / REQ-014: op_fix replays interrupted dpkg journal and configures unpacked package."""
+    deb = _build_deb_with_payload(
+        tmp_path / "build",
+        name="e2e-unconf",
+        version="1.0.0",
+        postinst=(
+            "#!/bin/sh\nset -e\n"
+            'printf "configured=1\\n" > '
+            '"${DPKG_ROOT:-}/usr/share/myapt-e2e/e2e-unconf.configured"\n'
+        ),
+    )
+    ops_env, rootfs, _sources, _keyrings, cfg = _create_strict_signed_apt_env(
+        tmp_path / "sys", allow_insecure=True, chrootless=True
+    )
+    dpkg_dir = rootfs / "var" / "lib" / "dpkg"
+    unpack = subprocess.run(
+        [
+            "dpkg",
+            f"--root={rootfs}",
+            f"--admindir={dpkg_dir}",
+            "--force-not-root",
+            "--force-script-chrootless",
+            "--unpack",
+            str(deb),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unpack.returncode == 0, unpack.stderr
+
+    status_before = subprocess.run(
+        [
+            "dpkg-query",
+            f"--admindir={dpkg_dir}",
+            "-W",
+            "-f=${Status}\n",
+            "e2e-unconf",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert status_before == "install ok unpacked"
+    marker = rootfs / "usr" / "share" / "myapt-e2e" / "e2e-unconf.configured"
+    assert not marker.exists()
+
+    # Dry-run stays strictly read-only
+    dry = op_fix(cfg, request=FixRequest(dry_run=True), env=ops_env)
+    assert dry["dry_run"] is True
+    assert not marker.exists()
+
+    # Write dpkg updates journal simulating interrupted dpkg transaction
+    journal = dpkg_dir / "updates" / "0000"
+    status_snapshot = (dpkg_dir / "status").read_text(encoding="utf-8")
+    journal.write_text(status_snapshot, encoding="utf-8")
+
+    fixed = op_fix(cfg, request=FixRequest(), env=ops_env)
+    assert fixed["fixed"] is True
+    assert not journal.exists()
+    assert marker.read_text(encoding="utf-8") == "configured=1\n"
+    status_after = subprocess.run(
+        [
+            "dpkg-query",
+            f"--admindir={dpkg_dir}",
+            "-W",
+            "-f=${Status}\n",
+            "e2e-unconf",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert status_after == "install ok installed"
+
+
+@pytest.mark.integration
+def test_e2e_real_apt_lock_failure_reports_live_proc_holder(tmp_path: Path) -> None:
+    """REQ-019: Real fcntl lock on isolated APT lock file yields exit 1 with live PID from /proc/locks."""
+    base_env, _rootfs, _sources, _keyrings, _cfg = _create_strict_signed_apt_env(
+        tmp_path / "sys", allow_insecure=True
+    )
+    lists_lock = tmp_path / "sys" / "apt-state" / "lists" / "lock"
+    lists_lock.write_text("", encoding="utf-8")
+    cfg = MyAptConfig(
+        defaults=DefaultsConfig(lock_timeout_sec=0),
+        logging=LoggingConfig(dir=str(tmp_path / "sys" / "logs")),
+    )
+    lock_env = OpsEnv(
+        runner_env=RunnerEnv(
+            which=lambda _c: None,
+            reboot_required_path=tmp_path / "sys" / "no-reboot",
+            proc_root=Path("/proc"),
+            lock_paths=(lists_lock,),
+            log_dir_override=tmp_path / "sys" / "logs",
+        ),
+        download_env=base_env.download_env,
+        extra_apt_args=base_env.extra_apt_args,
+        extra_dpkg_args=base_env.extra_dpkg_args,
+    )
+    with _hold_fcntl_lock(lists_lock) as holder:
+        with pytest.raises(MyAptError) as exc_lock:
+            op_update(cfg, env=lock_env)
+        assert exc_lock.value.exit_code == ExitCode.GENERIC_ERROR
+        assert str(holder.pid) in exc_lock.value.message
+        locks_data = exc_lock.value.data["active_locks"]
+        assert len(locks_data) == 1
+        assert locks_data[0]["pid"] == holder.pid
+        assert "python" in str(locks_data[0]["process"]).lower()
+
+
+class _LaunchpadStubServer(_StaticServer):
+    api_path: str
+    expected_fpr: str
+    armored_key: str
+
+
+class _LaunchpadStubHandler(_StaticHandler):
+    server: _LaunchpadStubServer  # type: ignore[assignment]
+
+    def _send_bytes(self, body: bytes, content_type: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_pks_lookup(self, query: str) -> None:
+        params = urllib.parse.parse_qs(query)
+        expected_search = f"0x{self.server.expected_fpr}"
+        valid = (
+            params.get("op") == ["get"]
+            and params.get("search") == [expected_search]
+            and params.get("exact") == ["on"]
+        )
+        if not valid:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self._send_bytes(self.server.armored_key.encode("utf-8"), "text/plain")
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == self.server.api_path:
+            payload = json.dumps(
+                {"signing_key_fingerprint": self.server.expected_fpr}
+            ).encode("utf-8")
+            self._send_bytes(payload, "application/json")
+            return
+        if parsed.path == "/pks/lookup":
+            self._serve_pks_lookup(parsed.query)
+            return
+        super().do_GET()
+
+
+@contextmanager
+def _serve_launchpad_stub(
+    root_dir: Path,
+    *,
+    api_path: str,
+    expected_fpr: str,
+    armored_key: str,
+) -> Iterator[str]:
+    server = _LaunchpadStubServer(("127.0.0.1", 0), _LaunchpadStubHandler)
+    server.root_dir = root_dir
+    server.range_hits = 0
+    server.hits_lock = threading.Lock()
+    server.api_path = api_path
+    server.expected_fpr = expected_fpr
+    server.armored_key = armored_key
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.integration
+def test_e2e_real_add_ppa_launchpad_stub_and_signed_apt_update(
+    tmp_path: Path,
+) -> None:
+    """REQ-010: Real add_ppa against local GPG-signed Launchpad stub + real signed apt-get update."""
+    ppa_root = tmp_path / "ppa-root"
+    ubuntu_root = ppa_root / "sinfallas" / "stuff" / "ubuntu"
+    deb = _build_deb_with_payload(
+        tmp_path / "build", name="e2e-ppa-pkg", version="1.0.0"
+    )
+    release_file = _write_apt_repo_dist(
+        ubuntu_root, [deb], suite="jammy", component="main"
+    )
+    armored_key, real_fpr = _generate_real_gpg_key_and_sign(
+        tmp_path / "gnupg", release_file, uid_name="MyApt PPA E2E"
+    )
+
+    with _serve_launchpad_stub(
+        ppa_root,
+        api_path="/1.0/~sinfallas/+archive/ubuntu/stuff",
+        expected_fpr=real_fpr,
+        armored_key=armored_key,
+    ) as stub_url:
+        ops_env, rootfs, sources_dir, keyrings_dir, cfg = _create_strict_signed_apt_env(
+            tmp_path / "sys", allow_insecure=False
+        )
+        os_rel = tmp_path / "os-release"
+        os_rel.write_text("ID=debian\nVERSION_CODENAME=bookworm\n", encoding="utf-8")
+        repo_env = RepoEnv(
+            os_release_path=os_rel,
+            sources_dir=sources_dir,
+            keyrings_dir=keyrings_dir,
+            policy=NetPolicy(require_https=False, allow_loopback=True),
+            launchpad_api_base=stub_url,
+            ppa_archive_base=stub_url,
+            keyserver_base=stub_url,
+            sleep_fn=lambda _s: None,
+        )
+        added = add_ppa(PpaAddRequest(slug="sinfallas/stuff"), cfg, env=repo_env)
+        assert added["ppa"] == "sinfallas/stuff"
+        assert added["suite"] == "jammy"
+        assert added["suite_source"] == "non_ubuntu_probe"
+        assert added["fingerprint"] == real_fpr
+        assert added["fingerprint_verified"] is True
+
+        sources_file = Path(added["sources_file"])
+        keyring_file = Path(added["keyring_file"])
+        assert (sources_file.stat().st_mode & 0o777) == 0o644
+        assert (keyring_file.stat().st_mode & 0o777) == 0o644
+        src_text = sources_file.read_text(encoding="utf-8")
+        assert f"Signed-By: {keyring_file}" in src_text
+        assert "Trusted:" not in src_text
+
+        upd = op_update(cfg, env=ops_env)
+        assert upd["updated"] is True
+        inst = op_install(InstallRequest(("e2e-ppa-pkg",)), cfg, env=ops_env)
+        assert inst["installed"] == 1
+        assert (rootfs / "usr" / "share" / "myapt-e2e" / "e2e-ppa-pkg.txt").read_text(
+            encoding="utf-8"
+        ) == "e2e-ppa-pkg=1.0.0\n"
+
+
+class _PacedHttpHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, _fmt: str, *_args: object) -> None:
+        return
+
+    def _serve_active(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", "30")
+        self.end_headers()
+        gate = threading.Event()
+        for _ in range(3):
+            gate.wait(0.45)
+            self.wfile.write(b"0123456789")
+            self.wfile.flush()
+
+    def _serve_stalled(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", "20")
+        self.end_headers()
+        self.wfile.write(b"12345")
+        self.wfile.flush()
+        threading.Event().wait(1.5)
+
+    def _serve_trickle(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", "3")
+        self.end_headers()
+        gate = threading.Event()
+        for ch in (b"a", b"b", b"c"):
+            gate.wait(0.55)
+            try:
+                self.wfile.write(ch)
+                self.wfile.flush()
+            except OSError:
+                return
+
+    def do_GET(self) -> None:
+        if self.path == "/active.deb":
+            self._serve_active()
+        elif self.path == "/stalled.deb":
+            self._serve_stalled()
+        else:
+            self._serve_trickle()
+
+
+@pytest.mark.integration
+def test_e2e_real_http_active_stream_vs_stalled_and_trickle_metadata(
+    tmp_path: Path,
+) -> None:
+    """REQ-006: Active stream survives past idle timeout; stalled stream & trickle metadata abort."""
+    import time
+
+    from myapt._http_fetch import HttpRequestOptions, fetch_bytes, stream_to_file
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PacedHttpHandler)
+    thread = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_port}"
+        opts = HttpRequestOptions(
+            policy=NetPolicy(require_https=False, allow_loopback=True),
+            timeout_sec=1,
+            retries=0,
+            sleep_fn=lambda _s: None,
+        )
+        dest_ok = tmp_path / "active.deb"
+        status, written = stream_to_file(f"{base}/active.deb", dest_ok, opts)
+        assert status == 200
+        assert written == 30
+        assert dest_ok.read_bytes() == b"0123456789" * 3
+
+        with pytest.raises(MyAptError) as exc_stall:
+            stream_to_file(f"{base}/stalled.deb", tmp_path / "stalled.deb", opts)
+        assert exc_stall.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+        started = time.monotonic()
+        with pytest.raises(MyAptError) as exc_meta:
+            fetch_bytes(f"{base}/trickle.txt", opts)
+        elapsed = time.monotonic() - started
+        assert exc_meta.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert elapsed < 1.45
     finally:
         srv.shutdown()
         srv.server_close()

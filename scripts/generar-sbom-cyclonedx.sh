@@ -13,7 +13,7 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
   exit 0
 fi
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT_REAL="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 if [ $# -gt 1 ]; then
   echo "ERROR: Demasiados argumentos (uso: ./scripts/generar-sbom-cyclonedx.sh [archivo_salida_relativo])." >&2
   exit 1
@@ -30,18 +30,17 @@ else
   OUTPUT_FILE="sbom.cyclonedx.json"
 fi
 
-if [[ "${OUTPUT_FILE}" == /* ]] || [[ "${OUTPUT_FILE}" == *".."* ]] || [ -z "${OUTPUT_FILE}" ]; then
-  echo "ERROR: La ruta de salida debe ser relativa dentro del repositorio (recibido: '${OUTPUT_FILE}')." >&2
+if [[ "${OUTPUT_FILE}" == /* ]] || [[ "${OUTPUT_FILE}" == *".."* ]] || [ -z "${OUTPUT_FILE}" ] || [ "${OUTPUT_FILE}" = "." ] || [[ "${OUTPUT_FILE}" == */ ]]; then
+  echo "ERROR: La ruta de salida debe ser un archivo relativo dentro del repositorio (recibido: '${OUTPUT_FILE}')." >&2
   exit 1
 fi
 
-REPO_ROOT_REAL="$(cd "${REPO_ROOT}" && pwd -P)"
 if command -v realpath >/dev/null 2>&1 && realpath -m "${REPO_ROOT_REAL}" >/dev/null 2>&1; then
   ABS_OUTPUT_REAL="$(realpath -m "${REPO_ROOT_REAL}/${OUTPUT_FILE}")"
   if [ "${ABS_OUTPUT_REAL#"${REPO_ROOT_REAL}/"}" = "${ABS_OUTPUT_REAL}" ]; then
-    echo "ERROR: La ruta de salida escapa del repositorio vía enlace simbólico (recibido: '${OUTPUT_FILE}')." >&2 && exit 1
+    echo "ERROR: La ruta de salida escapa del repositorio vía enlace simbólico (recibido: '${OUTPUT_FILE}')." >&2
+    exit 1
   fi
-  mkdir -p "$(dirname "${ABS_OUTPUT_REAL}")"
 else
   _chk_path="${REPO_ROOT_REAL}"
   IFS='/' read -r -a _parts <<<"${OUTPUT_FILE}"
@@ -49,27 +48,52 @@ else
     [ -n "${_part}" ] || continue
     _chk_path="${_chk_path}/${_part}"
     if [ -L "${_chk_path}" ]; then
-      echo "ERROR: La ruta de salida escapa del repositorio vía enlace simbólico (recibido: '${OUTPUT_FILE}')." >&2 && exit 1
+      echo "ERROR: La ruta de salida escapa del repositorio vía enlace simbólico (recibido: '${OUTPUT_FILE}')." >&2
+      exit 1
     fi
   done
-  mkdir -p "$(dirname "${REPO_ROOT_REAL}/${OUTPUT_FILE}")"
+  ABS_OUTPUT_REAL="${REPO_ROOT_REAL}/${OUTPUT_FILE}"
+fi
+
+if [ -d "${ABS_OUTPUT_REAL}" ] || [ -L "${ABS_OUTPUT_REAL}" ]; then
+  echo "ERROR: La ruta de salida no puede ser un directorio ni un enlace simbólico (recibido: '${OUTPUT_FILE}')." >&2
+  exit 1
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "ERROR: Se requiere Docker disponible en PATH para generar el SBOM bajo Regla Cero." >&2
+  exit 1
 fi
 
 TRIVY_IMAGE="aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 TRIVY_CACHE_HOST_DIR="${QA11X_TRIVY_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/qa-11x-trivy}"
-if ! mkdir -p "${TRIVY_CACHE_HOST_DIR}" 2>/dev/null || [ ! -w "${TRIVY_CACHE_HOST_DIR}" ]; then
+if ! mkdir -p "${TRIVY_CACHE_HOST_DIR}" 2>/dev/null || [ ! -w "${TRIVY_CACHE_HOST_DIR}" ] || [ -L "${TRIVY_CACHE_HOST_DIR}" ] || [ ! -O "${TRIVY_CACHE_HOST_DIR}" ]; then
   TRIVY_CACHE_HOST_DIR="${TMPDIR:-/tmp}/.qa11x_trivy_cache_$(id -u 2>/dev/null || echo 0)"
+  if [ -L "${TRIVY_CACHE_HOST_DIR}" ]; then
+    echo "ERROR: Caché temporal Trivy insegura (symlink detectado): ${TRIVY_CACHE_HOST_DIR}" >&2
+    exit 1
+  fi
   mkdir -p "${TRIVY_CACHE_HOST_DIR}"
+  if [ -L "${TRIVY_CACHE_HOST_DIR}" ] || [ ! -d "${TRIVY_CACHE_HOST_DIR}" ] || [ ! -O "${TRIVY_CACHE_HOST_DIR}" ]; then
+    echo "ERROR: Caché temporal Trivy insegura (propietario o tipo inválido): ${TRIVY_CACHE_HOST_DIR}" >&2
+    exit 1
+  fi
+  chmod 700 "${TRIVY_CACHE_HOST_DIR}"
+else
+  chmod 700 "${TRIVY_CACHE_HOST_DIR}" 2>/dev/null || true
 fi
 TRIVY_SKIP_DIRS="node_modules,.git,dist,target,graphify-out,vendor,.venv"
 TRIVY_CONFIG_ARGS=(--skip-dirs "${TRIVY_SKIP_DIRS}")
-if [ -f "${REPO_ROOT}/.trivy.yaml" ]; then
+if [ -f "${REPO_ROOT_REAL}/.trivy.yaml" ]; then
   TRIVY_CONFIG_ARGS=(--config /workspace/.trivy.yaml)
 fi
 
-OUT_DIR_REL="$(dirname "${OUTPUT_FILE}")"
-OUT_BASE_NAME="$(basename "${OUTPUT_FILE}")"
-mkdir -p "${REPO_ROOT}/${OUT_DIR_REL}"
+OUT_BASE_NAME="$(basename "${ABS_OUTPUT_REAL}")"
+OUT_PARENT="$(dirname "${ABS_OUTPUT_REAL}")"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/myapt-sbom-stage.XXXXXX")"
+trap 'rm -rf "${STAGE_DIR}"' EXIT
+chmod 700 "${STAGE_DIR}"
+
 docker run --rm --restart=no --read-only \
   --cap-drop=ALL --security-opt=no-new-privileges:true \
   --memory=1g --pids-limit=256 \
@@ -78,8 +102,8 @@ docker run --rm --restart=no --read-only \
   -e HOME=/tmp \
   -e TRIVY_CACHE_DIR=/tmp/trivy-cache \
   -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" \
-  -v "${REPO_ROOT}:/workspace:ro" \
-  -v "${REPO_ROOT}/${OUT_DIR_REL}:/out" \
+  -v "${REPO_ROOT_REAL}:/workspace:ro" \
+  -v "${STAGE_DIR}:/out" \
   -w /workspace \
   "${TRIVY_IMAGE}" fs \
   --quiet \
@@ -88,9 +112,8 @@ docker run --rm --restart=no --read-only \
   --output "/out/${OUT_BASE_NAME}" \
   /workspace
 
-ABS_OUTPUT="${REPO_ROOT}/${OUTPUT_FILE}"
 PY_IMAGE_NAME="${QA_PYTHON_IMAGE:-sinfallas/base-python-uv@sha256:b7b2fe03853e3e26229d3f61bb0a92ccfae3251b450eb402cd5f9c57e0e530f7}"
-if [ -f "${ABS_OUTPUT}" ]; then
+if [ -f "${STAGE_DIR}/${OUT_BASE_NAME}" ]; then
   DOCKER_ENV_ARGS=()
   if [ -n "${QA11X_ATTESTATION_KEY:-}" ]; then
     export QA11X_ATTESTATION_KEY
@@ -105,7 +128,7 @@ if [ -f "${ABS_OUTPUT}" ]; then
     -e PYTHONDONTWRITEBYTECODE=1 \
     -e SBOM_OUTPUT_FILE="${OUT_BASE_NAME}" \
     ${DOCKER_ENV_ARGS[@]+"${DOCKER_ENV_ARGS[@]}"} \
-    -v "${REPO_ROOT}/${OUT_DIR_REL}:/out" \
+    -v "${STAGE_DIR}:/out" \
     -w /out \
     "${PY_IMAGE_NAME}" \
     python3 -c '
@@ -127,6 +150,20 @@ if os.environ.get("QA11X_ATTESTATION_KEY"):
     hmac_path.write_text(f"HMAC-SHA256({target.name})= {sig}\n", encoding="utf-8")
     os.chmod(hmac_path, 0o644)
 '
+  mkdir -p "${OUT_PARENT}"
+  for artifact in "${OUT_BASE_NAME}" "${OUT_BASE_NAME}.sha256" "${OUT_BASE_NAME}.hmac"; do
+    if [ -f "${STAGE_DIR}/${artifact}" ]; then
+      dst_path="${OUT_PARENT}/${artifact}"
+      if [ -d "${dst_path}" ] || [ -L "${dst_path}" ]; then
+        echo "ERROR: Destino inválido al escribir artefacto SBOM: ${dst_path}" >&2
+        exit 1
+      fi
+      tmp_dst="$(mktemp "${OUT_PARENT}/.${artifact}.tmp.XXXXXX")"
+      cp "${STAGE_DIR}/${artifact}" "${tmp_dst}"
+      chmod 644 "${tmp_dst}"
+      mv -f "${tmp_dst}" "${dst_path}"
+    fi
+  done
 fi
 
 echo "✔ [SBOM CycloneDX] Generado exitosamente en: ${OUTPUT_FILE}"

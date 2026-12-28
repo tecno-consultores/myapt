@@ -14,6 +14,7 @@ from myapt.errors import ExitCode, MyAptError
 
 _BEGIN_MARKER = "-----BEGIN PGP PUBLIC KEY BLOCK-----"
 _END_MARKER = "-----END PGP PUBLIC KEY BLOCK-----"
+_ARMOR_HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:[ \t]+\S.*\Z")
 _FPR_RE = re.compile(r"^[0-9A-F]{40}\Z")
 _CRC24_INIT = 0xB704CE
 _CRC24_POLY = 0x1864CFB
@@ -48,46 +49,79 @@ def compute_crc24(data: bytes) -> int:
     return crc & 0xFFFFFF
 
 
+def _validate_armor_boundaries(
+    lines: list[str],
+    begin_idx: int,
+    end_idx: int,
+) -> None:
+    if any(lines[:begin_idx]):
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "Invalid OpenPGP ASCII armor: unexpected leading data before BEGIN marker.",
+        )
+    if lines.count(_BEGIN_MARKER) > 1 or any(lines[end_idx + 1 :]):
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "Invalid OpenPGP ASCII armor: multiple blocks or trailing data after END marker.",
+        )
+
+
 def _extract_armor_lines(armored_text: str) -> list[str]:
-    lines = [line.strip() for line in armored_text.splitlines()]
+    lines = [line.rstrip(" \t") for line in armored_text.splitlines()]
     try:
-        start = lines.index(_BEGIN_MARKER) + 1
-        end = lines.index(_END_MARKER, start)
+        begin_idx = lines.index(_BEGIN_MARKER)
+        end_idx = lines.index(_END_MARKER, begin_idx + 1)
     except ValueError as exc:
         raise MyAptError(
             ExitCode.NETWORK_INTEGRITY_ERROR,
             "Invalid OpenPGP ASCII armor: missing BEGIN/END PGP PUBLIC KEY BLOCK markers.",
         ) from exc
-    if lines.count(_BEGIN_MARKER) > 1 or any(lines[end + 1 :]):
-        raise MyAptError(
-            ExitCode.NETWORK_INTEGRITY_ERROR,
-            "Invalid OpenPGP ASCII armor: multiple blocks or trailing data after END marker.",
-        )
-    return lines[start:end]
+    _validate_armor_boundaries(lines, begin_idx, end_idx)
+    return lines[begin_idx + 1 : end_idx]
 
 
-def extract_canonical_armor(armored_text: str) -> str:
-    """Return canonical single ASCII-armored PGP public key block without extraneous lines."""
-    inner = _extract_armor_lines(armored_text)
-    return "\n".join([_BEGIN_MARKER, *inner, _END_MARKER]) + "\n"
+def _validate_armor_headers(header_lines: list[str]) -> None:
+    for line in header_lines:
+        if not _ARMOR_HEADER_RE.fullmatch(line):
+            raise MyAptError(
+                ExitCode.NETWORK_INTEGRITY_ERROR,
+                f"Invalid OpenPGP ASCII armor header line: {line!r}",
+            )
 
 
 def _find_body_start(inner_lines: list[str]) -> int:
-    for idx, line in enumerate(inner_lines):
-        if line == "":
-            return idx + 1
-    return 0
+    try:
+        blank_idx = inner_lines.index("")
+    except ValueError as exc:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "Invalid OpenPGP ASCII armor: missing blank line separator after BEGIN marker.",
+        ) from exc
+    _validate_armor_headers(inner_lines[:blank_idx])
+    return blank_idx + 1
 
 
 def _split_armor_body_and_crc(inner_lines: list[str]) -> tuple[str, str]:
     body_start = _find_body_start(inner_lines)
-    body_lines = [line for line in inner_lines[body_start:] if line]
+    body_lines = inner_lines[body_start:]
+    if "" in body_lines:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "Invalid OpenPGP ASCII armor: unexpected blank line inside Base64 payload.",
+        )
     if len(body_lines) < 2 or not body_lines[-1].startswith("="):
         raise MyAptError(
             ExitCode.NETWORK_INTEGRITY_ERROR,
             "Invalid OpenPGP ASCII armor: missing Base64 payload or '=XXXX' CRC-24 line.",
         )
     return "".join(body_lines[:-1]), body_lines[-1][1:]
+
+
+def extract_canonical_armor(armored_text: str) -> str:
+    """Return canonical single ASCII-armored PGP public key block without extraneous lines."""
+    inner = _extract_armor_lines(armored_text)
+    _split_armor_body_and_crc(inner)
+    return "\n".join([_BEGIN_MARKER, *inner, _END_MARKER]) + "\n"
 
 
 def _decode_b64_strict(encoded: str, label: str) -> bytes:

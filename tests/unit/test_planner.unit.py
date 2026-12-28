@@ -250,3 +250,138 @@ def test_req013_simulate_plan_enriches_download_bytes_and_handles_oserror() -> N
     with pytest.raises(MyAptError) as exc_os:
         simulate_plan(PlanRequest("upgrade"), cfg, runner=oserr_runner)
     assert exc_os.value.exit_code == ExitCode.GENERIC_ERROR
+
+
+def test_req013_remv_and_purg_preserve_trailing_symbols() -> None:
+    """REQ-013 / REQ-017: Remv/Purg parser preserves trailing +, -, and . in Debian package names."""
+    stdout = (
+        "Remv g++ [4:13.2.0-7ubuntu1]\n"
+        "Purg memtest86+ [7.00-1]\n"
+        "Remv pkg-dot. [1.0]\n"
+        "Remv pkg-dash- [2.0]\n"
+        "Remv g++-13\n"
+    )
+    res = parse_simulation_output(
+        PlanRequest("remove", ("g++",)),
+        stdout,
+        "",
+        frozenset({"g++", "memtest86+"}),
+    )
+    assert res.to_remove == ("g++", "memtest86+", "pkg-dot.", "pkg-dash-", "g++-13")
+    assert res.guarded_removals == ("g++", "memtest86+")
+
+
+def test_req013_req017_plan_security_only_isolates_removals_and_bytes() -> None:
+    """REQ-013 / REQ-017: plan upgrade --security-only isolates removals and download_bytes."""
+    cfg = MyAptConfig()
+    seen: list[tuple[str, ...]] = []
+
+    def sec_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        seen.append(spec.args)
+        if "--print-uris" in spec.args:
+            return subprocess.CompletedProcess(
+                list(spec.args),
+                0,
+                (
+                    "'https://security.ubuntu.com/libssl3.deb' libssl3.deb 120000 SHA256:aaa\n"
+                    "'https://security.ubuntu.com/openssl.deb' openssl.deb 45000 SHA256:bbb\n"
+                ),
+                "",
+            )
+        if "--only-upgrade" in spec.args:
+            return subprocess.CompletedProcess(
+                list(spec.args),
+                0,
+                (
+                    "Inst libssl3 [3.0.13-1] (3.0.13-4 Ubuntu:24.04/noble-security [amd64])\n"
+                    "Inst openssl [3.0.13-1] (3.0.13-4 Ubuntu:24.04/noble-security [amd64])\n"
+                    "After this operation, 256 kB of additional disk space will be used.\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(list(spec.args), 0, SAMPLE_SIM_STDOUT, "")
+
+    res = simulate_plan(
+        PlanRequest("upgrade", security_only=True),
+        cfg,
+        runner=sec_runner,
+    )
+    assert res.operation == "upgrade"
+    assert res.to_install == ()
+    assert res.to_upgrade == ("libssl3", "openssl")
+    assert res.to_remove == ()
+    assert res.guarded_removals == ()
+    assert res.download_bytes == 165_000
+    assert res.disk_delta_bytes == 256_000
+    assert res.kept_back == ("linux-generic", "linux-headers-generic")
+    assert len(seen) == 3
+    assert seen[0][-2:] == ("-s", "upgrade")
+    assert seen[1][-5:] == ("-s", "install", "--only-upgrade", "--", "openssl")
+    assert "--print-uris" in seen[2]
+    assert seen[2][-4:] == ("install", "--only-upgrade", "--", "openssl")
+
+
+def test_req013_simulate_plan_security_only_empty_keeps_kept_back() -> None:
+    """REQ-013: Empty security upgrade preserves kept_back with 0 bytes and 0 removals."""
+    cfg = MyAptConfig()
+    empty_calls: list[tuple[str, ...]] = []
+    non_sec_stdout = (
+        "The following packages have been kept back:\n"
+        "  linux-generic\n"
+        "Inst curl [8.5.0-1] (8.5.0-2 Ubuntu:24.04/noble-updates [amd64])\n"
+        "Remv old-tool [1.0]\n"
+        "Purg openssh-server [1:9.6p1]\n"
+        "Need to get 2,500 kB of archives.\n"
+    )
+
+    def no_sec_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        empty_calls.append(spec.args)
+        return subprocess.CompletedProcess(list(spec.args), 0, non_sec_stdout, "")
+
+    empty_res = simulate_plan(
+        PlanRequest("upgrade", security_only=True),
+        cfg,
+        runner=no_sec_runner,
+    )
+    assert len(empty_calls) == 1
+    assert empty_res.operation == "upgrade"
+    assert empty_res.to_install == ()
+    assert empty_res.to_upgrade == ()
+    assert empty_res.to_remove == ()
+    assert empty_res.guarded_removals == ()
+    assert empty_res.download_bytes == 0
+    assert empty_res.disk_delta_bytes == 0
+    assert empty_res.kept_back == ("linux-generic",)
+
+
+def test_req013_simulate_plan_security_only_and_probe_error_paths() -> None:
+    """REQ-013: Second-simulation errors propagate and print-uris probe failures degrade cleanly."""
+    cfg = MyAptConfig()
+
+    def fail_second_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        if "--only-upgrade" in spec.args:
+            return subprocess.CompletedProcess(
+                list(spec.args), 100, "", "E: Broken security dependency\n"
+            )
+        return subprocess.CompletedProcess(list(spec.args), 0, SAMPLE_SIM_STDOUT, "")
+
+    with pytest.raises(MyAptError) as exc_second:
+        simulate_plan(
+            PlanRequest("upgrade", security_only=True),
+            cfg,
+            runner=fail_second_runner,
+        )
+    assert exc_second.value.exit_code == ExitCode.GENERIC_ERROR
+    assert exc_second.value.data["conflicts"] == ["E: Broken security dependency"]
+
+    def probe_fail_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        if "--print-uris" in spec.args:
+            return subprocess.CompletedProcess(list(spec.args), 100, "", "err")
+        return subprocess.CompletedProcess(
+            list(spec.args), 0, "Inst hello (2.10 Ubuntu:24.04/noble [amd64])\n", ""
+        )
+
+    unchanged = simulate_plan(
+        PlanRequest("install", ("hello",)), cfg, runner=probe_fail_runner
+    )
+    assert unchanged.download_bytes == 0
