@@ -89,6 +89,11 @@ def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
     assert "ubuntu-24.04" in wf
     assert "qa-trivy-audit:" in wf
 
+    auditar = Path("scripts/auditar-infra.sh").read_text(encoding="utf-8")
+    assert "--tmpfs '/tmp:size=64M," not in auditar
+    assert "--tmpfs '/tmp:size=512M," in auditar
+    assert "--memory=2g" in auditar
+
 
 def test_infra_version_single_source_parity() -> None:
     """Version must match across __init__, pyproject, changelog, manpage, and CALM model."""

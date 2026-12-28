@@ -4,6 +4,9 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 
 ## [Unreleased]
 
+### Fixed
+- Increased ephemeral Trivy container limits in `scripts/auditar-infra.sh` (`--tmpfs '/tmp:size=512M,...'` and `--memory=2g`, up from `64M`/`1g`) so cold GitHub Actions runners can download and unpack `trivy-db:2` (~150 MiB tarball) without hitting `ENOSPC` or OOM (`exit 137`), with a regression guard in `tests/unit/test_infra_contracts.unit.py`.
+
 ### Changed
 - Removed `.deb` build job (`qa-deb-packaging`) from `.github/workflows/qa-11x-pr.yml` and added a negative contract check in `tests/unit/test_infra_contracts.unit.py` so GitHub Actions executes QA/security gates only while `.deb` packages are built exclusively on Launchpad.net (`ppa:sinfallas/stuff`).
 
