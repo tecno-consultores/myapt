@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from myapt._hold import HoldEnv, execute_hold_action
 from myapt.apt_runner import (
     AptExecCall,
     RunnerEnv,
@@ -29,6 +30,7 @@ from myapt.models import (
     AutoremoveRequest,
     DownloadReport,
     FixRequest,
+    HoldRequest,
     InstallRequest,
     MyAptConfig,
     PlanResult,
@@ -648,3 +650,32 @@ def op_fix(
         "services_to_restart": detect_services_to_restart(active.runner_env),
         "log_path": apt_out.log_path,
     }
+
+
+def _to_hold_env(env: OpsEnv | None) -> HoldEnv:
+    active = OpsEnv() if env is None else env
+    return HoldEnv(
+        runner_env=active.runner_env,
+        extra_apt_args=active.extra_apt_args,
+        extra_dpkg_args=active.extra_dpkg_args,
+    )
+
+
+def op_hold(
+    request: HoldRequest,
+    config: MyAptConfig,
+    *,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Mark installed Debian packages as held back (`REQ-024`, `REQ-026`)."""
+    return execute_hold_action("hold", request, config, _to_hold_env(env))
+
+
+def op_unhold(
+    request: HoldRequest,
+    config: MyAptConfig,
+    *,
+    env: OpsEnv | None = None,
+) -> dict[str, Any]:
+    """Remove hold mark from installed Debian packages (`REQ-024`, `REQ-026`)."""
+    return execute_hold_action("unhold", request, config, _to_hold_env(env))

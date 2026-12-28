@@ -35,6 +35,8 @@ _TRUNCATABLE_KEYS: tuple[str, ...] = (
     "conflicts",
     "missing",
     "protected_packages",
+    "changed",
+    "already_in_state",
 )
 
 

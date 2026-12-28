@@ -37,6 +37,7 @@ from myapt.models import (
     DownloadConfig,
     DownloadItem,
     FixRequest,
+    HoldRequest,
     InstallRequest,
     LoggingConfig,
     MyAptConfig,
@@ -49,7 +50,9 @@ from myapt.ops import (
     OpsEnv,
     op_autoremove,
     op_fix,
+    op_hold,
     op_install,
+    op_unhold,
     op_update,
     op_upgrade,
 )
@@ -1761,3 +1764,169 @@ def test_e2e_real_apt_security_only_upgrade_filters_suites(tmp_path: Path) -> No
         reg_txt = (data_dir / "pkg-regular.txt").read_text(encoding="utf-8")
         assert sec_txt == "pkg-sec=2.0.0\n"
         assert reg_txt == "pkg-regular=1.0.0\n"
+
+
+@pytest.mark.integration
+def test_req023_req024_req026_req027_e2e_real_hold_unhold_lifecycle(
+    tmp_path: Path,
+) -> None:
+    """REQ-023 / REQ-024 / REQ-026 / REQ-027: Real unmocked apt-mark hold/unhold, list --held & upgrade gate."""
+    from myapt.views import SystemProbe, view_context, view_list
+
+    repo_dir = tmp_path / "repo"
+    build_dir = tmp_path / "build"
+    gpg_home = tmp_path / "gnupg"
+    deb_v1 = _build_deb_with_payload(build_dir, name="pkg-holdable", version="1.0.0")
+    rel_v1 = _write_apt_repo_dist(repo_dir, [deb_v1], suite="stable")
+    armored_pub, real_fpr = _generate_real_gpg_key_and_sign(gpg_home, rel_v1)
+    (repo_dir / "repo.asc").write_text(armored_pub, encoding="utf-8")
+
+    with _serve_dir(repo_dir) as (repo_url, _srv):
+        ops_env, rootfs, sources_dir, keyrings_dir, cfg = _create_strict_signed_apt_env(
+            tmp_path / "sys", allow_insecure=False
+        )
+        repo_env = RepoEnv(
+            sources_dir=sources_dir,
+            keyrings_dir=keyrings_dir,
+            policy=NetPolicy(require_https=False, allow_loopback=True),
+            sleep_fn=lambda _s: None,
+        )
+        add_repo(
+            RepoAddRequest(
+                name="e2e-hold",
+                uri=repo_url,
+                suite="stable",
+                components=("main",),
+                key_url=f"{repo_url}/repo.asc",
+                key_fingerprint=real_fpr,
+            ),
+            env=repo_env,
+        )
+        assert op_update(cfg, env=ops_env)["updated"] is True
+        inst = op_install(InstallRequest(("pkg-holdable",)), cfg, env=ops_env)
+        assert inst["installed"] == 1
+
+        deb_v2 = _build_deb_with_payload(
+            build_dir, name="pkg-holdable", version="2.0.0"
+        )
+        rel_v2 = _write_apt_repo_dist(repo_dir, [deb_v1, deb_v2], suite="stable")
+        _sign_release_with_existing_key(gpg_home, rel_v2)
+        for cached_file in (tmp_path / "sys" / "apt-state" / "lists").glob(
+            "*InRelease*"
+        ):
+            cached_file.unlink()
+        assert op_update(cfg, env=ops_env)["upgradable"] == 1
+
+        held = op_hold(HoldRequest(("pkg-holdable",)), cfg, env=ops_env)
+        assert held["changed"] == ["pkg-holdable"]
+        assert held["held_count"] == 1
+
+        probe = SystemProbe(
+            sources_list_path=tmp_path / "sys" / "apt-etc" / "sources.list",
+            sources_dir=sources_dir,
+            keyrings_dir=keyrings_dir,
+            lock_paths=(),
+            extra_dpkg_args=ops_env.extra_dpkg_args,
+        )
+        listed = view_list("held", probe=probe)
+        assert listed["count"] == 1
+        assert listed["items"][0]["name"] == "pkg-holdable"
+        assert listed["items"][0]["version"] == "1.0.0"
+        assert view_context(cfg, probe)["held_count"] == 1
+
+        def _sim_runner(spec: Any) -> subprocess.CompletedProcess[str]:
+            patched = type(spec)(
+                args=(spec.args[0], *ops_env.extra_apt_args, *spec.args[1:]),
+                timeout_sec=spec.timeout_sec,
+                env=spec.env,
+            )
+            return ops_env.runner_env.runner(patched)
+
+        held_plan = simulate_plan(PlanRequest("upgrade"), cfg, runner=_sim_runner)
+        assert "pkg-holdable" not in held_plan.to_upgrade
+        assert "pkg-holdable" in held_plan.kept_back
+
+        with pytest.raises(MyAptError) as exc_miss:
+            op_hold(HoldRequest(("not-installed-e2e",)), cfg, env=ops_env)
+        assert exc_miss.value.exit_code == ExitCode.USAGE_ERROR
+        assert view_list("held", probe=probe)["count"] == 1
+
+        unheld = op_unhold(HoldRequest(("pkg-holdable",)), cfg, env=ops_env)
+        assert unheld["changed"] == ["pkg-holdable"]
+        assert unheld["held_count"] == 0
+        assert view_list("held", probe=probe)["count"] == 0
+
+        upg = op_upgrade(UpgradeRequest(), cfg, env=ops_env)
+        assert upg["upgraded"] == 1
+        data_txt = (
+            rootfs / "usr" / "share" / "myapt-e2e" / "pkg-holdable.txt"
+        ).read_text(encoding="utf-8")
+        assert data_txt == "pkg-holdable=2.0.0\n"
+
+
+@pytest.mark.integration
+def test_req028_e2e_trixie_and_resolute_ppa_matrix(tmp_path: Path) -> None:
+    """REQ-028: Offline E2E PPA Release probe + OpenPGP v4 + real dpkg zstd on trixie & resolute."""
+    repo_dir = tmp_path / "ppa-srv"
+    build_dir = tmp_path / "build"
+    gpg_home = tmp_path / "gnupg"
+    deb_pkg = _build_deb_with_payload(build_dir, name="pkg-matrix", version="1.0.0")
+    ppa_root = repo_dir / "sinfallas" / "stuff" / "ubuntu"
+    rel_noble = _write_apt_repo_dist(ppa_root, [deb_pkg], suite="noble")
+    rel_resolute = _write_apt_repo_dist(ppa_root, [deb_pkg], suite="resolute")
+    armored_pub, real_fpr = _generate_real_gpg_key_and_sign(gpg_home, rel_noble)
+    _sign_release_with_existing_key(gpg_home, rel_resolute)
+    (repo_dir / "pks").mkdir(parents=True, exist_ok=True)
+    lp_dir = repo_dir / "1.0" / "~sinfallas" / "+archive" / "ubuntu"
+    lp_dir.mkdir(parents=True, exist_ok=True)
+    (lp_dir / "stuff").write_text(
+        json.dumps({"signing_key_fingerprint": real_fpr}), encoding="utf-8"
+    )
+    (repo_dir / "pks" / "lookup").write_text(armored_pub, encoding="utf-8")
+
+    trixie_os = tmp_path / "os-trixie"
+    trixie_os.write_text(
+        'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', encoding="utf-8"
+    )
+    resolute_os = tmp_path / "os-resolute"
+    resolute_os.write_text(
+        'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\nUBUNTU_CODENAME=resolute\n',
+        encoding="utf-8",
+    )
+
+    with _serve_dir(repo_dir) as (base_url, _srv):
+        trixie_env = RepoEnv(
+            os_release_path=trixie_os,
+            sources_list_path=tmp_path / "trixie.list",
+            sources_dir=tmp_path / "trixie-sources.d",
+            keyrings_dir=tmp_path / "trixie-keyrings",
+            policy=NetPolicy(require_https=False, allow_loopback=True),
+            launchpad_api_base=base_url,
+            ppa_archive_base=base_url,
+            keyserver_base=base_url,
+            sleep_fn=lambda _s: None,
+        )
+        trixie_res = add_ppa(
+            PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=trixie_env
+        )
+        assert trixie_res["suite"] == "noble"
+        assert trixie_res["suite_source"] == "non_ubuntu_probe"
+        assert trixie_res["fingerprint"] == real_fpr
+
+        resolute_env = RepoEnv(
+            os_release_path=resolute_os,
+            sources_list_path=tmp_path / "resolute.list",
+            sources_dir=tmp_path / "resolute-sources.d",
+            keyrings_dir=tmp_path / "resolute-keyrings",
+            policy=NetPolicy(require_https=False, allow_loopback=True),
+            launchpad_api_base=base_url,
+            ppa_archive_base=base_url,
+            keyserver_base=base_url,
+            sleep_fn=lambda _s: None,
+        )
+        resolute_res = add_ppa(
+            PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=resolute_env
+        )
+        assert resolute_res["suite"] == "resolute"
+        assert resolute_res["suite_source"] == "ubuntu_autodetect"
+        assert resolute_res["fingerprint"] == real_fpr

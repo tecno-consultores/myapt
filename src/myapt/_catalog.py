@@ -40,7 +40,14 @@ SUBCOMMANDS: tuple[dict[str, Any], ...] = (
     {
         "name": "list",
         "mutating": False,
-        "flags": ["--upgradable", "--installed", "--manual", "--security", "--limit"],
+        "flags": [
+            "--upgradable",
+            "--installed",
+            "--manual",
+            "--security",
+            "--held",
+            "--limit",
+        ],
     },
     {"name": "ppa list", "mutating": False, "flags": []},
     {"name": "ppa add", "mutating": True, "flags": ["--suite", "--no-update"]},
@@ -107,6 +114,8 @@ SUBCOMMANDS: tuple[dict[str, Any], ...] = (
         "mutating": True,
         "flags": ["--allow-removals", "--allow-protected", "--allow-managed-host"],
     },
+    {"name": "hold", "mutating": True, "flags": ["--allow-managed-host"]},
+    {"name": "unhold", "mutating": True, "flags": ["--allow-managed-host"]},
     {"name": "init", "mutating": True, "flags": ["--force"]},
     {
         "name": "agent-init",

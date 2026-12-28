@@ -111,6 +111,7 @@ def _add_list_subcommand(subparsers: Any, parent: argparse.ArgumentParser) -> No
     group.add_argument("--installed", action="store_true")
     group.add_argument("--manual", action="store_true")
     group.add_argument("--security", action="store_true")
+    group.add_argument("--held", action="store_true")
     p_list.add_argument("--limit", type=int, default=50)
 
 
@@ -281,6 +282,22 @@ def _add_maintenance_subcommands(
     p_agent.add_argument("--write", dest="write_path", default=None)
 
 
+def _add_hold_subcommands(
+    subparsers: Any,
+    parent: argparse.ArgumentParser,
+) -> None:
+    p_hold = subparsers.add_parser(
+        "hold", parents=[parent], help="Mark installed packages as held back."
+    )
+    p_hold.add_argument("packages", nargs="+")
+    p_hold.add_argument("--allow-managed-host", action="store_true")
+    p_unhold = subparsers.add_parser(
+        "unhold", parents=[parent], help="Remove hold mark from installed packages."
+    )
+    p_unhold.add_argument("packages", nargs="+")
+    p_unhold.add_argument("--allow-managed-host", action="store_true")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build complete `myapt` CLI parser with Common and AI/Automation groups."""
     parent = _build_global_parent()
@@ -294,6 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_repo_subcommands(subparsers, parent)
     _add_pkg_lifecycle_subcommands(subparsers, parent)
     _add_maintenance_subcommands(subparsers, parent)
+    _add_hold_subcommands(subparsers, parent)
     return parser
 
 
@@ -340,12 +358,9 @@ def canonical_command(ns: argparse.Namespace) -> str:
 
 def resolve_list_mode(ns: argparse.Namespace) -> str:
     """Resolve `myapt list` filter mode from mutually exclusive flags."""
-    if getattr(ns, "upgradable", False):
-        return "upgradable"
-    if getattr(ns, "manual", False):
-        return "manual"
-    if getattr(ns, "security", False):
-        return "security"
+    for mode in ("upgradable", "manual", "security", "held"):
+        if getattr(ns, mode, False):
+            return mode
     return "installed"
 
 

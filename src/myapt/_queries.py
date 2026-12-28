@@ -329,6 +329,99 @@ def _list_upgradable(
     return [{"name": pkg} for pkg in plan.to_upgrade]
 
 
+_DPKG_STATE_FMT = (
+    "${Package}\t${Architecture}\t${db:Status-Want}\t${db:Status-Status}\t${Version}\n"
+)
+
+
+def _dpkg_admindir_args(extra_dpkg_args: Sequence[str]) -> list[str]:
+    return [arg for arg in extra_dpkg_args if arg.startswith("--admindir")]
+
+
+def _parse_dpkg_state_rows(stdout: str) -> list[tuple[str, str, str, str]]:
+    rows: list[tuple[str, str, str, str]] = []
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 5 or parts[3].strip() != "installed":
+            continue
+        pkg = parts[0].strip()
+        if pkg:
+            rows.append((pkg, parts[1].strip(), parts[2].strip(), parts[4].strip()))
+    return rows
+
+
+def _query_dpkg_state_rows(
+    runner: ProbeRunner,
+    *,
+    strict: bool,
+    extra_dpkg_args: Sequence[str] = (),
+) -> list[tuple[str, str, str, str]]:
+    cmd = [
+        "dpkg-query",
+        *_dpkg_admindir_args(extra_dpkg_args),
+        "-W",
+        f"-f={_DPKG_STATE_FMT}",
+    ]
+    proc = run_probe_cmd(runner, cmd, 15)
+    if proc is None or proc.returncode != 0:
+        if strict:
+            raise MyAptError(
+                ExitCode.GENERIC_ERROR,
+                "dpkg-query failed while reading package selection states.",
+            )
+        return []
+    return _parse_dpkg_state_rows(proc.stdout)
+
+
+def installed_package_states(
+    runner: ProbeRunner,
+    *,
+    extra_dpkg_args: Sequence[str] = (),
+) -> dict[str, str]:
+    """Return installed package selection want states (`install`/`hold`) by name and `name:arch`."""
+    states: dict[str, str] = {}
+    for pkg, arch, want, _ver in _query_dpkg_state_rows(
+        runner, strict=True, extra_dpkg_args=extra_dpkg_args
+    ):
+        if arch:
+            states[f"{pkg}:{arch}"] = want
+        prev = states.get(pkg)
+        if prev != "hold":
+            states[pkg] = want
+    return states
+
+
+def held_packages(
+    runner: ProbeRunner,
+    *,
+    strict: bool = False,
+    extra_dpkg_args: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    """Return sorted installed packages currently marked `hold` in dpkg."""
+    rows = _query_dpkg_state_rows(
+        runner, strict=strict, extra_dpkg_args=extra_dpkg_args
+    )
+    items = [
+        {"name": pkg, "version": ver, "arch": arch}
+        for pkg, arch, want, ver in rows
+        if want == "hold"
+    ]
+    items.sort(key=lambda item: (item["name"], item["arch"]))
+    return items
+
+
+def run_held_list(
+    runner: ProbeRunner,
+    *,
+    limit: int = 50,
+    extra_dpkg_args: Sequence[str] = (),
+) -> dict[str, Any]:
+    """List held packages read-only with deterministic pagination (`REQ-023`)."""
+    safe_limit = validate_query_limit(limit)
+    items = held_packages(runner, strict=True, extra_dpkg_args=extra_dpkg_args)
+    return paginate_items(items, safe_limit, extra={"filter": "held"})
+
+
 def _list_installed(runner: ProbeRunner) -> list[dict[str, Any]]:
     return [
         {"name": name, "version": ver}
@@ -343,7 +436,7 @@ def run_list(
     limit: int = 50,
     config: MyAptConfig | None = None,
 ) -> dict[str, Any]:
-    """List packages filtered by installed, manual, upgradable, or security."""
+    """List packages filtered by installed, manual, upgradable, security, or held."""
     safe_limit = validate_query_limit(limit)
     dispatch: dict[str, Callable[[], list[dict[str, Any]]]] = {
         "manual": lambda: _list_manual(runner),
@@ -352,6 +445,7 @@ def run_list(
         ),
         "security": lambda: _list_upgradable(runner, security_only=True, config=config),
         "installed": lambda: _list_installed(runner),
+        "held": lambda: held_packages(runner, strict=True),
     }
     handler = dispatch.get(mode)
     if handler is None:

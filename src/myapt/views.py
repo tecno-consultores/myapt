@@ -14,7 +14,14 @@ from typing import Any
 
 from myapt import __version__
 from myapt._catalog import EXIT_CODE_DESCRIPTIONS, GLOBAL_FLAGS, SUBCOMMANDS
-from myapt._queries import run_list, run_policy, run_probe_cmd, run_search
+from myapt._queries import (
+    held_packages,
+    run_held_list,
+    run_list,
+    run_policy,
+    run_probe_cmd,
+    run_search,
+)
 from myapt._sources import collect_apt_sources, repo_to_ppa
 from myapt._sysinfo import probe_dpkg_zstd, read_os_release
 from myapt.apt_runner import (
@@ -58,6 +65,7 @@ class SystemProbe:
     )
     which: Callable[[str], str | None] = shutil.which
     disk_free_bytes: Callable[[Path], int] = _default_disk_free
+    extra_dpkg_args: tuple[str, ...] = ()
 
 
 def view_capabilities(
@@ -162,6 +170,7 @@ def view_context(
         "repos_count": _enabled_repos_count(repos),
         "upgradable_count": upgradable,
         "security_upgradable_count": sec_upgradable,
+        "held_count": len(held_packages(p.runner, extra_dpkg_args=p.extra_dpkg_args)),
         "reboot_required": p.reboot_required_path.exists(),
         "hostgrid_enrolled": enrolled,
         "hostgrid_governance_enforced": enforced,
@@ -323,8 +332,10 @@ def view_list(
     probe: SystemProbe | None = None,
     config: MyAptConfig | None = None,
 ) -> dict[str, Any]:
-    """List packages filtered by installed, manual, upgradable, or security."""
+    """List packages filtered by installed, manual, upgradable, security, or held."""
     p = SystemProbe() if probe is None else probe
+    if mode == "held":
+        return run_held_list(p.runner, limit=limit, extra_dpkg_args=p.extra_dpkg_args)
     return run_list(mode, p.runner, limit=limit, config=config)
 
 

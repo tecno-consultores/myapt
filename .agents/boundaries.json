@@ -283,6 +283,15 @@
           "forbidden": [
             "src/myapt/cli.py",
             "src/myapt/ops.py",
+            "src/myapt/views.py",
+            "src/myapt/_hold.py"
+          ]
+        },
+        {
+          "source": "src/myapt/_hold.py",
+          "forbidden": [
+            "src/myapt/cli.py",
+            "src/myapt/ops.py",
             "src/myapt/views.py"
           ]
         }

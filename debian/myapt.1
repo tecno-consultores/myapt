@@ -1,4 +1,4 @@
-.TH MYAPT 1 "December 2026" "myapt 0.1.1" "User Commands"
+.TH MYAPT 1 "December 2026" "myapt 0.2.0" "User Commands"
 .SH NAME
 myapt \- token-efficient parallel APT CLI for AI agents and Ops-11X
 .SH SYNOPSIS
@@ -57,8 +57,8 @@ Search APT packages with compact bounded output.
 .B policy \fIPKG\fR... [\-\-limit \fIN\fR]
 Show installed vs candidate versions, pinning priorities, and origins.
 .TP
-.B list [\-\-upgradable|\-\-installed|\-\-manual|\-\-security] [\-\-limit \fIN\fR]
-List packages filtered by state.
+.B list [\-\-upgradable|\-\-installed|\-\-manual|\-\-security|\-\-held] [\-\-limit \fIN\fR]
+List packages filtered by state (including packages currently held back).
 .TP
 .B update
 Refresh APT package indices non-interactively.
@@ -80,6 +80,12 @@ Clean APT package archive cache and report freed bytes.
 .TP
 .B fix [\-\-allow\-removals] [\-\-allow\-protected] [\-\-allow\-managed\-host]
 Simulate, verify guardrails, and repair interrupted dpkg/APT state.
+.TP
+.B hold \fIPKG\fR... [\-\-allow\-managed\-host]
+Mark installed packages as held back via \fBapt\-mark hold\fR (blocked under HostGrid Day\-2 governance unless \fB\-\-allow\-managed\-host\fR).
+.TP
+.B unhold \fIPKG\fR... [\-\-allow\-managed\-host]
+Remove hold mark from installed packages via \fBapt\-mark unhold\fR (blocked under HostGrid Day\-2 governance unless \fB\-\-allow\-managed\-host\fR).
 .TP
 .B ppa \fIlist|add|remove\fR [\fIOWNER/PPA\fR] [\-\-suite \fISUITE\fR] [\-\-no\-update] [\-\-keep\-key]
 Manage Launchpad PPAs natively in DEB822 format with OpenPGP v4 pinning.

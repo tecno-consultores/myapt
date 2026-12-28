@@ -34,6 +34,7 @@ from myapt.models import (
     CommandEnvelope,
     FixRequest,
     GlobalOptions,
+    HoldRequest,
     InstallRequest,
     MyAptConfig,
     PpaAddRequest,
@@ -47,8 +48,10 @@ from myapt.ops import (
     op_autoremove,
     op_clean,
     op_fix,
+    op_hold,
     op_install,
     op_remove,
+    op_unhold,
     op_update,
     op_upgrade,
 )
@@ -352,6 +355,16 @@ def _dispatch_lifecycle(
             ),
             env=ops_env,
         ),
+        "hold": lambda: op_hold(
+            HoldRequest(packages=tuple(ns.packages), dry_run=options.dry_run),
+            config,
+            env=ops_env,
+        ),
+        "unhold": lambda: op_unhold(
+            HoldRequest(packages=tuple(ns.packages), dry_run=options.dry_run),
+            config,
+            env=ops_env,
+        ),
     }
     handler = handlers.get(cmd)
     return CommandEnvelope(cmd, True, ExitCode.OK, handler()) if handler else None
@@ -415,7 +428,7 @@ def _dispatch_mutating(
     env: Mapping[str, str],
 ) -> CommandEnvelope:
     cmd = canonical_command(ns)
-    if cmd in {"install", "remove"}:
+    if cmd in {"install", "remove", "hold", "unhold"}:
         validate_package_specs(getattr(ns, "packages", ()))
     init_target = str(_resolve_init_target(options, env)) if cmd == "init" else None
     ctx = SafetyContext(

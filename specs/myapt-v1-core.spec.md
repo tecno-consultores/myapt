@@ -99,9 +99,9 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-001 | MUST | PASS | `src/myapt/cli.py:L543` | `tests/unit/test_cli.unit.py` | Pure stdlib Python 3.11+, zero external deps, English CLI, help `<= 2s` + subprocess E2E |
+| REQ-001 | MUST | PASS | `src/myapt/cli.py:L556` | `tests/unit/test_cli.unit.py` | Pure stdlib Python 3.11+, zero external deps, English CLI, help `<= 2s` + subprocess E2E |
 | REQ-002 | MUST | PASS | `src/myapt/config.py:L382` | `tests/unit/test_config.unit.py` | Config TOML, `O_NOFOLLOW`/`O_NONBLOCK`, root ownership & perm checks, exit `2` |
-| REQ-003 | MUST | PASS | `src/myapt/reporting.py:L335` | `tests/unit/test_errors_reporting.unit.py` | Ultra-compact human default, `--json`/`MYAPT_JSON=1`, `--quiet-ok <= 512B`, bounded `--pretty` + `--max-bytes`, exit codes |
+| REQ-003 | MUST | PASS | `src/myapt/reporting.py:L337` | `tests/unit/test_errors_reporting.unit.py` | Ultra-compact human default, `--json`/`MYAPT_JSON=1`, `--quiet-ok <= 512B`, bounded `--pretty` + `--max-bytes`, exit codes |
 | REQ-004 | MUST | PASS | `src/myapt/apt_runner.py:L131` | `tests/unit/test_apt_runner.unit.py` | Non-interactive LXC-safe env, `stdin=DEVNULL`, process-group timeout cleanup, `shell=False` |
 | REQ-005 | MUST | PASS | `src/myapt/safety.py:L84` | `tests/unit/test_safety_locks.unit.py` | Strict Debian package specifier regex (anti flag-injection) |
 | REQ-006 | MUST | PASS | `src/myapt/downloader.py:L418` | `tests/unit/test_downloader.unit.py` | Parallel stdlib downloader (`--print-uris`, live per-host caps, `Retry-After`, idle vs total deadline, `apt-native` fallback) |
@@ -113,9 +113,9 @@
 | REQ-012 | MUST | PASS | `src/myapt/repos.py:L421` | `tests/integration/test_real_world_e2e.int.py` | Custom signed DEB822 `repo add/remove` (`myapt-` scoped, `0755` keyrings dir, lossless binary rollback, real GPG E2E) |
 | REQ-013 | MUST | PASS | `src/myapt/planner.py:L424` | `tests/unit/test_planner.unit.py` | Read-only `plan` simulation + `--security-only` isolated re-sim & `--print-uris` byte enrichment (`0` writes, bounded JSON) |
 | REQ-014 | MUST | PASS | `src/myapt/ops.py:L310` | `tests/integration/test_real_world_e2e.int.py` | Lifecycle ops (`update`, `install --update --clean`, `upgrade`, `remove`, `autoremove`, `clean`, `fix` with non-interactive `dpkg` replay) |
-| REQ-015 | MUST | PASS | `src/myapt/views.py:L143` | `tests/unit/test_views.unit.py` | Read-only views (`context <= 4KB`, `capabilities`, `doctor`, `search` Multi-Arch, `policy --limit`, `list` REQ-004 flags) |
-| REQ-016 | MUST | PASS | `src/myapt/safety.py:L192` | `tests/unit/test_safety_locks.unit.py` | `MYAPT_READ_ONLY=1` & `[safety].read_only` (`exit 6`, incl. `init --force`) & non-root fail-fast (`exit 6`) |
-| REQ-017 | MUST | PASS | `src/myapt/safety.py:L269` | `tests/unit/test_safety_locks.unit.py` | Unexpected removals (`install`/`upgrade`/`fix`), protected packages (`g++`/`memtest86+`/Multi-Arch safe) & non-TTY `--yes` guards |
+| REQ-015 | MUST | PASS | `src/myapt/views.py:L151` | `tests/unit/test_views.unit.py` | Read-only views (`context <= 4KB`, `capabilities`, `doctor`, `search` Multi-Arch, `policy --limit`, `list` REQ-004 flags) |
+| REQ-016 | MUST | PASS | `src/myapt/safety.py:L196` | `tests/unit/test_safety_locks.unit.py` | `MYAPT_READ_ONLY=1` & `[safety].read_only` (`exit 6`, incl. `init --force`) & non-root fail-fast (`exit 6`) |
+| REQ-017 | MUST | PASS | `src/myapt/safety.py:L273` | `tests/unit/test_safety_locks.unit.py` | Unexpected removals (`install`/`upgrade`/`fix`), protected packages (`g++`/`memtest86+`/Multi-Arch safe) & non-TTY `--yes` guards |
 | REQ-018 | MUST | PASS | `src/myapt/safety.py:L101` | `tests/unit/test_safety_locks.unit.py` | HostGrid enrollment detection via `os.stat()` (real `chmod 000` fail-closed on Python 3.12+) & `OPS-DEPLOY-GATE-01` (`upgrade`/`remove`/`autoremove`/`fix`) |
 | REQ-019 | MUST | PASS | `src/myapt/locks.py:L95` | `tests/integration/test_real_world_e2e.int.py` | Read-only `/proc/locks` diagnostics (incl. archives lock) verified with real `fcntl.lockf` child lock + live `apt-get` lock failure |
 | REQ-020 | SHOULD | PASS | `src/myapt/agent_init.py:L154` | `tests/unit/test_agent_init.unit.py` | `agent-init` (`agents-md`/`claude`/`cursor`), `--check`, `--write` (`<= 2048 B`, mode-preserving) |

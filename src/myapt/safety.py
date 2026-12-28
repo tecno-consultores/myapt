@@ -24,6 +24,8 @@ MUTATING_COMMANDS: frozenset[str] = frozenset(
         "autoremove",
         "clean",
         "fix",
+        "hold",
+        "unhold",
         "ppa add",
         "ppa remove",
         "repo add",
@@ -41,6 +43,8 @@ ROOT_REQUIRED_COMMANDS: frozenset[str] = frozenset(
         "autoremove",
         "clean",
         "fix",
+        "hold",
+        "unhold",
         "ppa add",
         "ppa remove",
         "repo add",
@@ -49,7 +53,7 @@ ROOT_REQUIRED_COMMANDS: frozenset[str] = frozenset(
     }
 )
 HOSTGRID_DAY2_BLOCKED: frozenset[str] = frozenset(
-    {"upgrade", "remove", "autoremove", "fix"}
+    {"upgrade", "remove", "autoremove", "fix", "hold", "unhold"}
 )
 NON_TTY_CONFIRM_COMMANDS: frozenset[str] = frozenset({"remove", "autoremove"})
 

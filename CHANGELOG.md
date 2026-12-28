@@ -4,6 +4,17 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Package Hold Inspection & Management (`SPEC-MYAPT-V02-HOLD`, `REQ-023`..`REQ-027`):**
+  - Added read-only `myapt list --held [--limit N]` (`src/myapt/_queries.py`, `views.py`, `_cli_parser.py`) backed by `dpkg-query` with Multi-Arch sorting, bounded pagination, and zero mutations under `MYAPT_READ_ONLY=1`.
+  - Added `myapt hold <pkg...>` and `myapt unhold <pkg...>` (`src/myapt/_hold.py`, `ops.py`, `cli.py`) backed by non-interactive `apt-mark hold|unhold`, supporting `--dry-run`, `--quiet-ok <= 512 B`, idempotent `already_in_state`, fail-closed exit `2` (`data["missing"]`, `0` mutations) for uninstalled/invalid packages, and fail-closed exit `6` under `MYAPT_READ_ONLY=1`, `[safety].read_only`, non-root, and HostGrid Day-2 governance (`OPS-DEPLOY-GATE-01`, overridable with `--allow-managed-host`).
+  - Exposed `held_count` in `myapt context --json` (`<= 4096 B`) and registered `hold`, `unhold`, and `list --held` in `myapt capabilities` and `debian/myapt.1`.
+  - Added dedicated unit suite (`tests/unit/test_hold.unit.py`) and unmocked offline E2E suite proving real `apt-mark hold` keeps packages in `kept_back` during `apt-get -s upgrade` until `myapt unhold`.
+- **Debian 13 (`trixie`) & Ubuntu `26.04` (`resolute`) Matrix Verification (`REQ-028`):**
+  - Verified `os-release` detection, `dpkg` `zstd` checks, and PPA `Release` fallback/autodetect resolution across `trixie` and `resolute` in both unit and unmocked offline E2E tests (`19/19` integration suites).
+
 ### Changed
 - Removed `.deb` build job (`qa-deb-packaging`) from `.github/workflows/qa-11x-pr.yml` and added a negative contract check in `tests/unit/test_infra_contracts.unit.py` so GitHub Actions executes QA/security gates only while `.deb` packages are built exclusively on Launchpad.net (`ppa:sinfallas/stuff`).
 

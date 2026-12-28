@@ -384,3 +384,11 @@ class FixRequest:
     allow_removals: bool = False
     allow_protected: bool = False
     dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class HoldRequest:
+    """Parameters for `myapt hold` and `myapt unhold`."""
+
+    packages: tuple[str, ...]
+    dry_run: bool = False

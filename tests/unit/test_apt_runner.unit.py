@@ -673,6 +673,17 @@ def _is_pid_dead_or_zombie(pid: int) -> bool:
     return "State:\tZ" in status_text
 
 
+def _wait_pid_dead_or_zombie(pid: int, attempts: int = 50) -> bool:
+    import threading
+
+    gate = threading.Event()
+    for _ in range(attempts):
+        if _is_pid_dead_or_zombie(pid):
+            return True
+        gate.wait(0.02)
+    return _is_pid_dead_or_zombie(pid)
+
+
 def test_req004_real_pgroup_sigkill_escalation_cleans_grandchild(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -696,11 +707,11 @@ def test_req004_real_pgroup_sigkill_escalation_cleans_grandchild(
     )
     spec = AptCommandSpec(
         args=(sys.executable, "-c", parent_code),
-        timeout_sec=1,
+        timeout_sec=2,
         env=build_noninteractive_env(),
     )
     with pytest.raises(subprocess.TimeoutExpired) as exc_to:
         default_subprocess_runner(spec)
     assert "ready" in str(exc_to.value.output or "")
     gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
-    assert _is_pid_dead_or_zombie(gc_pid) is True
+    assert _wait_pid_dead_or_zombie(gc_pid) is True

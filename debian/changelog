@@ -1,3 +1,20 @@
+myapt (0.2.0-1) unstable; urgency=medium
+
+  * New feature release v0.2.0 (SPEC-MYAPT-V02-HOLD, REQ-023..REQ-028):
+    - Add read-only `myapt list --held` backed by `dpkg-query` with Multi-Arch
+      sorting and `--limit` / `--max-bytes` pagination.
+    - Add `myapt hold <pkg...>` and `myapt unhold <pkg...>` backed by
+      non-interactive `apt-mark`, supporting `--dry-run`, `--quiet-ok`,
+      idempotent `already_in_state`, fail-closed exit 2 on uninstalled
+      packages, and exit 6 under read-only, non-root, and HostGrid Day-2
+      governance (`OPS-DEPLOY-GATE-01`, overridable via `--allow-managed-host`).
+    - Expose `held_count` in `myapt context --json` and document new commands
+      in `myapt capabilities` and `myapt(1)`.
+    - Verify Debian 13 (`trixie`) and Ubuntu 26.04 (`resolute`) os-release,
+      `zstd`, and PPA fallback matrix via unit and unmocked offline E2E suites.
+
+ -- Jesus Palencia <sinfallas@gmail.com>  Mon, 28 Dec 2026 17:50:00 +0000
+
 myapt (0.1.1-1) unstable; urgency=medium
 
   * New upstream release 0.1.1 with QA-11X convergence hardening across core

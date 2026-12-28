@@ -4,7 +4,7 @@
     {
       "qa-11x": {
         "standard": "QA-11X v3.24",
-        "version": "0.1.1",
+        "version": "0.2.0",
         "project": "myapt",
         "tier": "enterprise",
         "owner": "Tecno Consultores"
@@ -24,8 +24,8 @@
     {
       "unique-id": "myapt-ops-views",
       "node-type": "service",
-      "name": "Lifecycle Orchestration, Read-Only Views & Agent Init (ops.py / views.py / _queries.py / _catalog.py / agent_init.py)",
-      "description": "Coordinates mutating APT lifecycle commands (update, install --update --clean, upgrade, remove, autoremove, clean, fix), read-only inspection views (context, doctor, capabilities, search, policy, list), dpkg/apt-cache query helpers, and idempotent AGENTS.md/CLAUDE.md/.cursorrules block management."
+      "name": "Lifecycle Orchestration, Hold/Unhold, Read-Only Views & Agent Init (ops.py / _hold.py / views.py / _queries.py / _catalog.py / agent_init.py)",
+      "description": "Coordinates mutating APT lifecycle commands (update, install --update --clean, upgrade, remove, autoremove, clean, fix, hold, unhold), read-only inspection views (context incl. held_count, doctor, capabilities, search, policy, list --held), dpkg/apt-cache query helpers, and idempotent AGENTS.md/CLAUDE.md/.cursorrules block management."
     },
     {
       "unique-id": "myapt-safety-guard",

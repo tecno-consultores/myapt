@@ -127,6 +127,8 @@ def test_infra_manpage_matches_cli_and_exit_codes() -> None:
         "autoremove",
         "clean",
         "fix",
+        "hold",
+        "unhold",
         "ppa",
         "repo",
         "init",
