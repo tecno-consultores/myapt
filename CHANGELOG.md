@@ -4,6 +4,9 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 
 ## [Unreleased]
 
+### Changed
+- Removed `.deb` build job (`qa-deb-packaging`) from `.github/workflows/qa-11x-pr.yml` and added a negative contract check in `tests/unit/test_infra_contracts.unit.py` so GitHub Actions executes QA/security gates only while `.deb` packages are built exclusively on Launchpad.net (`ppa:sinfallas/stuff`).
+
 ## [0.1.1] - 2026-12-28
 
 ### Security

@@ -53,47 +53,6 @@ jobs:
       - name: Mutation testing gate (mutmut MSI >= 85%)
         run: make qa-mutation
 
-  qa-deb-packaging:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-
-      - name: Install Debian packaging and Lintian toolchain
-        run: |
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            debhelper \
-            dh-python \
-            dpkg-dev \
-            pybuild-plugin-pyproject \
-            python3-all \
-            python3-setuptools \
-            python3-wheel \
-            lintian
-
-      - name: Build .deb, run Lintian, install smoke test, and purge
-        run: |
-          set -euo pipefail
-          dpkg-buildpackage -us -uc -b
-          shopt -s nullglob
-          deb_files=(../myapt_*_all.deb)
-          (( ${#deb_files[@]} == 1 ))
-          deb="${deb_files[0]}"
-          lintian --fail-on error "${deb}"
-          sudo dpkg -i "${deb}"
-          test -f /etc/myapt/config.toml
-          [ "$(stat -c '%a' /var/log/myapt)" = "750" ]
-          /usr/bin/myapt --version
-          /usr/bin/myapt context --json >/dev/null
-          sudo dpkg --purge myapt
-          test ! -e /var/log/myapt && test ! -e /etc/myapt/config.toml
-
   qa-trivy-audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

@@ -84,12 +84,9 @@ def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
 
     wf = Path(".github/workflows/qa-11x-pr.yml").read_text(encoding="utf-8")
     assert "concurrency:" in wf
-    assert "qa-deb-packaging:" in wf
+    assert "qa-deb-packaging:" not in wf
+    assert "dpkg-buildpackage" not in wf
     assert "ubuntu-24.04" in wf
-    assert "python3-all" in wf
-    assert "dpkg-dev" in wf
-    assert "lintian --fail-on error" in wf
-    assert "dpkg --purge myapt" in wf
     assert "qa-trivy-audit:" in wf
 
 
