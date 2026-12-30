@@ -402,3 +402,154 @@ def test_req017_parse_simulation_guards_multiarch_protected_packages() -> None:
     )
     assert res.to_remove == ("libc6:amd64", "libstdc++6:i386", "libc6-dev")
     assert res.guarded_removals == ("libc6:amd64", "libstdc++6:i386")
+
+
+def _disk_delta_enrich_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+    if spec.args[0] == "apt-cache":
+        return subprocess.CompletedProcess(
+            list(spec.args),
+            0,
+            "Package: app-new\nInstalled-Size: 500\n\n"
+            "Package: app-new\nInstalled-Size: 400\n\n",
+            "",
+        )
+    if spec.args[0] == "dpkg-query":
+        return subprocess.CompletedProcess(
+            list(spec.args), 0, "Package: app-old\nInstalled-Size: 100\n", ""
+        )
+    if "--print-uris" in spec.args:
+        return subprocess.CompletedProcess(
+            list(spec.args),
+            0,
+            "'https://deb.debian.org/app-new.deb' app-new.deb 12345 SHA256:aaa\n",
+            "",
+        )
+    return subprocess.CompletedProcess(
+        list(spec.args),
+        0,
+        "Inst app-new (1.0 Debian:13/trixie [amd64])\nRemv app-old [1.0]\n",
+        "",
+    )
+
+
+def test_req013_security_origin_precision_flag_guards_and_disk_delta_enrichment() -> (
+    None
+):
+    """REQ-013: Avoid version/PPA -security false positives, guard plan flags, and enrich disk_delta_bytes."""
+    cfg = MyAptConfig()
+    for bad_req in (
+        PlanRequest("install", ("curl",), security_only=True),
+        PlanRequest("remove", ("curl",), full=True),
+        PlanRequest("remove", ("curl",), no_recommends=True),
+    ):
+        with pytest.raises(MyAptError) as exc:
+            build_simulation_cmd(bad_req, cfg)
+        assert exc.value.exit_code == ExitCode.USAGE_ERROR
+
+    tricky_stdout = (
+        "Inst foo [1.0] (1.1-security1 Ubuntu:24.04/noble-updates [amd64])\n"
+        "Inst bar [1.0] (1.1 LP-PPA-alice-net-security:24.04/noble [amd64])\n"
+        "Inst baz [1.0] (1.2 Debian-Security:13/trixie-security [amd64])\n"
+        "After this operation, 200 kB of disk space will be freed.\n"
+    )
+    sec_res = parse_simulation_output(
+        PlanRequest("upgrade", security_only=True), tricky_stdout, "", frozenset()
+    )
+    assert sec_res.to_upgrade == ("baz",)
+    assert sec_res.disk_delta_bytes == -200_000
+
+    plan = simulate_plan(
+        PlanRequest("install", ("app-new",)), cfg, runner=_disk_delta_enrich_runner
+    )
+    assert plan.download_bytes == 12345
+    assert plan.disk_delta_bytes == (500 - 100) * 1024
+
+
+def test_req013_installed_size_parser_uri_probe_and_disk_delta_edges() -> None:
+    """REQ-013: Verify _parse_installed_size_kib, _build_uri_probe_spec, and enrich_plan_download_bytes branches."""
+    from myapt.models import PlanResult
+    from myapt.planner import (
+        _build_uri_probe_spec,
+        _parse_installed_size_kib,
+        _probe_cmd_stdout,
+        enrich_plan_download_bytes,
+    )
+
+    sample = (
+        "Package: pkg-a\n"
+        "Installed-Size: 120\n"
+        "Other: ignored\n\n"
+        "Package: pkg-a\n"
+        "Installed-Size: 90\n\n"
+        "Package: pkg-b\n"
+        "Installed-Size: invalid\n\n"
+        "Package: pkg-c\n"
+        "Installed-Size: 30\n"
+    )
+    assert _parse_installed_size_kib(sample, first_per_pkg=True) == 150
+    assert _parse_installed_size_kib(sample, first_per_pkg=False) == 240
+
+    base_spec = AptCommandSpec(
+        args=("apt-get", "-o", "Foo=1", "-s", "install", "--", "pkg-a"),
+        timeout_sec=45,
+        env={"DEBIAN_FRONTEND": "noninteractive"},
+    )
+    uri_spec = _build_uri_probe_spec(base_spec)
+    assert uri_spec.args == (
+        "apt-get",
+        "-o",
+        "Debug::NoLocking=true",
+        "--print-uris",
+        "-qq",
+        "-o",
+        "Foo=1",
+        "install",
+        "--",
+        "pkg-a",
+    )
+    assert uri_spec.timeout_sec == 45
+    assert uri_spec.env == {"DEBIAN_FRONTEND": "noninteractive"}
+
+    def _fail_oserror(_spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        raise OSError("boom")
+
+    assert _probe_cmd_stdout(("apt-cache", "show", "a"), base_spec, _fail_oserror) == ""
+    assert (
+        _probe_cmd_stdout(
+            ("apt-cache", "show", "a"),
+            base_spec,
+            lambda s: subprocess.CompletedProcess(list(s.args), 1, "ignored", "err"),
+        )
+        == ""
+    )
+
+    seen_cmds: list[tuple[str, ...]] = []
+
+    def _remove_probe(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(spec.args)
+        if spec.args[0] == "dpkg-query":
+            return subprocess.CompletedProcess(
+                list(spec.args), 0, "Package: old-pkg\nInstalled-Size: 250\n", ""
+            )
+        return subprocess.CompletedProcess(list(spec.args), 0, "", "")
+
+    rem_plan = PlanResult(operation="remove", to_remove=("old-pkg",))
+    enriched_rem = enrich_plan_download_bytes(rem_plan, base_spec, _remove_probe)
+    assert enriched_rem.disk_delta_bytes == -250 * 1024
+    assert len(seen_cmds) == 1
+    assert seen_cmds[0][0] == "dpkg-query"
+    assert "--" in seen_cmds[0]
+    assert seen_cmds[0][-1] == "old-pkg"
+
+    # Already-populated metrics and zero-change plans trigger zero external probes
+    seen_cmds.clear()
+    pre = PlanResult(
+        operation="install",
+        to_install=("pkg-a",),
+        download_bytes=512,
+        disk_delta_bytes=1024,
+    )
+    assert enrich_plan_download_bytes(pre, base_spec, _remove_probe) == pre
+    empty = PlanResult(operation="upgrade")
+    assert enrich_plan_download_bytes(empty, base_spec, _remove_probe) == empty
+    assert seen_cmds == []

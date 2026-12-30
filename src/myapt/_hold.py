@@ -104,7 +104,11 @@ def execute_hold_action(
     )
     _raise_if_missing(missing)
     current_held = len(
-        held_packages(env.runner_env.runner, extra_dpkg_args=env.extra_dpkg_args)
+        held_packages(
+            env.runner_env.runner,
+            strict=True,
+            extra_dpkg_args=env.extra_dpkg_args,
+        )
     )
     if request.dry_run or not to_change:
         return {
@@ -115,15 +119,31 @@ def execute_hold_action(
             "dry_run": request.dry_run,
             "log_path": "",
         }
-    call = AptExecCall(
-        ("apt-mark", *env.extra_apt_args, action, "--", *to_change),
-        action,
+    timeout_sec = max(
         min(config.defaults.apt_timeout_sec, 120),
+        config.defaults.lock_timeout_sec,
+    )
+    call = AptExecCall(
+        (
+            "apt-mark",
+            "-o",
+            f"DPkg::Lock::Timeout={config.defaults.lock_timeout_sec}",
+            *env.extra_apt_args,
+            action,
+            "--",
+            *to_change,
+        ),
+        action,
+        timeout_sec,
     )
     outcome = execute_apt(call, config, env=env.runner_env)
     raise_on_apt_failure(outcome, config, stage="apt", env=env.runner_env)
     updated_held = len(
-        held_packages(env.runner_env.runner, extra_dpkg_args=env.extra_dpkg_args)
+        held_packages(
+            env.runner_env.runner,
+            strict=True,
+            extra_dpkg_args=env.extra_dpkg_args,
+        )
     )
     return {
         "action": action,

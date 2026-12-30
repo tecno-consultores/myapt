@@ -35,6 +35,17 @@ if [[ "${OUTPUT_FILE}" == /* ]] || [[ "${OUTPUT_FILE}" == *".."* ]] || [ -z "${O
   exit 1
 fi
 
+_chk_path="${REPO_ROOT_REAL}"
+IFS='/' read -r -a _parts <<<"${OUTPUT_FILE}"
+for _part in "${_parts[@]}"; do
+  [ -n "${_part}" ] || continue
+  _chk_path="${_chk_path}/${_part}"
+  if [ -L "${_chk_path}" ]; then
+    echo "ERROR: La ruta de salida no puede atravesar ni apuntar a un enlace simbólico (recibido: '${OUTPUT_FILE}')." >&2
+    exit 1
+  fi
+done
+
 if command -v realpath >/dev/null 2>&1 && realpath -m "${REPO_ROOT_REAL}" >/dev/null 2>&1; then
   ABS_OUTPUT_REAL="$(realpath -m "${REPO_ROOT_REAL}/${OUTPUT_FILE}")"
   if [ "${ABS_OUTPUT_REAL#"${REPO_ROOT_REAL}/"}" = "${ABS_OUTPUT_REAL}" ]; then
@@ -42,20 +53,10 @@ if command -v realpath >/dev/null 2>&1 && realpath -m "${REPO_ROOT_REAL}" >/dev/
     exit 1
   fi
 else
-  _chk_path="${REPO_ROOT_REAL}"
-  IFS='/' read -r -a _parts <<<"${OUTPUT_FILE}"
-  for _part in "${_parts[@]}"; do
-    [ -n "${_part}" ] || continue
-    _chk_path="${_chk_path}/${_part}"
-    if [ -L "${_chk_path}" ]; then
-      echo "ERROR: La ruta de salida escapa del repositorio vía enlace simbólico (recibido: '${OUTPUT_FILE}')." >&2
-      exit 1
-    fi
-  done
   ABS_OUTPUT_REAL="${REPO_ROOT_REAL}/${OUTPUT_FILE}"
 fi
 
-if [ -d "${ABS_OUTPUT_REAL}" ] || [ -L "${ABS_OUTPUT_REAL}" ]; then
+if [ -d "${ABS_OUTPUT_REAL}" ] || [ -L "${ABS_OUTPUT_REAL}" ] || [ -L "${REPO_ROOT_REAL}/${OUTPUT_FILE}" ]; then
   echo "ERROR: La ruta de salida no puede ser un directorio ni un enlace simbólico (recibido: '${OUTPUT_FILE}')." >&2
   exit 1
 fi
@@ -102,10 +103,10 @@ cleanup_sbom_tmp() {
 trap cleanup_sbom_tmp EXIT
 chmod 700 "${STAGE_DIR}"
 
-docker run --rm --restart=no --read-only \
+docker run --rm --network none --restart=no --read-only \
   --cap-drop=ALL --security-opt=no-new-privileges:true \
-  --memory=1g --pids-limit=256 \
-  --tmpfs /tmp:size=64M,noexec,nosuid,nodev \
+  --memory=2g --pids-limit=256 \
+  --tmpfs /tmp:size=512M,noexec,nosuid,nodev \
   -u "$(id -u):$(id -g)" \
   -e HOME=/tmp \
   -e TRIVY_CACHE_DIR=/tmp/trivy-cache \

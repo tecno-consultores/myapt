@@ -24,6 +24,7 @@ from myapt.apt_runner import (
     raise_on_apt_failure,
 )
 from myapt.downloader import DownloadEnv, fetch_all
+from myapt.errors import MyAptError
 from myapt.models import (
     AptCommandSpec,
     AptRunOutcome,
@@ -281,7 +282,11 @@ def _finish_download_only(
     config: MyAptConfig,
     env: OpsEnv,
 ) -> dict[str, Any]:
-    result: dict[str, Any] = {"download_only": True, **dl_report.to_dict()}
+    result: dict[str, Any] = {
+        "download_only": True,
+        **dl_report.to_dict(),
+        "log_path": "",
+    }
     if dl_report.download_engine == "apt-native":
         native_out = _execute_native_download_only(tail, config, env)
         result["log_path"] = native_out.log_path
@@ -417,9 +422,11 @@ def _apply_upgrade(
     started = time.monotonic()
     plan = upgrade_plan.plan
     if not _has_executable_upgrade(req, upgrade_plan):
-        return _build_install_metrics(
+        metrics = _build_install_metrics(
             plan, DownloadReport(download_engine="stdlib"), started, env
         )
+        metrics["log_path"] = ""
+        return metrics
     tail = _upgrade_tail(req, upgrade_plan.security_targets)
     dl_report = _resolve_and_fetch(tail, config, env)
     outcome = _execute_downloaded_apt(tail, dl_report, config, env)
@@ -611,6 +618,47 @@ def _is_dpkg_dep_only_failure(outcome: AptRunOutcome) -> bool:
     return _DPKG_NON_DEP_ERR_RE.search(combined) is None
 
 
+def _fix_dry_run(
+    eff: FixRequest,
+    config: MyAptConfig,
+    active: OpsEnv,
+) -> dict[str, Any]:
+    try:
+        plan = _simulate_and_guard_fix(eff, config, active)
+    except MyAptError as exc:
+        if "dpkg was interrupted" in str(exc.data).lower() or (
+            "dpkg was interrupted" in exc.message.lower()
+        ):
+            return {
+                "dry_run": True,
+                "needs_dpkg_configure": True,
+                **PlanResult(operation="install").to_dict(),
+            }
+        raise
+    enriched = _enrich_dry_run_plan(plan, ("-f", "install"), config, active)
+    return {"dry_run": True, **enriched.to_dict()}
+
+
+def _apply_fix_plan(
+    plan: PlanResult,
+    config: MyAptConfig,
+    active: OpsEnv,
+) -> tuple[DownloadReport, Any]:
+    if plan.to_install or plan.to_upgrade:
+        dl_report = _resolve_and_fetch(["-f", "install"], config, active)
+        return dl_report, _execute_downloaded_apt(
+            ["-f", "install"], dl_report, config, active
+        )
+    apt_call = AptExecCall(
+        _apt_args(config, active, ["-y", "-f", "install"]),
+        "fix-apt",
+        config.defaults.apt_timeout_sec,
+    )
+    apt_out = execute_apt(apt_call, config, env=active.runner_env)
+    raise_on_apt_failure(apt_out, config, stage="apt", env=active.runner_env)
+    return DownloadReport(download_engine="stdlib"), apt_out
+
+
 def op_fix(
     config: MyAptConfig,
     *,
@@ -623,8 +671,7 @@ def op_fix(
     active = OpsEnv() if env is None else env
     eff = _resolve_fix_request(dry_run, request)
     if eff.dry_run:
-        plan = _simulate_and_guard_fix(eff, config, active)
-        return {"dry_run": True, **plan.to_dict()}
+        return _fix_dry_run(eff, config, active)
     dpkg_call = AptExecCall(
         _dpkg_args(active, _DPKG_FIX_ARGS),
         "fix-dpkg",
@@ -633,23 +680,12 @@ def op_fix(
     dpkg_out = execute_apt(dpkg_call, config, env=active.runner_env)
     if not _is_dpkg_dep_only_failure(dpkg_out):
         raise_on_apt_failure(dpkg_out, config, stage="dpkg", env=active.runner_env)
-    _simulate_and_guard_fix(eff, config, active)
-    apt_call = AptExecCall(
-        _apt_args(config, active, ["-y", "-f", "install"]),
-        "fix-apt",
-        config.defaults.apt_timeout_sec,
-    )
-    apt_out = execute_apt(apt_call, config, env=active.runner_env)
-    raise_on_apt_failure(apt_out, config, stage="apt", env=active.runner_env)
-    return {
-        "fixed": True,
-        "duration_ms": int((time.monotonic() - started) * 1000),
-        "reboot_required": detect_reboot_required(
-            active.runner_env.reboot_required_path
-        ),
-        "services_to_restart": detect_services_to_restart(active.runner_env),
-        "log_path": apt_out.log_path,
-    }
+    plan = _simulate_and_guard_fix(eff, config, active)
+    dl_report, apt_out = _apply_fix_plan(plan, config, active)
+    metrics = _build_install_metrics(plan, dl_report, started, active)
+    metrics["fixed"] = True
+    metrics["log_path"] = apt_out.log_path
+    return metrics
 
 
 def _to_hold_env(env: OpsEnv | None) -> HoldEnv:

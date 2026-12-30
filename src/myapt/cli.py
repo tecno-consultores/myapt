@@ -109,10 +109,11 @@ def _dispatch_readonly(
     ns: argparse.Namespace,
     config: MyAptConfig,
     probe: SystemProbe,
+    env: Mapping[str, str],
 ) -> CommandEnvelope | None:
     cmd = canonical_command(ns)
     if cmd == "capabilities":
-        data = view_capabilities(config, getattr(ns, "command_prefix", None))
+        data = view_capabilities(config, getattr(ns, "command_prefix", None), env=env)
         return CommandEnvelope(cmd, True, ExitCode.OK, data)
     if cmd == "context":
         return CommandEnvelope(cmd, True, ExitCode.OK, view_context(config, probe))
@@ -505,7 +506,9 @@ def _execute(
     parser = build_parser()
     ns = parser.parse_args(list(argv))
     if not ns.subcommand:
-        if state.options.json_output:
+        options = extract_options(ns, default_config(), env)
+        state.options = options
+        if options.json_output:
             help_env = CommandEnvelope(
                 "help",
                 True,
@@ -515,14 +518,14 @@ def _execute(
                     "hint": "Run 'myapt capabilities --json' for subcommands.",
                 },
             )
-            return help_env, state.options
+            return help_env, options
         parser.print_help()
-        return None, state.options
+        return None, options
     state.command = canonical_command(ns)
     config = _load_runtime_config(ns, env)
     options = extract_options(ns, config, env)
     state.options = options
-    ro_result = _dispatch_readonly(ns, config, probe)
+    ro_result = _dispatch_readonly(ns, config, probe, env)
     if ro_result is not None:
         return ro_result, options
     return _dispatch_mutating(ns, config, options, env), options

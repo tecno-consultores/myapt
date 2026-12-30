@@ -281,4 +281,77 @@ STUB
   run "${TEST_WORK}/scripts/generar-sbom-cyclonedx.sh" existing_dir
   [ "${status}" -ne 0 ]
   [[ "${output}" == *"directorio"* ]]
+
+  # In-repo leaf and parent-directory symlinks MUST also be rejected (prevents realpath -m bypass)
+  printf 'sentinel\n' > "${TEST_WORK}/tracked-target.txt"
+  ln -s "${TEST_WORK}/tracked-target.txt" "${TEST_WORK}/inrepo-leaf.json"
+  run "${TEST_WORK}/scripts/generar-sbom-cyclonedx.sh" inrepo-leaf.json
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"enlace simbólico"* ]]
+  [ "$(cat "${TEST_WORK}/tracked-target.txt")" = "sentinel" ]
+
+  mkdir -p "${TEST_WORK}/real_sub"
+  ln -s "${TEST_WORK}/real_sub" "${TEST_WORK}/inrepo_sym_dir"
+  run "${TEST_WORK}/scripts/generar-sbom-cyclonedx.sh" inrepo_sym_dir/out.json
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"enlace simbólico"* ]]
+}
+
+@test "generar-sbom-cyclonedx.sh and actualizar-grafos-graphify.sh enforce Rule Zero flags with stub docker" {
+  local fake_bin="${TEST_WORK}/fake-bin"
+  mkdir -p "${fake_bin}"
+  local log_file="${TEST_WORK}/docker-invocations.log"
+  cat <<'EOF' > "${fake_bin}/docker"
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${DOCKER_STUB_LOG}"
+if [[ "$*" == *"--format cyclonedx"* ]]; then
+  out_dir=""
+  out_name=""
+  prev=""
+  for tok in "$@"; do
+    if [ "${prev}" = "-v" ] && [[ "${tok}" == *":/out" ]]; then
+      out_dir="${tok%%:/out}"
+    elif [ "${prev}" = "--output" ]; then
+      out_name="$(basename "${tok}")"
+    fi
+    prev="${tok}"
+  done
+  printf '{"bomFormat":"CycloneDX","specVersion":"1.7"}\n' > "${out_dir}/${out_name}"
+elif [[ "$*" == *"SBOM_OUTPUT_FILE="* ]]; then
+  out_dir=""
+  out_name=""
+  prev=""
+  for tok in "$@"; do
+    if [ "${prev}" = "-v" ] && [[ "${tok}" == *":/out" ]]; then
+      out_dir="${tok%%:/out}"
+    elif [[ "${tok}" == SBOM_OUTPUT_FILE=* ]]; then
+      out_name="${tok#SBOM_OUTPUT_FILE=}"
+    fi
+    prev="${tok}"
+  done
+  printf 'deadbeef  %s\n' "${out_name}" > "${out_dir}/${out_name}.sha256"
+fi
+exit 0
+EOF
+  chmod 0755 "${fake_bin}/docker"
+
+  run env PATH="${fake_bin}:${PATH}" DOCKER_STUB_LOG="${log_file}" QA11X_TRIVY_CACHE_DIR="${TEST_WORK}/trivy-cache" \
+    "${TEST_WORK}/scripts/generar-sbom-cyclonedx.sh" custom-sbom.json
+  [ "${status}" -eq 0 ]
+  [ -f "${TEST_WORK}/custom-sbom.json" ]
+  [ -f "${TEST_WORK}/custom-sbom.json.sha256" ]
+  grep -q -- "--network none" "${log_file}"
+  grep -q -- "--memory=2g" "${log_file}"
+  grep -q -- "--tmpfs /tmp:size=512M," "${log_file}"
+  grep -q -- "--read-only" "${log_file}"
+
+  # Verify auditar-infra.sh allows bounded docker compose --wait --wait-timeout 60 (no false positive)
+  cat <<'EOF' > "${TEST_WORK}/scripts/ok-wait.sh"
+#!/usr/bin/env bash
+docker compose up -d --wait --wait-timeout 60
+EOF
+  chmod 0755 "${TEST_WORK}/scripts/ok-wait.sh"
+  run "${TEST_WORK}/scripts/auditar-infra.sh" --static-only
+  [ "${status}" -eq 0 ]
 }

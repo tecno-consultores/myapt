@@ -32,7 +32,11 @@ _DISK_USED_RE = re.compile(
     re.IGNORECASE,
 )
 _DISK_FREED_RE = re.compile(
-    r"After this operation,\s+([0-9.,]+)\s*([A-Za-z]+)\s+disk space will be freed",
+    r"After this operation,\s+([0-9.,]+)\s*([A-Za-z]+)\s+(?:of\s+)?disk space will be freed",
+    re.IGNORECASE,
+)
+_SECURITY_ORIGIN_RE = re.compile(
+    r"(?:^|\s)debian-security:|[:/][a-z0-9._-]+-security(?:\s|\[|\Z)",
     re.IGNORECASE,
 )
 _PRINT_URI_RE = re.compile(r"^'([^']+)'\s+(\S+)\s+(\d+)(?:\s+(\S+))?$")
@@ -103,6 +107,24 @@ def _wants_no_recommends(request: PlanRequest, config: MyAptConfig) -> bool:
     )
 
 
+def _validate_upgrade_flags(request: PlanRequest) -> None:
+    if request.security_only or request.full:
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            f"Flags --security-only/--full are only valid with 'plan upgrade', not {request.operation!r}.",
+        )
+
+
+def _validate_plan_flags(request: PlanRequest) -> None:
+    if request.operation != "upgrade":
+        _validate_upgrade_flags(request)
+    if request.operation != "install" and request.no_recommends:
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            f"Flag --no-recommends is only valid with 'plan install', not {request.operation!r}.",
+        )
+
+
 def build_simulation_cmd(
     request: PlanRequest,
     config: MyAptConfig,
@@ -114,6 +136,7 @@ def build_simulation_cmd(
             f"Unsupported plan operation: {request.operation!r}",
             hints=("Use one of: install, upgrade, remove, purge.",),
         )
+    _validate_plan_flags(request)
     validated = _validate_plan_packages(request)
     args = [*build_apt_base_args(config), "-s", _operation_verb(request)]
     if _wants_no_recommends(request, config):
@@ -157,8 +180,10 @@ def parse_size_to_bytes(number_text: str, unit: str) -> int:
 
 
 def _is_security_origin(origin_text: str) -> bool:
-    lowered = origin_text.lower()
-    return "-security" in lowered or "debian-security" in lowered
+    parts = origin_text.strip().split(None, 1)
+    if len(parts) < 2:
+        return False
+    return _SECURITY_ORIGIN_RE.search(parts[1]) is not None
 
 
 def _parse_kept_back(lines: Sequence[str]) -> tuple[str, ...]:
@@ -329,16 +354,116 @@ def _probe_download_bytes(
     return sum(item.size for item in parse_print_uris(proc.stdout))
 
 
+def _record_kib_line(
+    raw: str,
+    cur_pkg: str,
+    seen: set[str],
+    *,
+    first_per_pkg: bool,
+) -> int:
+    if not raw.isdigit() or (first_per_pkg and cur_pkg in seen):
+        return 0
+    seen.add(cur_pkg)
+    return int(raw)
+
+
+def _parse_installed_size_kib(text: str, *, first_per_pkg: bool) -> int:
+    total = 0
+    seen: set[str] = set()
+    cur_pkg = ""
+    for line in text.splitlines():
+        if line.startswith("Package:"):
+            cur_pkg = line.split(":", 1)[1].strip()
+        elif line.startswith("Installed-Size:"):
+            raw = line.split(":", 1)[1].strip()
+            total += _record_kib_line(raw, cur_pkg, seen, first_per_pkg=first_per_pkg)
+    return total
+
+
+def _probe_cmd_stdout(
+    args: tuple[str, ...],
+    spec: AptCommandSpec,
+    exec_fn: CommandRunner,
+) -> str:
+    try:
+        proc = exec_fn(AptCommandSpec(args, spec.timeout_sec, spec.env))
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def _probe_disk_delta_bytes(
+    result: PlanResult,
+    spec: AptCommandSpec,
+    exec_fn: CommandRunner,
+) -> int:
+    added = (*result.to_install, *result.to_upgrade)
+    removed = (*result.to_upgrade, *result.to_remove)
+    add_kib = (
+        _parse_installed_size_kib(
+            _probe_cmd_stdout(("apt-cache", "show", "--", *added), spec, exec_fn),
+            first_per_pkg=True,
+        )
+        if added
+        else 0
+    )
+    rem_out = (
+        _probe_cmd_stdout(
+            (
+                "dpkg-query",
+                "-W",
+                "-f=Package: ${Package}\nInstalled-Size: ${Installed-Size}\n",
+                "--",
+                *removed,
+            ),
+            spec,
+            exec_fn,
+        )
+        if removed
+        else 0
+    )
+    rem_kib = (
+        _parse_installed_size_kib(rem_out, first_per_pkg=False)
+        if isinstance(rem_out, str)
+        else 0
+    )
+    return (add_kib - rem_kib) * 1024
+
+
+def _maybe_enrich_download_bytes(
+    result: PlanResult,
+    spec: AptCommandSpec,
+    exec_fn: CommandRunner,
+) -> PlanResult:
+    if result.download_bytes != 0 or not (result.to_install or result.to_upgrade):
+        return result
+    probed = _probe_download_bytes(spec, exec_fn)
+    return replace(result, download_bytes=probed) if probed > 0 else result
+
+
+def _has_plan_changes(result: PlanResult) -> bool:
+    return bool(result.to_install or result.to_upgrade or result.to_remove)
+
+
+def _maybe_enrich_disk_delta(
+    result: PlanResult,
+    spec: AptCommandSpec,
+    exec_fn: CommandRunner,
+) -> PlanResult:
+    if result.disk_delta_bytes != 0 or not _has_plan_changes(result):
+        return result
+    delta = _probe_disk_delta_bytes(result, spec, exec_fn)
+    return replace(result, disk_delta_bytes=delta) if delta != 0 else result
+
+
 def enrich_plan_download_bytes(
     result: PlanResult,
     spec: AptCommandSpec,
     exec_fn: CommandRunner,
 ) -> PlanResult:
-    """Populate `download_bytes` via read-only `--print-uris` when `apt-get -s` omits it."""
-    if result.download_bytes > 0 or not (result.to_install or result.to_upgrade):
-        return result
-    probed = _probe_download_bytes(spec, exec_fn)
-    return replace(result, download_bytes=probed) if probed > 0 else result
+    """Populate `download_bytes` and `disk_delta_bytes` read-only when `apt-get -s` omits them."""
+    updated = _maybe_enrich_download_bytes(result, spec, exec_fn)
+    return _maybe_enrich_disk_delta(updated, spec, exec_fn)
 
 
 def _run_simulation_process(

@@ -19,8 +19,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from myapt._apt_conf import (
-    resolve_apt_proxies,
+    any_url_uses_proxy,
+    effective_scheme_proxies,
+    proxy_for_url,
     resolve_apt_proxy,
+    resolve_apt_proxy_rules,
     scan_auth_conf_hosts,
 )
 from myapt._http_fetch import (
@@ -42,6 +45,7 @@ from myapt.net_guard import DnsResolver, NetPolicy, validate_url
 
 CONSERVATIVE_HOSTS: frozenset[str] = frozenset({"ppa.launchpadcontent.net"})
 STRONG_DIGEST_ALGOS: frozenset[str] = frozenset({"SHA256", "SHA512"})
+_LOCAL_APT_SCHEMES: frozenset[str] = frozenset({"file", "copy", "cdrom"})
 
 
 @dataclass(frozen=True)
@@ -206,10 +210,6 @@ def _download_with_ranges(
 _REEXPORTS = (compute_byte_ranges, _content_range_matches)
 
 
-def _scheme_proxy(url: str, proxies: dict[str, str]) -> str:
-    return proxies.get(_parse_download_url(url).scheme.lower(), "")
-
-
 class _WorkerContext:
     """Shared concurrency state and per-host semaphores for a download batch."""
 
@@ -219,6 +219,7 @@ class _WorkerContext:
         http_opts: HttpRequestOptions,
         *,
         proxies: dict[str, str] | None = None,
+        host_proxies: dict[tuple[str, str], str] | None = None,
     ) -> None:
         self.dl_cfg = dl_cfg
         self.http_opts = http_opts
@@ -227,11 +228,14 @@ class _WorkerContext:
             if proxies is None
             else dict(proxies)
         )
+        self.host_proxies: dict[tuple[str, str], str] = (
+            {} if host_proxies is None else dict(host_proxies)
+        )
         self._lock = threading.Lock()
         self._sems: dict[str, threading.BoundedSemaphore] = {}
 
     def proxy_for(self, url: str) -> str:
-        return _scheme_proxy(url, self.proxies)
+        return proxy_for_url(url, self.proxies, self.host_proxies)
 
     def opts_for(
         self,
@@ -243,6 +247,7 @@ class _WorkerContext:
         return replace(
             self.http_opts,
             proxy_url=self.proxy_for(url),
+            proxies=effective_scheme_proxies(url, self.proxies, self.host_proxies),
             max_bytes=effective_max,
         )
 
@@ -251,6 +256,7 @@ class _WorkerContext:
             self.dl_cfg,
             with_max_bytes(self.http_opts, max_bytes),
             proxies=self.proxies,
+            host_proxies=self.host_proxies,
         )
         clone._lock = self._lock
         clone._sems = self._sems
@@ -406,31 +412,90 @@ def _run_parallel_batch(
     return len(pending), dl_bytes, range_used
 
 
-def _batch_uses_proxy(
+def _validate_single_fallback_item(
+    item: DownloadItem,
+    policy: NetPolicy,
+    skip_dns: bool,
+    resolver: DnsResolver | None,
+) -> None:
+    scheme = _parse_download_url(item.url).scheme.lower()
+    if scheme in _LOCAL_APT_SCHEMES:
+        return
+    if scheme not in {"http", "https"}:
+        if policy.require_https:
+            raise MyAptError(
+                ExitCode.NETWORK_INTEGRITY_ERROR,
+                f"HTTPS is required for URL: {redact_secrets(item.url)}",
+                hints=("Use an https:// URL or disable [download].require_https.",),
+            )
+        return
+    validate_url(item.url, policy, resolver=resolver, skip_dns_for_proxy=skip_dns)
+
+
+def _is_cached_size_match(path: Path, expected_size: int) -> bool:
+    return (
+        path.is_file()
+        and not path.is_symlink()
+        and path.stat().st_size == expected_size
+    )
+
+
+def _estimate_native_transfer_metrics(
     items: Sequence[DownloadItem],
-    proxies: dict[str, str],
-) -> bool:
-    if not items:
-        return bool(proxies.get("http") or proxies.get("https"))
-    return any(bool(_scheme_proxy(item.url, proxies)) for item in items)
+    cache_dir: Path,
+) -> tuple[int, int, int, int]:
+    cached = [
+        it.size
+        for it in items
+        if _is_cached_size_match(cache_dir / it.filename, it.size)
+    ]
+    missing_bytes = sum(it.size for it in items) - sum(cached)
+    return len(items) - len(cached), missing_bytes, len(cached), sum(cached)
 
 
-def _validate_fallback_http_items(
+def _build_native_fallback_report(
     items: Sequence[DownloadItem],
     policy: NetPolicy,
-    proxies: dict[str, str],
-    env: DownloadEnv,
-) -> None:
+    proxy_state: tuple[dict[str, str], dict[tuple[str, str], str], bool],
+    env_and_meta: tuple[DownloadEnv, float, str],
+) -> DownloadReport:
+    proxies, host_proxies, proxy_used = proxy_state
+    active_env, started, fallback = env_and_meta
     for item in items:
-        scheme = _parse_download_url(item.url).scheme.lower()
-        if scheme not in {"http", "https"}:
-            continue
-        skip_dns = env.resolver is None or bool(_scheme_proxy(item.url, proxies))
+        _validate_single_fallback_item(
+            item,
+            policy,
+            bool(proxy_for_url(item.url, proxies, host_proxies)),
+            active_env.resolver,
+        )
+    dl_cnt, dl_b, c_cnt, c_b = _estimate_native_transfer_metrics(
+        items, active_env.cache_dir
+    )
+    return DownloadReport(
+        download_engine="apt-native",
+        downloaded_count=dl_cnt,
+        cached_count=c_cnt,
+        download_bytes=dl_b,
+        cached_bytes=c_b,
+        proxy_used=proxy_used,
+        duration_ms=int((time.monotonic() - started) * 1000),
+        fallback_reason=fallback,
+    )
+
+
+def _validate_pending_urls(
+    pending: Sequence[DownloadItem],
+    policy: NetPolicy,
+    proxy_rules: tuple[dict[str, str], dict[tuple[str, str], str]],
+    resolver: DnsResolver | None,
+) -> None:
+    proxies, host_proxies = proxy_rules
+    for item in pending:
         validate_url(
             item.url,
             policy,
-            resolver=env.resolver,
-            skip_dns_for_proxy=skip_dns,
+            resolver=resolver,
+            skip_dns_for_proxy=bool(proxy_for_url(item.url, proxies, host_proxies)),
         )
 
 
@@ -443,24 +508,22 @@ def fetch_all(
     """Download missing `.deb` items in parallel with same-FS staging and SHA-256 check."""
     started = time.monotonic()
     active_env = DownloadEnv() if env is None else env
-    proxies = resolve_apt_proxies(
+    proxies, host_proxies = resolve_apt_proxy_rules(
         config, active_env.apt_conf_file, active_env.apt_conf_dir
     )
-    proxy_used = _batch_uses_proxy(items, proxies)
+    proxy_used = any_url_uses_proxy([it.url for it in items], proxies, host_proxies)
     policy = NetPolicy(
         require_https=config.download.require_https,
         allow_private_lan=True,
         allow_loopback=active_env.allow_loopback,
     )
-    auth_hosts = detect_auth_conf_hosts(active_env)
-    fallback = check_apt_native_fallback(items, auth_hosts)
+    fallback = check_apt_native_fallback(items, detect_auth_conf_hosts(active_env))
     if fallback:
-        _validate_fallback_http_items(items, policy, proxies, active_env)
-        return DownloadReport(
-            download_engine="apt-native",
-            proxy_used=proxy_used,
-            duration_ms=int((time.monotonic() - started) * 1000),
-            fallback_reason=fallback,
+        return _build_native_fallback_report(
+            items,
+            policy,
+            (proxies, host_proxies, proxy_used),
+            (active_env, started, fallback),
         )
     pending, cached_count, cached_bytes = _partition_cached_items(
         items, active_env.cache_dir
@@ -473,13 +536,9 @@ def fetch_all(
             proxy_used=proxy_used,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
-    for item in pending:
-        validate_url(
-            item.url,
-            policy,
-            resolver=active_env.resolver,
-            skip_dns_for_proxy=bool(_scheme_proxy(item.url, proxies)),
-        )
+    _validate_pending_urls(
+        pending, policy, (proxies, host_proxies), active_env.resolver
+    )
     http_opts = HttpRequestOptions(
         policy=policy,
         timeout_sec=config.download.http_timeout_sec,
@@ -488,7 +547,9 @@ def fetch_all(
         ssl_context=active_env.ssl_context,
         sleep_fn=active_env.sleep_fn,
     )
-    ctx = _WorkerContext(config.download, http_opts, proxies=proxies)
+    ctx = _WorkerContext(
+        config.download, http_opts, proxies=proxies, host_proxies=host_proxies
+    )
     staging_dir = _create_staging_dir(active_env.cache_dir)
     try:
         dl_count, dl_bytes, range_used = _run_parallel_batch(

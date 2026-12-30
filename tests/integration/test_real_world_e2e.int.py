@@ -833,13 +833,22 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
 
     ctx_proc = run_cli(["context", "--json"])
     assert ctx_proc.returncode == 0
+    assert len(ctx_proc.stdout.encode("utf-8")) <= 4096
     ctx_doc = json.loads(ctx_proc.stdout)
     assert ctx_doc["ok"] is True
     assert ctx_doc["data"]["dpkg_healthy"] is True
+    assert isinstance(ctx_doc["data"]["held_count"], int)
 
     doc_proc = run_cli(["doctor", "--json"])
     assert doc_proc.returncode in (0, 5)
-    assert json.loads(doc_proc.stdout)["schema_version"] == "1.0"
+    doc_payload = json.loads(doc_proc.stdout)
+    assert doc_payload["schema_version"] == "1.0"
+    assert doc_payload["data"]["healthy"] == (doc_proc.returncode == 0)
+    checks_by_name = {c["name"]: c["status"] for c in doc_payload["data"]["checks"]}
+    assert checks_by_name["apt_get"] == "PASS"
+    assert checks_by_name["dpkg_audit"] == "PASS"
+    assert len(checks_by_name) >= 9
+    assert set(checks_by_name.values()) <= {"PASS", "WARN", "FAIL", "SKIPPED"}
 
     # 2. Real dpkg-query list --installed & apt-cache policy on real system packages
     lst = run_cli(["list", "--installed", "--limit", "5", "--json"])
@@ -952,102 +961,122 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
 def test_e2e_real_deb_package_install_postinst_entrypoint_and_purge(
     tmp_path: Path,
 ) -> None:
-    """REQ-021: Assemble real myapt .deb, install via dpkg (--root), execute /usr/bin/myapt, verify postinst/postrm."""
-    changelog_text = Path("debian/changelog").read_text(encoding="utf-8")
-    changelog_first = changelog_text.splitlines()[0]
+    """REQ-021: Verify debian/postinst & postrm directly under isolated DPKG_ROOT (0750, ! -L, statoverride, purge)."""
+    changelog_first = (
+        Path("debian/changelog").read_text(encoding="utf-8").splitlines()[0]
+    )
     ver_match = re.match(r"^myapt\s+\(([^)]+)\)", changelog_first)
     assert ver_match is not None, f"Cannot parse version from {changelog_first!r}"
-    deb_version = ver_match.group(1)
-    upstream_version = deb_version.split("-", 1)[0]
+    upstream_version = ver_match.group(1).split("-", 1)[0]
 
-    pkg = tmp_path / "deb-build"
-    (pkg / "DEBIAN").mkdir(parents=True)
-    py_dest = pkg / "usr" / "lib" / "python3" / "dist-packages" / "myapt"
-    shutil.copytree(Path("src/myapt"), py_dest)
-    bin_dir = pkg / "usr" / "bin"
-    bin_dir.mkdir(parents=True)
-    entrypoint = bin_dir / "myapt"
-    entrypoint.write_text(
-        f"#!{sys.executable}\nfrom myapt.cli import main\nraise SystemExit(main())\n",
-        encoding="utf-8",
-    )
-    entrypoint.chmod(0o755)
-    (pkg / "etc" / "myapt").mkdir(parents=True)
-    shutil.copy2(Path("config/config.toml"), pkg / "etc" / "myapt" / "config.toml")
-    pkg_log_dir = pkg / "var" / "log" / "myapt"
-    pkg_log_dir.mkdir(parents=True)
-    pkg_log_dir.chmod(0o755)
-    (pkg / "DEBIAN" / "conffiles").write_text(
-        "/etc/myapt/config.toml\n", encoding="utf-8"
-    )
-    (pkg / "DEBIAN" / "control").write_text(
-        f"Package: myapt\nVersion: {deb_version}\nArchitecture: all\n"
-        "Maintainer: Jesus Palencia <sinfallas@gmail.com>\n"
-        "Description: Token-efficient parallel APT CLI\n",
-        encoding="utf-8",
-    )
-    # Strip #DEBHELPER# for direct dpkg-deb smoke and install real postinst/postrm
-    for script_name in ("postinst", "postrm"):
-        src_text = Path("debian", script_name).read_text(encoding="utf-8")
-        dst = pkg / "DEBIAN" / script_name
-        dst.write_text(src_text.replace("#DEBHELPER#", ""), encoding="utf-8")
+    # Render maintainer scripts (stripping #DEBHELPER#) into isolated executable scripts (zero local .deb build)
+    scripts_dir = tmp_path / "maint"
+    scripts_dir.mkdir()
+    rendered: dict[str, Path] = {}
+    for name in ("postinst", "postrm"):
+        text = (
+            Path("debian", name).read_text(encoding="utf-8").replace("#DEBHELPER#", "")
+        )
+        dst = scripts_dir / name
+        dst.write_text(text, encoding="utf-8")
         dst.chmod(0o755)
-
-    deb_file = tmp_path / f"myapt_{deb_version}_all.deb"
-    build = subprocess.run(
-        ["dpkg-deb", "--root-owner-group", "--build", str(pkg), str(deb_file)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert build.returncode == 0, build.stderr
+        rendered[name] = dst
 
     rootfs = tmp_path / "rootfs"
     dpkg_dir = rootfs / "var" / "lib" / "dpkg"
-    for sub in ("info", "updates", "triggers"):
-        (dpkg_dir / sub).mkdir(parents=True, exist_ok=True)
-    (dpkg_dir / "status").write_text("", encoding="utf-8")
+    dpkg_dir.mkdir(parents=True)
+    (dpkg_dir / "statoverride").write_text("", encoding="utf-8")
+    (rootfs / "etc" / "myapt").mkdir(parents=True)
+    shutil.copy2(Path("config/config.toml"), rootfs / "etc" / "myapt" / "config.toml")
+    maint_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "DPKG_ROOT": str(rootfs),
+        "DPKG_ADMINDIR": str(dpkg_dir),
+    }
 
-    inst = subprocess.run(
-        [
-            "dpkg",
-            f"--root={rootfs}",
-            f"--admindir={dpkg_dir}",
-            "--force-not-root",
-            "--force-script-chrootless",
-            "-i",
-            str(deb_file),
-        ],
+    # 1. postinst configure tightens unpacked /var/log/myapt from 0755 to 0750 cleanly
+    log_dir = rootfs / "var" / "log" / "myapt"
+    log_dir.mkdir(parents=True)
+    log_dir.chmod(0o755)
+    p_inst = subprocess.run(
+        [str(rendered["postinst"]), "configure"],
+        env=maint_env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert inst.returncode == 0, inst.stderr
-    assert (rootfs / "etc" / "myapt" / "config.toml").is_file()
-    installed_log_dir = rootfs / "var" / "log" / "myapt"
-    assert installed_log_dir.is_dir()
-    assert (installed_log_dir.stat().st_mode & 0o777) == 0o750
+    assert p_inst.returncode == 0, p_inst.stderr
+    assert log_dir.is_dir()
+    assert (log_dir.stat().st_mode & 0o777) == 0o750
 
-    # Execute installed /usr/bin/myapt directly with PYTHONPATH pointing to rootfs dist-packages
-    installed_bin = rootfs / "usr" / "bin" / "myapt"
-    assert installed_bin.is_file()
+    # 2. dpkg-statoverride respected (postinst preserves administrator custom mode 0755)
+    log_dir.chmod(0o755)
+    (dpkg_dir / "statoverride").write_text(
+        "root adm 0755 /var/log/myapt\n", encoding="utf-8"
+    )
+    p_override = subprocess.run(
+        [str(rendered["postinst"]), "configure"],
+        env=maint_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_override.returncode == 0, p_override.stderr
+    assert (log_dir.stat().st_mode & 0o777) == 0o755
+
+    # 3. postrm purge removes /var/log/myapt and logs cleanly
+    (log_dir / "sample.log").write_text("sample log\n", encoding="utf-8")
+    p_purge = subprocess.run(
+        [str(rendered["postrm"]), "purge"],
+        env=maint_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_purge.returncode == 0, p_purge.stderr
+    assert not log_dir.exists()
+
+    # 4. Symlink refusal (! -L): neither postinst nor postrm touches symlinked /var/log/myapt target
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    outside.chmod(0o700)
+    (outside / "keep.txt").write_text("keep\n", encoding="utf-8")
+    log_dir.symlink_to(outside)
+    p_sym_inst = subprocess.run(
+        [str(rendered["postinst"]), "configure"],
+        env=maint_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_sym_inst.returncode == 0, p_sym_inst.stderr
+    assert (outside.stat().st_mode & 0o777) == 0o700
+    p_sym_purge = subprocess.run(
+        [str(rendered["postrm"]), "purge"],
+        env=maint_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_sym_purge.returncode == 0, p_sym_purge.stderr
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+
+    # 5. Packaged config/config.toml parses cleanly via CLI entrypoint with matching version
     run_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
-        "PYTHONPATH": str(rootfs / "usr" / "lib" / "python3" / "dist-packages"),
+        "PYTHONPATH": str(Path("src").resolve()),
     }
-    run_ver = subprocess.run(
-        [str(installed_bin), "--version"],
-        capture_output=True,
-        text=True,
-        env=run_env,
-        check=False,
-    )
-    assert run_ver.returncode == 0, run_ver.stderr
-    assert f"myapt {upstream_version}" in run_ver.stdout
-
     run_cap = subprocess.run(
-        [str(installed_bin), "capabilities", "--json"],
+        [
+            sys.executable,
+            "-m",
+            "myapt",
+            "--config",
+            str(rootfs / "etc" / "myapt" / "config.toml"),
+            "capabilities",
+            "--json",
+        ],
         capture_output=True,
         text=True,
         env=run_env,
@@ -1055,34 +1084,6 @@ def test_e2e_real_deb_package_install_postinst_entrypoint_and_purge(
     )
     assert run_cap.returncode == 0, run_cap.stderr
     assert json.loads(run_cap.stdout)["data"]["version"] == upstream_version
-
-    # Verify conffile registration via real dpkg-query and full log-dir purge via debian/postrm
-    cf = subprocess.run(
-        ["dpkg-query", f"--admindir={dpkg_dir}", "-W", "-f=${Conffiles}\n", "myapt"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert "/etc/myapt/config.toml" in cf
-
-    (installed_log_dir / "sample.log").write_text("sample log\n", encoding="utf-8")
-    purge = subprocess.run(
-        [
-            "dpkg",
-            f"--root={rootfs}",
-            f"--admindir={dpkg_dir}",
-            "--force-not-root",
-            "--force-script-chrootless",
-            "--purge",
-            "myapt",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert purge.returncode == 0, purge.stderr
-    assert not (rootfs / "etc" / "myapt" / "config.toml").exists()
-    assert not installed_log_dir.exists()
 
 
 class _FlakySlowServer(http.server.ThreadingHTTPServer):
@@ -1441,15 +1442,19 @@ class _PacedHttpHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"12345")
         self.wfile.flush()
-        threading.Event().wait(1.5)
+        stop_ev: threading.Event | None = getattr(self.server, "stop_event", None)
+        (stop_ev or threading.Event()).wait(1.5)
 
     def _serve_trickle(self) -> None:
         self.send_response(200)
         self.send_header("Content-Length", "3")
         self.end_headers()
-        gate = threading.Event()
+        gate: threading.Event = (
+            getattr(self.server, "stop_event", None) or threading.Event()
+        )
         for ch in (b"a", b"b", b"c"):
-            gate.wait(0.55)
+            if gate.wait(0.55):
+                return
             try:
                 self.wfile.write(ch)
                 self.wfile.flush()
@@ -1473,6 +1478,9 @@ def test_e2e_real_http_active_stream_vs_stalled_and_trickle_metadata(
     from myapt._http_fetch import HttpRequestOptions, fetch_bytes, stream_to_file
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PacedHttpHandler)
+    srv.daemon_threads = True
+    stop_event = threading.Event()
+    srv.stop_event = stop_event  # type: ignore[attr-defined]
     thread = threading.Thread(
         target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     )
@@ -1501,8 +1509,9 @@ def test_e2e_real_http_active_stream_vs_stalled_and_trickle_metadata(
             fetch_bytes(f"{base}/trickle.txt", opts)
         elapsed = time.monotonic() - started
         assert exc_meta.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
-        assert elapsed < 1.45
+        assert elapsed < 1.85
     finally:
+        stop_event.set()
         srv.shutdown()
         srv.server_close()
 

@@ -8,6 +8,6 @@
 
 ## ⏳ Post-Release Follow-Up
 - [x] Certified `v0.2.0` (`0.2.0-1`) release cut on `origin/main` + tag `v0.2.0` and Launchpad PPA `ppa:sinfallas/stuff` (`bzr/myapt`).
-- [ ] Update sibling `myapt-lab` (`../myapt-lab/harness/verify-lab.py:L242`) from hardcoded `"0.1.0"` to dynamic version detection and add `hold`/`unhold` lab scenarios.
+- [x] Updated sibling `myapt-lab` (`../myapt-lab@4edacf2`) to dynamic `myapt.__version__` detection and added `hold`/`unhold` + `trixie`/`resolute` scenarios (`35/35`).
 - [ ] Verify remote Launchpad PPA `ppa:sinfallas/stuff` recipe builds for `0.2.0-1` on Ubuntu `24.04` (`noble`) and `26.04` (`resolute`).
-- [ ] Update `docs-11x` and `ops-11x-website` proposals for `v0.2.0` (`hold`/`unhold`/`list --held`).
+- [x] Updated `docs-11x` (`website/docs/myapt/{index,commands}.md`) and `ops-11x-website` (`updatesCatalog.ts`) for `v0.2.0` (`hold`/`unhold`/`list --held`).

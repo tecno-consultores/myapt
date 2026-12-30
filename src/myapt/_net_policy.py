@@ -115,10 +115,16 @@ def is_private_lan(addr: IPAddress) -> bool:
     return addr in _IPV6_ULA
 
 
+def _is_forbidden_ipv6(addr: IPAddress) -> bool:
+    return isinstance(addr, ipaddress.IPv6Address) and (
+        addr.is_site_local or addr.scope_id is not None
+    )
+
+
 def _is_always_forbidden(addr: IPAddress) -> bool:
-    if is_metadata_or_link_local(addr) or addr.is_unspecified or addr.is_multicast:
+    if is_metadata_or_link_local(addr) or addr.is_unspecified:
         return True
-    return _has_forbidden_teredo(addr)
+    return addr.is_multicast or _is_forbidden_ipv6(addr) or _has_forbidden_teredo(addr)
 
 
 def _is_ip_allowed(addr: IPAddress, policy: NetPolicy) -> bool:
@@ -131,9 +137,19 @@ def _is_ip_allowed(addr: IPAddress, policy: NetPolicy) -> bool:
     return addr.is_global and not addr.is_reserved
 
 
+def _reject_scoped_ipv6(raw_addr: IPAddress) -> None:
+    if isinstance(raw_addr, ipaddress.IPv6Address) and raw_addr.scope_id is not None:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Blocked scoped IPv6 address: {raw_addr}",
+            data={"blocked_ip": str(raw_addr)},
+        )
+
+
 def validate_ip_address(ip_str: str, policy: NetPolicy) -> IPAddress:
     """Validate a single IP against anti-SSRF rules, raising exit 4 if blocked."""
     raw_addr = _parse_ip(ip_str)
+    _reject_scoped_ipv6(raw_addr)
     addr = _unwrap_addr(raw_addr)
     if _is_always_forbidden(addr):
         raise MyAptError(

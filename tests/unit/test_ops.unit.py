@@ -877,3 +877,47 @@ def test_req014_op_fix_dpkg_dep_only_proceeds_but_lock_and_postinst_fail(
             op_fix(cfg, env=fail_env)
         assert exc_fatal.value.exit_code == ExitCode.GENERIC_ERROR
         assert len(seen) == 1
+
+
+def test_req014_op_fix_dry_run_interrupted_and_zero_op_log_path(
+    tmp_path: Path,
+) -> None:
+    """REQ-014: op_fix --dry-run reports interrupted dpkg cleanly; 0-op upgrade & stdlib download-only emit log_path."""
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+
+    def _interrupted_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            list(spec.args),
+            100,
+            "",
+            "E: dpkg was interrupted, you must manually run 'dpkg --configure -a'.\n",
+        )
+
+    int_env = OpsEnv(
+        runner_env=RunnerEnv(
+            runner=_interrupted_runner,
+            which=lambda _c: None,
+            log_dir_override=tmp_path / "logs-int",
+        )
+    )
+    dry_fix = op_fix(cfg, dry_run=True, env=int_env)
+    assert dry_fix["dry_run"] is True
+    assert dry_fix["needs_dpkg_configure"] is True
+
+    # 0-op op_upgrade includes log_path == ""
+    noop_env = _make_ops_env(tmp_path / "noop-upg", [], {})
+    upg_noop = op_upgrade(UpgradeRequest(), cfg, env=noop_env)
+    assert upg_noop["upgraded"] == 0
+    assert upg_noop["log_path"] == ""
+
+    # stdlib --download-only includes log_path == ""
+    dl_only_env = _make_ops_env(
+        tmp_path / "dl-only",
+        [],
+        {"-s install": "Inst curl (8.5 Debian:13/trixie [amd64])\n"},
+    )
+    dl_res = op_install(
+        InstallRequest(("curl",), download_only=True), cfg, env=dl_only_env
+    )
+    assert dl_res["download_only"] is True
+    assert dl_res["log_path"] == ""

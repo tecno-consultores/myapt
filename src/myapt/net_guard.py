@@ -8,9 +8,10 @@ import base64
 import http.client
 import socket
 import ssl
+import time
 import urllib.parse
 import urllib.request
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,15 +55,27 @@ class _PinConfig:
     ssl_context: ssl.SSLContext
 
 
+def _remaining_timeout(deadline: float | None, timeout: float | None) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise TimeoutError(f"Connection timed out after {timeout}s")
+    return remaining
+
+
 def _dial_candidates(
     ips: list[str],
     port: int,
     timeout: float | None,
 ) -> socket.socket:
-    last_exc = OSError("No candidate IPs to dial")
+    last_exc: OSError = OSError("No candidate IPs to dial")
+    deadline = None if timeout is None else time.monotonic() + timeout
     for ip_str in ips:
         try:
-            return socket.create_connection((ip_str, port), timeout)
+            return socket.create_connection(
+                (ip_str, port), _remaining_timeout(deadline, timeout)
+            )
         except OSError as exc:
             last_exc = exc
     raise last_exc
@@ -184,9 +197,11 @@ def _strip_sensitive_redirect_headers(
         _pop_header_ci(req.unredirected_hdrs, "authorization")
 
 
-def _proxy_hostport(parsed: urllib.parse.SplitResult) -> str:
-    netloc = parsed.netloc
-    return netloc.rsplit("@", 1)[1] if "@" in netloc else netloc
+def _proxy_hostport(parsed: urllib.parse.SplitResult, proxy_type: str = "http") -> str:
+    host = parsed.hostname or ""
+    host_part = f"[{host}]" if ":" in host else host
+    port = parsed.port or (443 if proxy_type == "https" else 80)
+    return f"{host_part}:{port}"
 
 
 def _proxy_basic_auth(parsed: urllib.parse.SplitResult) -> str | None:
@@ -238,7 +253,9 @@ class _StrictProxyHandler(urllib.request.ProxyHandler):
         proxy_type = parsed.scheme.lower() or orig_type
         _reject_unsupported_proxy_tunnel(orig_type, proxy_type)
         _attach_proxy_auth(req, parsed)
-        req.set_proxy(urllib.parse.unquote(_proxy_hostport(parsed)), proxy_type)
+        req.set_proxy(
+            urllib.parse.unquote(_proxy_hostport(parsed, proxy_type)), proxy_type
+        )
         if orig_type in {proxy_type, "https"}:
             return None
         timeout: Any = getattr(req, "timeout", socket.getdefaulttimeout())
@@ -254,11 +271,18 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         *,
         resolver: DnsResolver | None = None,
         skip_dns_for_proxy: bool = False,
+        proxy_schemes: frozenset[str] = frozenset(),
     ) -> None:
         self._policy = policy
         self._resolver = resolver
         self._skip_dns = skip_dns_for_proxy
+        self._proxy_schemes = proxy_schemes
         self._hops = 0
+
+    def _should_skip_dns(self, newurl: str) -> bool:
+        if self._proxy_schemes:
+            return urllib.parse.urlsplit(newurl).scheme.lower() in self._proxy_schemes
+        return self._skip_dns
 
     def redirect_request(  # noqa: PLR0913
         self,
@@ -279,7 +303,7 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             newurl,
             self._policy,
             resolver=self._resolver,
-            skip_dns_for_proxy=self._skip_dns,
+            skip_dns_for_proxy=self._should_skip_dns(newurl),
         )
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
@@ -295,21 +319,36 @@ def _proxy_policy_for(policy: NetPolicy) -> NetPolicy:
     )
 
 
+def _filter_scheme_proxies(mapping: Mapping[str, str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, val in mapping.items():
+        low = key.lower()
+        if low in {"http", "https"} and val:
+            out[low] = val
+    return out
+
+
+def _normalize_proxy_input(proxy_url: str | Mapping[str, str]) -> dict[str, str]:
+    if isinstance(proxy_url, Mapping):
+        return _filter_scheme_proxies(proxy_url)
+    return {"http": proxy_url, "https": proxy_url} if proxy_url else {}
+
+
 def _resolve_proxy_map(
-    proxy_url: str,
+    proxy_url: str | Mapping[str, str],
     proxy_policy: NetPolicy,
     resolver: DnsResolver | None,
 ) -> dict[str, str]:
-    if not proxy_url:
-        return {}
-    validate_url(proxy_url, proxy_policy, resolver=resolver)
-    return {"http": proxy_url, "https": proxy_url}
+    raw_map = _normalize_proxy_input(proxy_url)
+    for target in set(raw_map.values()):
+        validate_url(target, proxy_policy, resolver=resolver)
+    return raw_map
 
 
 def build_safe_opener(
     policy: NetPolicy,
     *,
-    proxy_url: str = "",
+    proxy_url: str | Mapping[str, str] = "",
     resolver: DnsResolver | None = None,
     ssl_context: ssl.SSLContext | None = None,
 ) -> urllib.request.OpenerDirector:
@@ -317,15 +356,24 @@ def build_safe_opener(
     context = ssl.create_default_context() if ssl_context is None else ssl_context
     proxy_policy = _proxy_policy_for(policy)
     proxy_map = _resolve_proxy_map(proxy_url, proxy_policy, resolver)
-    conn_policy = proxy_policy if proxy_map else policy
-    pin = _PinConfig(policy=conn_policy, resolver=resolver, ssl_context=context)
+    http_pin = _PinConfig(
+        policy=proxy_policy if "http" in proxy_map else policy,
+        resolver=resolver,
+        ssl_context=context,
+    )
+    https_pin = _PinConfig(
+        policy=proxy_policy if "https" in proxy_map else policy,
+        resolver=resolver,
+        ssl_context=context,
+    )
     handlers: list[urllib.request.BaseHandler] = [
-        _SafeHTTPHandler(pin),
-        _SafeHTTPSHandler(pin),
+        _SafeHTTPHandler(http_pin),
+        _SafeHTTPSHandler(https_pin),
         SafeRedirectHandler(
             policy,
             resolver=resolver,
             skip_dns_for_proxy=bool(proxy_map),
+            proxy_schemes=frozenset(proxy_map),
         ),
         _StrictProxyHandler(proxy_map),
     ]

@@ -49,6 +49,23 @@ def _parse_stanza_fields(stanza: str) -> dict[str, str]:
     return fields
 
 
+_APT_BOOL_TRUE: frozenset[str] = frozenset({"yes", "true", "with", "1", "on", "enable"})
+_APT_BOOL_FALSE: frozenset[str] = frozenset(
+    {"no", "false", "without", "0", "off", "disable"}
+)
+
+
+def _apt_string_to_bool(raw: str | None, *, default: bool) -> bool:
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in _APT_BOOL_TRUE:
+        return True
+    if cleaned in _APT_BOOL_FALSE:
+        return False
+    return default
+
+
 def _normalize_signed_by(raw: str | None) -> str | None:
     if not raw:
         return None
@@ -69,8 +86,8 @@ def parse_deb822_stanza(stanza: str, file_path: Path) -> RepoEntry | None:
         suites=tuple(fields.get("suites", "").split()),
         components=tuple(fields.get("components", "").split()),
         signed_by=_normalize_signed_by(fields.get("signed-by")),
-        trusted_yes=fields.get("trusted", "").lower() == "yes",
-        enabled=fields.get("enabled", "yes").lower() != "no",
+        trusted_yes=_apt_string_to_bool(fields.get("trusted"), default=False),
+        enabled=_apt_string_to_bool(fields.get("enabled"), default=True),
         managed_by_myapt=file_path.name.startswith("myapt-"),
     )
 
@@ -118,8 +135,9 @@ def parse_legacy_line(line: str, file_path: Path) -> RepoEntry | None:
         suites=(tokens[1],),
         components=tuple(tokens[2:]),
         signed_by=_extract_legacy_option(opts_str, "signed-by"),
-        trusted_yes=(_extract_legacy_option(opts_str, "trusted") or "").lower()
-        == "yes",
+        trusted_yes=_apt_string_to_bool(
+            _extract_legacy_option(opts_str, "trusted"), default=False
+        ),
         enabled=True,
         managed_by_myapt=file_path.name.startswith("myapt-"),
     )

@@ -335,7 +335,17 @@ _DPKG_STATE_FMT = (
 
 
 def _dpkg_admindir_args(extra_dpkg_args: Sequence[str]) -> list[str]:
-    return [arg for arg in extra_dpkg_args if arg.startswith("--admindir")]
+    result: list[str] = []
+    idx = 0
+    while idx < len(extra_dpkg_args):
+        arg = extra_dpkg_args[idx]
+        if arg.startswith("--admindir="):
+            result.append(arg)
+        elif arg == "--admindir" and idx + 1 < len(extra_dpkg_args):
+            result.extend((arg, extra_dpkg_args[idx + 1]))
+            idx += 1
+        idx += 1
+    return result
 
 
 def _parse_dpkg_state_rows(stdout: str) -> list[tuple[str, str, str, str]]:

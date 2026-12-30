@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import http.server
+import socket
 import threading
 import urllib.request
 from collections.abc import Iterator
@@ -738,3 +739,136 @@ def test_req009_https_target_via_https_proxy_fails_closed(
     assert exc_tls.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
     assert "TLS-in-TLS" in exc_tls.value.message
     assert dialed is False
+
+
+def test_req009_ipv6_site_local_scoped_default_proxy_port_and_shared_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-009 / REQ-006: Block fec0::/10 & scoped IPv6, include default proxy port, enforce shared dial deadline."""
+    from myapt.net_guard import _dial_candidates, _proxy_hostport
+
+    for bad_ip in ("fec0::1", "2606:4700:4700::1111%eth0"):
+        with pytest.raises(MyAptError) as exc_v6:
+            validate_ip_address(bad_ip, GLOBAL_HTTPS_POLICY)
+        assert exc_v6.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    assert (
+        _proxy_hostport(urllib.parse.urlsplit("http://10.0.0.5"), "http")
+        == "10.0.0.5:80"
+    )
+    assert (
+        _proxy_hostport(urllib.parse.urlsplit("https://10.0.0.5"), "https")
+        == "10.0.0.5:443"
+    )
+    assert (
+        _proxy_hostport(urllib.parse.urlsplit("http://[fd00::1]"), "http")
+        == "[fd00::1]:80"
+    )
+
+    # Per-scheme proxies preserve DIRECT on HTTPS during http->https redirects
+    opener = build_safe_opener(
+        NetPolicy(require_https=False, allow_private_lan=True),
+        proxy_url={"http": "http://10.0.0.5:3142", "https": ""},
+        resolver=lambda _h, _p: ["93.184.216.34"],
+    )
+    proxy_handler = next(
+        h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)
+    )
+    assert proxy_handler.proxies == {"http": "http://10.0.0.5:3142"}
+
+    # Shared monotonic deadline prevents multiplying timeout across N dead IPs
+    clock = [0.0]
+
+    def _fake_monotonic() -> float:
+        return clock[0]
+
+    def _slow_dial(_addr: tuple[str, int], rem: float | None) -> socket.socket:
+        assert rem is not None
+        assert rem > 0.0
+        clock[0] += 0.6
+        raise OSError("refused")
+
+    monkeypatch.setattr("myapt.net_guard.time.monotonic", _fake_monotonic)
+    monkeypatch.setattr("myapt.net_guard.socket.create_connection", _slow_dial)
+    with pytest.raises(TimeoutError):
+        _dial_candidates(["93.184.216.34", "93.184.216.35", "93.184.216.36"], 443, 1.0)
+
+
+def test_req009_url_origin_redirect_headers_proxy_map_and_dial_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-009: Verify _url_origin, redirect header stripping, proxy map normalization, and _dial_candidates edges."""
+    from myapt.net_guard import (
+        SafeRedirectHandler,
+        _dial_candidates,
+        _normalize_proxy_input,
+        _SafeHTTPHandler,
+        _SafeHTTPSHandler,
+        _strip_sensitive_redirect_headers,
+        _url_origin,
+    )
+
+    assert _url_origin("HTTP://Example.COM/a") == ("http", "example.com", 80)
+    assert _url_origin("HTTPS://Example.COM/a") == ("https", "example.com", 443)
+    assert _url_origin("http://Example.COM:8080/a") == ("http", "example.com", 8080)
+
+    req_same = urllib.request.Request("http://example.com/a")
+    req_same.add_header("Authorization", "Bearer tok")
+    req_same.add_header("Proxy-Authorization", "Basic p1")
+    req_same.add_unredirected_header("Proxy-authorization", "Basic p2")
+    _strip_sensitive_redirect_headers(
+        req_same, "http://example.com:80/a", "http://EXAMPLE.COM/b"
+    )
+    assert req_same.get_header("Authorization") == "Bearer tok"
+    assert req_same.get_header("Proxy-authorization") is None
+    assert "Proxy-authorization" not in req_same.unredirected_hdrs
+
+    req_cross = urllib.request.Request("https://a.example/x")
+    req_cross.add_header("Authorization", "Bearer secret")
+    req_cross.add_unredirected_header("Authorization", "Bearer unred")
+    _strip_sensitive_redirect_headers(
+        req_cross, "https://a.example:443/x", "https://a.example:8443/y"
+    )
+    assert req_cross.get_header("Authorization") is None
+    assert "Authorization" not in req_cross.unredirected_hdrs
+
+    assert _normalize_proxy_input("") == {}
+    assert _normalize_proxy_input("http://10.0.0.5:3142") == {
+        "http": "http://10.0.0.5:3142",
+        "https": "http://10.0.0.5:3142",
+    }
+    assert _normalize_proxy_input(
+        {
+            "HTTP": "http://10.0.0.5:3142",
+            "HTTPS": "",
+            "FTP": "http://10.0.0.9:21",
+        }
+    ) == {"http": "http://10.0.0.5:3142"}
+
+    # build_safe_opener splits pin policies per scheme when only HTTP is proxied
+    opener = build_safe_opener(
+        NetPolicy(require_https=False, allow_private_lan=False, allow_loopback=False),
+        proxy_url={"http": "http://93.184.216.34:3142", "https": ""},
+        resolver=lambda _h, _p: ["93.184.216.34"],
+    )
+    http_h = next(h for h in opener.handlers if isinstance(h, _SafeHTTPHandler))
+    https_h = next(h for h in opener.handlers if isinstance(h, _SafeHTTPSHandler))
+    redir_h = next(h for h in opener.handlers if isinstance(h, SafeRedirectHandler))
+    assert http_h._pin.policy.require_https is False
+    assert https_h._pin.policy.allow_loopback is False
+    assert redir_h._should_skip_dns("http://deb.debian.org/a") is True
+    assert redir_h._should_skip_dns("https://deb.debian.org/a") is False
+
+    # _dial_candidates with empty list and with timeout=None
+    with pytest.raises(OSError, match="No candidate IPs to dial"):
+        _dial_candidates([], 443, 1.0)
+    seen_timeouts: list[float | None] = []
+    sentinel = object()
+
+    def _ok_dial(_addr: tuple[str, int], rem: float | None) -> object:
+        seen_timeouts.append(rem)
+        return sentinel
+
+    monkeypatch.setattr("myapt.net_guard.socket.create_connection", _ok_dial)
+    assert _dial_candidates(["93.184.216.34"], 443, None) is sentinel
+    assert seen_timeouts == [None]

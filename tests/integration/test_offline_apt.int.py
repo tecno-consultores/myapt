@@ -34,6 +34,8 @@ def _build_real_deb(
     name: str,
     version: str,
     depends: str = "",
+    recommends: str = "",
+    conflicts: str = "",
     postinst: str = "",
 ) -> Path:
     pkg_root = work_dir / f"{name}_{version}"
@@ -53,6 +55,10 @@ def _build_real_deb(
     ]
     if depends:
         control_lines.append(f"Depends: {depends}")
+    if recommends:
+        control_lines.append(f"Recommends: {recommends}")
+    if conflicts:
+        control_lines.append(f"Conflicts: {conflicts}")
     (debian_dir / "control").write_text(
         "\n".join(control_lines) + "\n", encoding="utf-8"
     )
@@ -111,6 +117,8 @@ def _generate_repo_metadata(repo_dir: Path, debs: list[Path]) -> None:
 
 class _RepoServer(http.server.ThreadingHTTPServer):
     repo_root: Path
+    required_auth: str | None
+    auth_ok_hits: int
 
 
 class _RepoHandler(http.server.BaseHTTPRequestHandler):
@@ -120,13 +128,28 @@ class _RepoHandler(http.server.BaseHTTPRequestHandler):
         _ = (format, args)
 
     def _target(self) -> Path | None:
-        rel = self.path.lstrip("/")
+        rel = self.path.split("?", 1)[0].lstrip("/")
         if not rel or ".." in rel:
             return None
         path = (self.server.repo_root / rel).resolve()
         return path if path.is_file() else None
 
+    def _check_auth(self) -> bool:
+        expected = self.server.required_auth
+        if expected is None:
+            return True
+        if self.headers.get("Authorization") != expected:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="myapt-test"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+        self.server.auth_ok_hits += 1
+        return True
+
     def do_HEAD(self) -> None:
+        if not self._check_auth():
+            return
         target = self._target()
         if target is None:
             self.send_response(404)
@@ -137,27 +160,15 @@ class _RepoHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         self.end_headers()
 
-    def _serve_range(self, data: bytes, rng: str) -> None:
-        start_s, end_s = rng[6:].split("-", 1)
-        start, end = int(start_s), int(end_s)
-        chunk = data[start : end + 1]
-        self.send_response(206)
-        self.send_header("Content-Length", str(len(chunk)))
-        self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
-        self.end_headers()
-        self.wfile.write(chunk)
-
     def do_GET(self) -> None:
+        if not self._check_auth():
+            return
         target = self._target()
         if target is None:
             self.send_response(404)
             self.end_headers()
             return
         data = target.read_bytes()
-        rng = self.headers.get("Range")
-        if rng and rng.startswith("bytes="):
-            self._serve_range(data, rng)
-            return
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Accept-Ranges", "bytes")
@@ -169,12 +180,34 @@ class _RepoHandler(http.server.BaseHTTPRequestHandler):
 def _serve_apt_repo(repo_root: Path) -> Iterator[str]:
     server = _RepoServer(("127.0.0.1", 0), _RepoHandler)
     server.repo_root = repo_root
+    server.required_auth = None
+    server.auth_ok_hits = 0
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     )
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@contextmanager
+def _serve_auth_apt_repo(
+    repo_root: Path,
+    required_auth: str,
+) -> Iterator[tuple[str, _RepoServer]]:
+    server = _RepoServer(("127.0.0.1", 0), _RepoHandler)
+    server.repo_root = repo_root
+    server.required_auth = required_auth
+    server.auth_ok_hits = 0
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", server
     finally:
         server.shutdown()
         server.server_close()
@@ -247,6 +280,15 @@ def _create_isolated_apt_env(
     resolved_auth_dir = (
         tmp_path / "no-auth.d" if auth_conf_dir is None else auth_conf_dir
     )
+    if auth_conf_dir is not None:
+        extra_apt.extend(
+            [
+                "-o",
+                f"Dir::Etc::netrc={tmp_path / 'no-auth'}",
+                "-o",
+                f"Dir::Etc::netrcparts={auth_conf_dir}",
+            ]
+        )
     ops_env = OpsEnv(
         runner_env=RunnerEnv(
             which=lambda _c: None,
@@ -297,7 +339,9 @@ def test_req006_req008_req013_req014_real_offline_apt_install_clean_remove(
         assert Path(upd["log_path"]).is_file()
 
         # 2. Real read-only plan (0 disk writes in rootfs)
-        def _extra_sim_runner(spec):  # type: ignore[no-untyped-def]
+        def _extra_sim_runner(
+            spec: AptCommandSpec,
+        ) -> subprocess.CompletedProcess[str]:
             patched = type(spec)(
                 args=(spec.args[0], *ops_env.extra_apt_args, *spec.args[1:]),
                 timeout_sec=spec.timeout_sec,
@@ -372,7 +416,9 @@ def test_req008_real_offline_apt_sha256_corruption_blocks_dpkg(tmp_path: Path) -
 def test_req006_real_offline_apt_native_fallback_via_auth_conf(
     tmp_path: Path,
 ) -> None:
-    """REQ-006: Matching auth.conf.d host delegates real apt-get install without --no-download."""
+    """REQ-006: Real HTTP 401 Basic Auth + Dir::Etc::netrcparts proves end-to-end auth.conf.d fallback."""
+    import base64
+
     repo_dir = tmp_path / "repo"
     pool_dir = repo_dir / "pool"
     pool_dir.mkdir(parents=True)
@@ -382,8 +428,9 @@ def test_req006_real_offline_apt_native_fallback_via_auth_conf(
 
     auth_dir = tmp_path / "auth.conf.d"
     auth_dir.mkdir()
-    (auth_dir / "10-local.conf").write_text(
-        "machine 127.0.0.1 login demo password demo-pass\n", encoding="utf-8"
+    secret_pw = "demo-auth-secret-pass"
+    expected_auth = "Basic " + base64.b64encode(f"demo:{secret_pw}".encode()).decode(
+        "ascii"
     )
 
     recorded: list[tuple[str, ...]] = []
@@ -392,7 +439,13 @@ def test_req006_real_offline_apt_native_fallback_via_auth_conf(
         recorded.append(spec.args)
         return default_subprocess_runner(spec)
 
-    with _serve_apt_repo(repo_dir) as repo_url:
+    with _serve_auth_apt_repo(repo_dir, expected_auth) as (repo_url, srv):
+        auth_file = auth_dir / "10-local.conf"
+        auth_file.write_text(
+            f"machine http://127.0.0.1:{srv.server_port} login demo password {secret_pw}\n",
+            encoding="utf-8",
+        )
+        auth_file.chmod(0o600)
         base_env, rootfs, cfg = _create_isolated_apt_env(
             tmp_path / "sys", repo_url, auth_conf_dir=auth_dir
         )
@@ -411,6 +464,8 @@ def test_req006_real_offline_apt_native_fallback_via_auth_conf(
         inst = op_install(InstallRequest(("myapt-native-demo",)), cfg, env=ops_env)
         assert inst["installed"] == 1
         assert inst["download_engine"] == "apt-native"
+        assert inst["download_bytes"] > 0
+        assert srv.auth_ok_hits >= 2
         assert (
             rootfs / "usr" / "share" / "myapt-demo" / "myapt-native-demo.txt"
         ).read_text(encoding="utf-8") == "myapt-native-demo=1.0.0\n"
@@ -418,6 +473,7 @@ def test_req006_real_offline_apt_native_fallback_via_auth_conf(
         assert "-y" in install_cmd
         assert "--no-download" not in install_cmd
         assert install_cmd[-3:] == ("install", "--", "myapt-native-demo")
+        assert secret_pw not in Path(inst["log_path"]).read_text(encoding="utf-8")
         assert not list(ops_env.download_env.cache_dir.glob(".myapt-staging-*"))
 
 
@@ -460,3 +516,94 @@ def test_req014_real_offline_apt_failing_postinst_fail_verbose(
         hints_blob = " ".join(exc.value.hints)
         assert "myapt fix" in hints_blob
         assert str(log_path) in hints_blob
+
+
+@pytest.mark.integration
+def test_req014_req017_real_offline_conflicts_guardrail_download_only_and_no_recommends(
+    tmp_path: Path,
+) -> None:
+    """REQ-014 / REQ-017: Unmocked Conflicts: removal block, --allow-removals, --download-only, --no-recommends."""
+    from myapt.models import SafetyConfig
+
+    repo_dir = tmp_path / "repo"
+    pool_dir = repo_dir / "pool"
+    pool_dir.mkdir(parents=True)
+    build_dir = tmp_path / "build"
+    deb_opt = _build_real_deb(build_dir, name="myapt-opt-rec", version="1.0.0")
+    deb_old = _build_real_deb(
+        build_dir,
+        name="myapt-old-svc",
+        version="1.0.0",
+        recommends="myapt-opt-rec",
+    )
+    deb_new = _build_real_deb(
+        build_dir,
+        name="myapt-new-svc",
+        version="1.0.0",
+        conflicts="myapt-old-svc",
+    )
+    for deb in (deb_opt, deb_old, deb_new):
+        (pool_dir / deb.name).write_bytes(deb.read_bytes())
+    _generate_repo_metadata(repo_dir, [deb_opt, deb_old, deb_new])
+
+    with _serve_apt_repo(repo_dir) as repo_url:
+        ops_env, rootfs, base_cfg = _create_isolated_apt_env(tmp_path / "sys", repo_url)
+        cfg = MyAptConfig(
+            logging=base_cfg.logging,
+            safety=SafetyConfig(protected_packages=("myapt-old-svc",)),
+        )
+        op_update(cfg, env=ops_env)
+
+        # 1. --download-only caches deb without installing into rootfs
+        dl_only = op_install(
+            InstallRequest(("myapt-old-svc",), download_only=True, no_recommends=True),
+            cfg,
+            env=ops_env,
+        )
+        assert dl_only["download_only"] is True
+        assert dl_only["log_path"] == ""
+        assert (ops_env.download_env.cache_dir / deb_old.name).is_file()
+        assert not (
+            rootfs / "usr" / "share" / "myapt-demo" / "myapt-old-svc.txt"
+        ).exists()
+
+        # 2. --no-recommends installs myapt-old-svc WITHOUT myapt-opt-rec
+        inst_old = op_install(
+            InstallRequest(("myapt-old-svc",), no_recommends=True), cfg, env=ops_env
+        )
+        assert inst_old["installed"] == 1
+        assert (rootfs / "usr" / "share" / "myapt-demo" / "myapt-old-svc.txt").exists()
+        assert not (
+            rootfs / "usr" / "share" / "myapt-demo" / "myapt-opt-rec.txt"
+        ).exists()
+
+        # 3. Installing conflicting package triggers REAL REQ-017 protected/removal exit 6 before dpkg
+        with pytest.raises(MyAptError) as exc_prot:
+            op_install(InstallRequest(("myapt-new-svc",)), cfg, env=ops_env)
+        assert exc_prot.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+        assert exc_prot.value.data["guardrail"] == "protected_packages"
+
+        with pytest.raises(MyAptError) as exc_rem:
+            op_install(
+                InstallRequest(("myapt-new-svc",), allow_protected=True),
+                cfg,
+                env=ops_env,
+            )
+        assert exc_rem.value.exit_code == ExitCode.GUARDRAIL_BLOCKED
+        assert exc_rem.value.data["guardrail"] == "unexpected_removals"
+        assert "myapt-old-svc" in exc_rem.value.data["to_remove"]
+
+        # 4. Explicit --allow-removals + --allow-protected allows conflicting swap cleanly
+        swapped = op_install(
+            InstallRequest(
+                ("myapt-new-svc",), allow_removals=True, allow_protected=True
+            ),
+            cfg,
+            env=ops_env,
+        )
+        assert swapped["installed"] == 1
+        assert swapped["removed"] == 1
+        assert (rootfs / "usr" / "share" / "myapt-demo" / "myapt-new-svc.txt").exists()
+        assert not (
+            rootfs / "usr" / "share" / "myapt-demo" / "myapt-old-svc.txt"
+        ).exists()

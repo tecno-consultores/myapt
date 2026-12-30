@@ -380,13 +380,26 @@ def _valid_max_bytes_str(raw: str | None) -> int | None:
     return val if _MAX_BYTES_MIN <= val <= _MAX_BYTES_MAX else None
 
 
+def _iter_option_tokens(argv: Sequence[str]) -> list[tuple[int, str]]:
+    tokens: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--":
+            break
+        tokens.append((idx, tok))
+        idx += 2 if tok in _VALUE_FLAGS else 1
+    return tokens
+
+
 def parse_early_max_bytes(argv: Sequence[str]) -> int:
-    """Pre-scan argv for a valid `--max-bytes` before argparse error handling."""
-    for idx in range(len(argv)):
+    """Pre-scan argv for the last valid `--max-bytes` before `--`."""
+    found = 4096
+    for idx, _tok in _iter_option_tokens(argv):
         parsed = _valid_max_bytes_str(_extract_max_bytes_raw(argv, idx))
         if parsed is not None:
-            return parsed
-    return 4096
+            found = parsed
+    return found
 
 
 def early_json_options(
@@ -394,26 +407,31 @@ def early_json_options(
     env: Mapping[str, str],
 ) -> GlobalOptions:
     """Extract lightweight global output flags before full config/arg parsing."""
-    cli_json = "--json" in argv
+    flag_set = {tok for _idx, tok in _iter_option_tokens(argv)}
+    cli_json = "--json" in flag_set
     return GlobalOptions(
         json_output=is_json_mode(cli_json, env),
-        pretty="--pretty" in argv,
-        quiet_ok="--quiet-ok" in argv,
+        pretty="--pretty" in flag_set,
+        quiet_ok="--quiet-ok" in flag_set,
         max_bytes=parse_early_max_bytes(argv),
-        no_color="--no-color" in argv,
+        no_color="--no-color" in flag_set,
     )
+
+
+_TWO_WORD_ROOTS: frozenset[str] = frozenset({"ppa", "repo"})
+
+
+def _extract_positionals(raw_argv: Sequence[str]) -> list[str]:
+    return [
+        tok for _idx, tok in _iter_option_tokens(raw_argv) if not tok.startswith("-")
+    ]
 
 
 def guess_command(raw_argv: Sequence[str]) -> str:
     """Best-effort command token extraction from raw argv for early error envelopes."""
-    skip_next = False
-    for token in raw_argv:
-        if skip_next:
-            skip_next = False
-            continue
-        if token in _VALUE_FLAGS:
-            skip_next = True
-            continue
-        if not token.startswith("-"):
-            return token
-    return "cli"
+    positionals = _extract_positionals(raw_argv)
+    if not positionals:
+        return "cli"
+    if positionals[0] in _TWO_WORD_ROOTS and len(positionals) >= 2:
+        return f"{positionals[0]} {positionals[1]}"
+    return positionals[0]

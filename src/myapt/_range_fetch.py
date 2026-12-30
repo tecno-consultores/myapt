@@ -9,6 +9,7 @@ import shutil
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -92,19 +93,33 @@ def _is_valid_range_chunk(
     )
 
 
+@dataclass(frozen=True)
+class _RangeChunkJob:
+    url: str
+    part_path: Path
+    byte_range: tuple[int, int]
+    require_206: bool = False
+
+
 def _download_range_chunk(
-    url: str,
-    part_path: Path,
-    byte_range: tuple[int, int],
+    job: _RangeChunkJob,
     ctx: RangeWorkerPort,
 ) -> tuple[int, Path, dict[str, str], bool]:
-    sem = ctx.host_semaphore(url)
-    with sem:
-        status, written, headers = stream_to_file_with_headers(
-            url, part_path, ctx.opts_for(url), byte_range=byte_range
-        )
-    length_ok = written == _range_length(byte_range)
-    return status, part_path, headers, length_ok
+    opts = ctx.opts_for(job.url)
+    if job.require_206:
+        opts = replace(opts, expected_status=206)
+    sem = ctx.host_semaphore(job.url)
+    try:
+        with sem:
+            status, written, headers = stream_to_file_with_headers(
+                job.url, job.part_path, opts, byte_range=job.byte_range
+            )
+    except MyAptError as exc:
+        if "HTTP 416" in exc.message:
+            return 416, job.part_path, {}, False
+        raise
+    length_ok = written == _range_length(job.byte_range)
+    return status, job.part_path, headers, length_ok
 
 
 def _cleanup_parts(parts: Sequence[Path]) -> None:
@@ -155,9 +170,7 @@ def _download_remaining_ranges(
         futs = [
             pool.submit(
                 _download_range_chunk,
-                item.url,
-                ppath,
-                brange,
+                _RangeChunkJob(item.url, ppath, brange, require_206=True),
                 ctx.with_max_bytes(_range_length(brange)),
             )
             for brange, ppath in zip(rest, part_paths, strict=True)
@@ -184,7 +197,7 @@ def download_with_ranges(
     ranges = compute_byte_ranges(item.size, bounded_ctx.dl_cfg.range_chunks)
     first_part = staged_path.with_name(f"{staged_path.name}.part0")
     st0, _, h0, len_ok0 = _download_range_chunk(
-        item.url, first_part, ranges[0], bounded_ctx
+        _RangeChunkJob(item.url, first_part, ranges[0]), bounded_ctx
     )
     if st0 == 200:
         os.replace(first_part, staged_path)

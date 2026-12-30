@@ -98,6 +98,8 @@ def default_subprocess_runner(spec: AptCommandSpec) -> subprocess.CompletedProce
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=spec.env,
         start_new_session=True,
     )
@@ -109,6 +111,9 @@ def default_subprocess_runner(spec: AptCommandSpec) -> subprocess.CompletedProce
         raise subprocess.TimeoutExpired(
             safe_args, spec.timeout_sec, output=out, stderr=err
         ) from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
     return subprocess.CompletedProcess(list(spec.args), proc.returncode, stdout, stderr)
 
 
@@ -134,6 +139,14 @@ class RunnerEnv:
     log_dir_override: Path | None = None
 
 
+_PROXY_ENV_KEYS: tuple[str, ...] = (
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+)
+
+
 def build_noninteractive_env(
     base_env: Mapping[str, str] | None = None,
     *,
@@ -148,9 +161,9 @@ def build_noninteractive_env(
     env["LC_ALL"] = "C"
     if config is not None:
         proxy = validate_apt_proxy(config.download.proxy)
-        if proxy and proxy.lower() not in {"direct", "false"}:
-            env["http_proxy"] = proxy
-            env["https_proxy"] = proxy
+        if proxy.lower() in {"direct", "false"}:
+            for key in _PROXY_ENV_KEYS:
+                env.pop(key, None)
     return env
 
 

@@ -301,3 +301,31 @@ def test_req002_reject_dangling_symlinks_at_system_and_user_paths(
         )
     assert exc_user.value.exit_code == ExitCode.USAGE_ERROR
     assert "symlink" in exc_user.value.message.lower()
+
+
+def test_req002_proxy_validation_multiarch_protected_and_missing_home_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-002: Validate [download].proxy, accept pkg:arch in protected_packages, survive missing HOME."""
+    from myapt.config import parse_config_toml
+
+    parsed = parse_config_toml(
+        '[download]\nproxy = "http://10.0.0.5:3142"\n'
+        '[safety]\nprotected_packages = ["libc6:amd64", "openssh-server"]\n'
+    )
+    assert parsed.download.proxy == "http://10.0.0.5:3142"
+    assert parsed.safety.protected_packages == ("libc6:amd64", "openssh-server")
+
+    for bad_proxy in ("not-a-url", "http://169.254.169.254:80", "ftp://10.0.0.1:21"):
+        with pytest.raises(MyAptError) as exc_bad:
+            parse_config_toml(f'[download]\nproxy = "{bad_proxy}"\n')
+        assert exc_bad.value.exit_code == ExitCode.USAGE_ERROR
+
+    def _raise_no_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", _raise_no_home)
+    monkeypatch.delenv("HOME", raising=False)
+    cfg = load_config(system_path=tmp_path / "absent.toml", euid=1000)
+    assert cfg.source_path is None

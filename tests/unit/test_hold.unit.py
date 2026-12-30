@@ -106,6 +106,17 @@ def test_req023_held_packages_and_list_held_pagination(
     assert "--admindir=/var/tmp/adm" in recorded[0]
     assert "--root=/r" not in recorded[0]
 
+    # Two-token ("--admindir", adm2) preserved while "--admindir-extra=/x" is ignored
+    adm2 = str(tmp_path / "adm2")
+    recorded.clear()
+    held_packages(
+        runner,
+        strict=True,
+        extra_dpkg_args=("--admindir-extra=/x", "--admindir", adm2),
+    )
+    assert recorded[0][1:3] == ("--admindir", adm2)
+    assert "--admindir-extra=/x" not in recorded[0]
+
     states = installed_package_states(runner)
     assert states["curl"] == "hold"
     assert states["curl:amd64"] == "hold"
@@ -244,7 +255,16 @@ def test_req024_op_hold_unhold_dry_run_idempotent_and_failure(
     assert (log_file.stat().st_mode & 0o777) == 0o640
     apt_specs = [sp for sp in runner.recorded_specs if sp.args[0] == "apt-mark"]
     assert [sp.args for sp in apt_specs] == [
-        ("apt-mark", "-o", "Dir::State::status=/var/empty/s", "hold", "--", "nginx")
+        (
+            "apt-mark",
+            "-o",
+            "DPkg::Lock::Timeout=60",
+            "-o",
+            "Dir::State::status=/var/empty/s",
+            "hold",
+            "--",
+            "nginx",
+        )
     ]
     assert apt_specs[0].timeout_sec == 120
 

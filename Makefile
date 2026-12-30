@@ -61,7 +61,7 @@ qa-integration:
 qa-mutation:
 	@echo "🧬 [11X] Running blocking Mutation Testing gate (mutmut MSI >= 85%)..."
 	@docker compose --project-directory "$(PROJECT_DIR)" -f "$(COMPOSE_FILE)" run --rm -T -u "$(QA_UID):$(QA_GID)" $(SERVICE_NAME) \
-		bash -euo pipefail -c 'ulimit -c 0 && mkdir -p /tmp/mut_work && cp -r /app/pyproject.toml /app/mutmut_gates.py /app/src /app/tests /app/config /app/debian /app/architecture /app/.github /app/scripts /app/specs /app/.qa-11x.json /app/README.md /app/TESTING.md /app/Makefile /app/CHANGELOG.md /app/docker-compose.qa.yml /tmp/mut_work/ && cd /tmp/mut_work && python3 mutmut_gates.py'
+		bash -euo pipefail -c 'ulimit -c 0 && mkdir -p /tmp/mut_work/.agents /tmp/mut_work/mutants/.agents && cp /app/.agents/boundaries.json /tmp/mut_work/.agents/boundaries.json && cp -r /app/pyproject.toml /app/mutmut_gates.py /app/src /app/tests /app/config /app/debian /app/architecture /app/.github /app/scripts /app/specs /app/.qa-11x.json /app/README.md /app/TESTING.md /app/Makefile /app/CHANGELOG.md /app/docker-compose.qa.yml /tmp/mut_work/ && cd /tmp/mut_work && python3 mutmut_gates.py'
 
 qa-lab:
 	@echo "🔬 [11X] Running external myapt-lab Ground-Truth Harness (35/35 offline scenarios)..."

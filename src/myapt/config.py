@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from myapt._apt_conf import validate_apt_proxy
 from myapt.errors import ExitCode, MyAptError
 from myapt.models import (
     DEFAULT_PPA_SUITE_ORDER,
@@ -30,7 +31,7 @@ from myapt.models import (
 DEFAULT_SYSTEM_CONFIG = Path("/etc/myapt/config.toml")
 _MAX_CONFIG_BYTES = 1_048_576
 _SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
-_PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+\Z")
+_PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+(?::[a-z0-9-]+)?\Z")
 _ALLOWED_SECTIONS = frozenset(
     {"defaults", "download", "ppa", "safety", "hostgrid", "logging"}
 )
@@ -178,6 +179,16 @@ def _parse_defaults(raw: dict[str, Any]) -> DefaultsConfig:
     )
 
 
+def _validate_config_proxy(raw_proxy: str) -> str:
+    if not raw_proxy.strip():
+        return raw_proxy
+    try:
+        validate_apt_proxy(raw_proxy)
+    except MyAptError as exc:
+        raise _config_error(f"Invalid [download].proxy: {exc.message}") from exc
+    return raw_proxy
+
+
 def _parse_download(raw: dict[str, Any]) -> DownloadConfig:
     sec = _ensure_section_table(raw, "download")
     d = DownloadConfig()
@@ -198,7 +209,9 @@ def _parse_download(raw: dict[str, Any]) -> DownloadConfig:
         ),
         retries=_expect_int(sec, "retries", d.retries, (0, 10)),
         require_https=_expect_bool(sec, "require_https", d.require_https),
-        proxy=_expect_str(sec, "proxy", d.proxy, allow_empty=True),
+        proxy=_validate_config_proxy(
+            _expect_str(sec, "proxy", d.proxy, allow_empty=True)
+        ),
     )
 
 
@@ -340,14 +353,34 @@ def _path_present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+def _safe_home_dir(
+    active_env: Mapping[str, str],
+    *,
+    allow_passwd_fallback: bool,
+) -> str | None:
+    env_home = active_env.get("HOME", "").strip()
+    if env_home:
+        return env_home
+    if not allow_passwd_fallback:
+        return None
+    try:
+        return str(Path.home())
+    except (RuntimeError, KeyError):
+        return None
+
+
 def _resolve_user_fallback(
     active_env: Mapping[str, str],
     euid: int | None,
+    *,
+    allow_passwd_fallback: bool = True,
 ) -> Path | None:
     uid = os.geteuid() if euid is None else euid
     if uid == 0:
         return None
-    home = active_env.get("HOME") or str(Path.home())
+    home = _safe_home_dir(active_env, allow_passwd_fallback=allow_passwd_fallback)
+    if not home:
+        return None
     user_cfg = Path(home) / ".config" / "myapt" / "config.toml"
     return user_cfg if _path_present(user_cfg) else None
 
@@ -375,7 +408,9 @@ def resolve_config_path(
         return explicit, True
     if _path_present(system_path):
         return system_path, True
-    fallback = _resolve_user_fallback(active_env, euid)
+    fallback = _resolve_user_fallback(
+        active_env, euid, allow_passwd_fallback=(env is None)
+    )
     return (fallback, True) if fallback is not None else (None, False)
 
 

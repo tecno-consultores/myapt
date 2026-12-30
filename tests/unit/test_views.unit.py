@@ -711,3 +711,35 @@ def test_req015_sources_iterdir_oserror_and_doctor_active_lock_warn(
     checks = {c["name"]: c for c in doc_data["checks"]}
     assert checks["active_locks"]["status"] == "WARN"
     assert "1 active lock(s) detected" in checks["active_locks"]["detail"]
+
+
+def test_req015_apt_string_to_bool_and_capabilities_read_only_env(
+    tmp_path: Path,
+) -> None:
+    """REQ-015: Parse APT StringToBool (true/1/false/0) in sources and reflect MYAPT_READ_ONLY in capabilities."""
+    from myapt._sources import parse_deb822_stanza, parse_legacy_line
+
+    stanza = (
+        "Types: deb\n"
+        "URIs: https://repo.example.com/debian\n"
+        "Suites: trixie\n"
+        "Components: main\n"
+        "Trusted: true\n"
+        "Enabled: false\n"
+    )
+    entry = parse_deb822_stanza(stanza, tmp_path / "custom.sources")
+    assert entry is not None
+    assert entry.trusted_yes is True
+    assert entry.enabled is False
+
+    leg = parse_legacy_line(
+        "deb [trusted=1] https://repo.example.com/debian trixie main",
+        tmp_path / "custom.list",
+    )
+    assert leg is not None
+    assert leg.trusted_yes is True
+
+    caps_ro = view_capabilities(MyAptConfig(), env={"MYAPT_READ_ONLY": "1"})
+    assert caps_ro["policies"]["safety"]["read_only"] is True
+    caps_rw = view_capabilities(MyAptConfig(), env={})
+    assert caps_rw["policies"]["safety"]["read_only"] is False

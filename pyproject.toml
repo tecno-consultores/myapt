@@ -128,6 +128,7 @@ also_copy = [
     "Makefile",
     "CHANGELOG.md",
     "docker-compose.qa.yml",
+    ".agents/boundaries.json",
 ]
 mutate_only_covered_lines = true
 pytest_add_cli_args = ["-x", "--no-cov", "-p", "no:deepeval", "-p", "no:asyncio", "--import-mode=importlib", "-m", "not integration"]

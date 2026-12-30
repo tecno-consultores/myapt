@@ -237,11 +237,21 @@
     },
     {
       "unique-id": "rel-runner-to-local",
-      "description": "Executes local apt-get/dpkg operations and writes 0640 own-log scoped rotated logs under /var/log/myapt/.",
+      "description": "Executes local apt-get/dpkg/apt-mark operations and writes 0640 own-log scoped rotated logs under /var/log/myapt/.",
       "relationship-type": {
         "connects": {
           "source": { "node": "myapt-apt-runner" },
           "destination": { "node": "local-apt-system" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-runner-to-downloader",
+      "description": "Runner delegates APT proxy anti-SSRF validation and ephemeral 0600 -c proxy config isolation to _apt_conf.py.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "myapt-apt-runner" },
+          "destination": { "node": "myapt-downloader" }
         }
       }
     }
@@ -279,8 +289,8 @@
     },
     "input-validation-guardrails-and-hostgrid-gate": {
       "description": "Strict Debian package regex (shell=False), config.toml O_NOFOLLOW|O_NONBLOCK 1 MiB root-owner/permission validation, MYAPT_READ_ONLY=1, protected-package and unexpected-removal guards, secret/proxy/cookie/query-token redaction, own-log scoped rotation, and OPS-DEPLOY-GATE-01 Day-2 governance enforcement on upgrade, remove, autoremove, fix, hold, and unhold on HostGrid-enrolled hosts.",
-      "nodes": ["myapt-cli", "myapt-ops-views", "myapt-safety-guard", "myapt-apt-runner", "local-apt-system"],
-      "relationships": ["rel-cli-to-safety", "rel-ops-views-to-safety", "rel-runner-to-safety", "rel-runner-to-local"],
+      "nodes": ["myapt-cli", "myapt-ops-views", "myapt-safety-guard", "myapt-apt-runner", "myapt-downloader", "local-apt-system"],
+      "relationships": ["rel-cli-to-safety", "rel-ops-views-to-safety", "rel-runner-to-safety", "rel-runner-to-downloader", "rel-runner-to-local"],
       "requirements": [
         {
           "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",

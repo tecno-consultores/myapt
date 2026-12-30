@@ -7,7 +7,7 @@ from __future__ import annotations
 import platform
 import shutil
 import subprocess  # nosec B404
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,7 +34,7 @@ from myapt.errors import ExitCode, redact_secrets
 from myapt.locks import DEFAULT_LOCK_PATHS, DEFAULT_PROC_ROOT, inspect_active_locks
 from myapt.models import AptCommandSpec, DoctorCheck, MyAptConfig, RepoEntry
 from myapt.planner import PlanRequest, parse_simulation_output
-from myapt.safety import is_hostgrid_enrolled
+from myapt.safety import is_hostgrid_enrolled, is_read_only_active
 
 _MIN_DISK_RECOMMENDED_MB = 256
 _MIN_DISK_CRITICAL_MB = 64
@@ -71,6 +71,8 @@ class SystemProbe:
 def view_capabilities(
     config: MyAptConfig,
     command_prefix: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return machine-readable CLI capabilities, flags, exit codes, and active policies."""
     prefix = (command_prefix or "").strip().lower()
@@ -86,7 +88,7 @@ def view_capabilities(
         "exit_codes": dict(EXIT_CODE_DESCRIPTIONS),
         "policies": {
             "safety": {
-                "read_only": config.safety.read_only,
+                "read_only": is_read_only_active(config, env),
                 "allow_removals": config.safety.allow_removals,
                 "protected_packages_count": len(config.safety.protected_packages),
             },

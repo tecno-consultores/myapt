@@ -9,8 +9,9 @@ import http.client
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -36,10 +37,19 @@ class HttpRequestOptions:
     timeout_sec: int = 15
     retries: int = 3
     proxy_url: str = ""
+    proxies: Mapping[str, str] | None = None
     resolver: DnsResolver | None = None
     ssl_context: ssl.SSLContext | None = None
     sleep_fn: Callable[[float], None] = time.sleep
     max_bytes: int | None = None
+    expected_status: int | None = None
+
+
+def _has_proxy_for_url(url: str, opts: HttpRequestOptions) -> bool:
+    if opts.proxies is not None:
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        return bool(opts.proxies.get(scheme))
+    return bool(opts.proxy_url)
 
 
 def _parse_retry_after(raw: str | None) -> float | None:
@@ -138,11 +148,11 @@ def _open_once(
         req.full_url,
         opts.policy,
         resolver=opts.resolver,
-        skip_dns_for_proxy=bool(opts.proxy_url),
+        skip_dns_for_proxy=_has_proxy_for_url(req.full_url, opts),
     )
     opener = build_safe_opener(
         opts.policy,
-        proxy_url=opts.proxy_url,
+        proxy_url=opts.proxies if opts.proxies is not None else opts.proxy_url,
         resolver=opts.resolver,
         ssl_context=opts.ssl_context,
     )
@@ -294,17 +304,19 @@ def _stream_once(
         req.full_url,
         opts.policy,
         resolver=opts.resolver,
-        skip_dns_for_proxy=bool(opts.proxy_url),
+        skip_dns_for_proxy=_has_proxy_for_url(req.full_url, opts),
     )
     opener = build_safe_opener(
         opts.policy,
-        proxy_url=opts.proxy_url,
+        proxy_url=opts.proxies if opts.proxies is not None else opts.proxy_url,
         resolver=opts.resolver,
         ssl_context=opts.ssl_context,
     )
     with opener.open(req, timeout=opts.timeout_sec) as resp:  # nosec B310
         status = int(getattr(resp, "status", 200))
         headers = {k.lower(): v for k, v in resp.headers.items()}
+        if opts.expected_status is not None and status != opts.expected_status:
+            return status, 0, headers
         limits = _StreamLimits(
             opts.max_bytes, deadline, opts.timeout_sec, total_timeout
         )

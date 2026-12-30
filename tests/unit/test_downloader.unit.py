@@ -1092,7 +1092,16 @@ def test_req006_req008_downloader_url_creds_staging_and_dedup(tmp_path: Path) ->
         check_apt_native_fallback([bad_url_item], set())
     assert exc_bad_fb.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
 
-    env = _dl_env(tmp_path / "dl")
+    env = DownloadEnv(
+        cache_dir=tmp_path / "dl",
+        auth_conf_file=tmp_path / "no-auth",
+        auth_conf_dir=tmp_path / "no-auth.d",
+        apt_conf_file=tmp_path / "no-apt",
+        apt_conf_dir=tmp_path / "no-apt.d",
+        allow_loopback=True,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        sleep_fn=lambda _s: None,
+    )
     with pytest.raises(MyAptError) as exc_bad_all:
         fetch_all([bad_url_item], MyAptConfig(), env=env)
     assert exc_bad_all.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
@@ -1108,6 +1117,8 @@ def test_req006_req008_downloader_url_creds_staging_and_dedup(tmp_path: Path) ->
     rep_cred = fetch_all([cred_item], MyAptConfig(), env=env)
     assert rep_cred.download_engine == "apt-native"
     assert rep_cred.fallback_reason == "url_credentials"
+    assert rep_cred.download_bytes == 10
+    assert rep_cred.downloaded_count == 1
 
     # Atomic 0700 mkdtemp staging ignores pre-planted predictable symlink
     cache_stage = tmp_path / "stage-cache"
@@ -1209,8 +1220,322 @@ def test_req008_req009_apt_native_fallback_cannot_bypass_https_or_ssrf(
         fetch_all([http_weak], MyAptConfig(), env=env_dns_imds)
     assert exc_dns.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
 
-    # Non-HTTP(S) file:// still falls back to apt-native even when require_https=True (REQ-006)
+    # Non-HTTP(S) local file:// still falls back to apt-native even when require_https=True (REQ-006)
     file_item = DownloadItem("file:///var/repo/a.deb", "a.deb", 10, "SHA256", "a" * 64)
     rep_file = fetch_all([file_item], https_cfg, env=env)
     assert rep_file.download_engine == "apt-native"
     assert rep_file.fallback_reason == "unsupported_scheme:file"
+
+    # Remote plaintext ftp:// MUST fail closed under require_https=True
+    ftp_item = DownloadItem(
+        "ftp://mirror.example.com/a.deb", "a.deb", 10, "SHA256", "a" * 64
+    )
+    with pytest.raises(MyAptError) as exc_ftp:
+        fetch_all([ftp_item], https_cfg, env=env)
+    assert exc_ftp.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # Production default (resolver=None) runs real DNS validation on apt-native fallback (no SSRF bypass)
+    env_prod = DownloadEnv(
+        cache_dir=tmp_path / "fb-prod",
+        auth_conf_file=tmp_path / "no-auth",
+        auth_conf_dir=tmp_path / "no-auth.d",
+        apt_conf_file=tmp_path / "no-apt",
+        apt_conf_dir=tmp_path / "no-apt.d",
+    )
+    with pytest.raises(MyAptError) as exc_prod_dns:
+        fetch_all([http_weak], MyAptConfig(), env=env_prod)
+    assert exc_prod_dns.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # Block-with-value + per-host Acquire::http::Proxy::<host> + DIRECT normalization in _apt_conf
+    from myapt._apt_conf import (
+        proxy_for_url,
+        resolve_apt_proxies,
+        resolve_apt_proxy_rules,
+    )
+
+    apt_dir = tmp_path / "apt-perhost"
+    apt_dir.mkdir()
+    (apt_dir / "10-proxy.conf").write_text(
+        'Acquire::http::Proxy "http://10.0.0.5:3142" {\n'
+        '  internal.lan "DIRECT";\n'
+        "};\n"
+        'Acquire::http::Proxy::special.lan "http://10.0.0.9:3142";\n',
+        encoding="utf-8",
+    )
+    proxies_m, host_m = resolve_apt_proxy_rules(
+        MyAptConfig(), tmp_path / "none.conf", apt_dir
+    )
+    assert proxies_m["http"] == "http://10.0.0.5:3142"
+    assert (
+        proxy_for_url("http://deb.debian.org/a.deb", proxies_m, host_m)
+        == "http://10.0.0.5:3142"
+    )
+    assert proxy_for_url("http://internal.lan/a.deb", proxies_m, host_m) == ""
+    assert (
+        proxy_for_url("http://special.lan/a.deb", proxies_m, host_m)
+        == "http://10.0.0.9:3142"
+    )
+    assert resolve_apt_proxies(
+        MyAptConfig(download=DownloadConfig(proxy="DIRECT")),
+        tmp_path / "none.conf",
+        apt_dir,
+    ) == {"http": "", "https": ""}
+
+
+class _FlakyRangeServer(http.server.ThreadingHTTPServer):
+    blob: bytes
+    range_calls: int
+    mode: str
+    lock: threading.Lock
+
+
+class _FlakyRangeHandler(http.server.BaseHTTPRequestHandler):
+    server: _FlakyRangeServer  # type: ignore[assignment]
+
+    def log_message(self, _fmt: str, *_args: object) -> None:
+        return
+
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.server.blob)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def _serve_range_call(self, rng: str) -> None:
+        with self.server.lock:
+            self.server.range_calls += 1
+            call_no = self.server.range_calls
+        if call_no == 1:
+            s, e = (int(x) for x in rng[6:].split("-", 1))
+            chunk = self.server.blob[s : e + 1]
+            self.send_response(206)
+            self.send_header("Content-Length", str(len(chunk)))
+            self.send_header("Content-Range", f"bytes {s}-{e}/{len(self.server.blob)}")
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
+        if self.server.mode == "416":
+            self.send_response(416)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.server.blob)))
+        self.end_headers()
+        self.wfile.write(self.server.blob)
+
+    def do_GET(self) -> None:
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            self._serve_range_call(rng)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.server.blob)))
+        self.end_headers()
+        self.wfile.write(self.server.blob)
+
+
+@pytest.mark.parametrize("mode", ["200", "416"])
+def test_req007_range_chunk_later_200_or_416_degrades_to_single_stream(
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """REQ-007: If chunk 1..N-1 returns 200 OK or 416 after chunk 0 got 206, degrade cleanly to single-stream."""
+    blob = (b"RANGE-CHUNK-DEGRADE-" * 10000)[:140_000]
+    digest = _sha256(blob)
+    srv = _FlakyRangeServer(("127.0.0.1", 0), _FlakyRangeHandler)
+    srv.blob = blob
+    srv.range_calls = 0
+    srv.mode = mode
+    srv.lock = threading.Lock()
+    t = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_port}/flaky.deb"
+        item = DownloadItem(url, "flaky.deb", len(blob), "SHA256", digest)
+        cache = tmp_path / f"cache-{mode}"
+        dl_env = _dl_env(cache)
+        cfg = MyAptConfig(
+            download=DownloadConfig(range_min_bytes=65536, range_chunks=4, retries=0)
+        )
+        rep = fetch_all([item], cfg, env=dl_env)
+        assert rep.downloaded_count == 1
+        assert rep.range_used_count == 0
+        assert (dl_env.cache_dir / "flaky.deb").read_bytes() == blob
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_req006_apt_conf_proxy_helpers_and_ephemeral_conf_contracts(
+    tmp_path: Path,
+) -> None:
+    """REQ-006 / REQ-022: Verify per-host/per-scheme proxy helpers and ephemeral conf lifecycle."""
+    from myapt._apt_conf import (
+        any_url_uses_proxy,
+        cleanup_proxy_conf,
+        effective_scheme_proxies,
+        prepare_proxy_exec_args,
+        proxy_for_url,
+        proxy_has_credentials,
+        validate_apt_proxy,
+    )
+
+    proxies = {"http": "http://10.0.0.5:3142", "https": "http://10.0.0.6:3142"}
+    host_proxies = {
+        ("http", "special.lan"): "http://10.0.0.9:3142",
+        ("https", "tls-only.lan"): "http://10.0.0.8:3142",
+        ("http", "direct.lan"): "",
+    }
+    assert proxy_for_url("HTTP://SPECIAL.LAN/a.deb", proxies, host_proxies) == (
+        "http://10.0.0.9:3142"
+    )
+    assert proxy_for_url("https://special.lan/a.deb", proxies, host_proxies) == (
+        "http://10.0.0.9:3142"
+    )
+    assert proxy_for_url("http://tls-only.lan/a.deb", proxies, host_proxies) == (
+        "http://10.0.0.5:3142"
+    )
+    assert proxy_for_url("https://tls-only.lan/a.deb", proxies, host_proxies) == (
+        "http://10.0.0.8:3142"
+    )
+    assert proxy_for_url("https://direct.lan/a.deb", proxies, host_proxies) == ""
+    assert proxy_for_url("http://[bad::ipv6/a.deb", proxies, host_proxies) == ""
+    assert proxy_for_url("http:///no-host", proxies, host_proxies) == (
+        "http://10.0.0.5:3142"
+    )
+
+    assert effective_scheme_proxies(
+        "http://special.lan/x.deb", proxies, host_proxies
+    ) == {"http": "http://10.0.0.9:3142", "https": "http://10.0.0.9:3142"}
+    assert effective_scheme_proxies(
+        "http://direct.lan/x.deb", proxies, host_proxies
+    ) == {"http": "", "https": ""}
+    assert effective_scheme_proxies("http://[bad::ipv6/x", proxies, host_proxies) == (
+        proxies
+    )
+    assert effective_scheme_proxies("http:///nohost", proxies, host_proxies) == proxies
+
+    assert any_url_uses_proxy([], {"http": "", "https": ""}) is False
+    assert any_url_uses_proxy([], {"http": "http://10.0.0.5:3142", "https": ""}) is True
+    assert any_url_uses_proxy([], {"http": "", "https": "http://10.0.0.6:3142"}) is True
+    assert (
+        any_url_uses_proxy(["https://direct.lan/a.deb"], proxies, host_proxies) is False
+    )
+    assert (
+        any_url_uses_proxy(["https://special.lan/a.deb"], proxies, host_proxies) is True
+    )
+
+    assert validate_apt_proxy("   ") == ""
+    assert validate_apt_proxy(" DIRECT ") == "DIRECT"
+    assert validate_apt_proxy(" FALSE ") == "false"
+    with pytest.raises(MyAptError) as exc_bs:
+        validate_apt_proxy(r"http://10.0.0.5:3142\bad")
+    assert exc_bs.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert proxy_has_credentials("http://user@10.0.0.5:3142") is True
+    assert proxy_has_credentials("http://:pass@10.0.0.5:3142") is True
+    assert proxy_has_credentials("http://10.0.0.5:3142") is False
+
+    cred_cfg = MyAptConfig(download=DownloadConfig(proxy="http://u:p@10.0.0.5:3142"))
+    assert prepare_proxy_exec_args((), cred_cfg) == ((), None)
+    assert prepare_proxy_exec_args(("dpkg", "--configure", "-a"), cred_cfg) == (
+        ("dpkg", "--configure", "-a"),
+        None,
+    )
+    plain_cfg = MyAptConfig(download=DownloadConfig(proxy="http://10.0.0.5:3142"))
+    assert prepare_proxy_exec_args(("apt-get", "update"), plain_cfg) == (
+        ("apt-get", "update"),
+        None,
+    )
+    cleanup_proxy_conf(None)
+    temp_file = tmp_path / "ephem.conf"
+    temp_file.write_text("x", encoding="utf-8")
+    cleanup_proxy_conf(temp_file)
+    assert not temp_file.exists()
+
+
+def test_req006_worker_context_and_native_fallback_cache_accounting(
+    tmp_path: Path,
+) -> None:
+    """REQ-006 / REQ-008: Verify _WorkerContext cloning/semaphores and native fallback cache accounting."""
+    from myapt._http_fetch import HttpRequestOptions
+    from myapt.downloader import _WorkerContext
+    from myapt.net_guard import NetPolicy
+
+    dl_cfg = DownloadConfig(max_connections_per_host=5, ppa_connections_per_host=2)
+    base_opts = HttpRequestOptions(
+        policy=NetPolicy(require_https=False, allow_private_lan=True),
+        proxy_url="http://10.0.0.5:3142",
+        max_bytes=4096,
+    )
+    ctx_default = _WorkerContext(dl_cfg, base_opts)
+    assert ctx_default.proxies == {
+        "http": "http://10.0.0.5:3142",
+        "https": "http://10.0.0.5:3142",
+    }
+    assert ctx_default.opts_for("http://deb.debian.org/a.deb").max_bytes == 4096
+    assert (
+        ctx_default.opts_for("http://deb.debian.org/a.deb", max_bytes=128).max_bytes
+        == 128
+    )
+
+    host_map = {("http", "direct.lan"): ""}
+    ctx_custom = _WorkerContext(
+        dl_cfg,
+        base_opts,
+        proxies={"http": "http://10.0.0.5:3142", "https": "http://10.0.0.6:3142"},
+        host_proxies=host_map,
+    )
+    direct_opts = ctx_custom.opts_for("http://direct.lan/a.deb")
+    assert direct_opts.proxy_url == ""
+    assert direct_opts.proxies == {"http": "", "https": ""}
+    cloned = ctx_custom.with_max_bytes(999)
+    assert cloned.http_opts.max_bytes == 999
+    assert cloned.proxies == ctx_custom.proxies
+    assert cloned.host_proxies == host_map
+    assert cloned._lock is ctx_custom._lock
+    assert cloned._sems is ctx_custom._sems
+    ppa_sem = ctx_custom.host_semaphore("https://ppa.launchpadcontent.net/x/y.deb")
+    reg_sem = ctx_custom.host_semaphore("https://deb.debian.org/x.deb")
+    assert ppa_sem._value == 2
+    assert reg_sem._value == 5
+
+    # apt-native fallback counts regular matching-size cached files, ignoring symlinks and size mismatches
+    env = _dl_env(tmp_path / "native-acct")
+    env.cache_dir.mkdir(parents=True)
+    (env.cache_dir / "cached.deb").write_bytes(b"x" * 100)
+    (env.cache_dir / "wrongsz.deb").write_bytes(b"x" * 50)
+    target = tmp_path / "outside.deb"
+    target.write_bytes(b"y" * 200)
+    (env.cache_dir / "sym.deb").symlink_to(target)
+    items = [
+        DownloadItem(
+            "https://mirror.example.com/cached.deb", "cached.deb", 100, "", ""
+        ),
+        DownloadItem(
+            "https://mirror.example.com/wrongsz.deb", "wrongsz.deb", 100, "", ""
+        ),
+        DownloadItem("https://mirror.example.com/sym.deb", "sym.deb", 200, "", ""),
+        DownloadItem("https://mirror.example.com/miss.deb", "miss.deb", 300, "", ""),
+    ]
+    env_res = DownloadEnv(
+        cache_dir=env.cache_dir,
+        auth_conf_file=env.auth_conf_file,
+        auth_conf_dir=env.auth_conf_dir,
+        apt_conf_file=env.apt_conf_file,
+        apt_conf_dir=env.apt_conf_dir,
+        allow_loopback=True,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        sleep_fn=lambda _s: None,
+    )
+    rep = fetch_all(items, MyAptConfig(), env=env_res)
+    assert rep.download_engine == "apt-native"
+    assert rep.fallback_reason == "missing_strong_checksum"
+    assert rep.cached_count == 1
+    assert rep.cached_bytes == 100
+    assert rep.downloaded_count == 3
+    assert rep.download_bytes == 600
+    assert rep.proxy_used is False
+    assert rep.duration_ms >= 0

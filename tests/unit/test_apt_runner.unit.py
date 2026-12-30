@@ -527,13 +527,43 @@ def test_req009_req022_build_apt_base_args_proxy_and_log_redaction(
     assert conf_mode == 0o600
     assert f'Acquire::http::Proxy "{proxy_url}";' in conf_body
     assert f'Acquire::https::Proxy "{proxy_url}";' in conf_body
-    assert proc_env["http_proxy"] == proxy_url
-    assert proc_env["https_proxy"] == proxy_url
+    # Credentialed proxy MUST NOT leak into child process env (dpkg/apt-mark/maintainer scripts)
+    assert "dummy-pw" not in proc_env.get("http_proxy", "")
+    assert "dummy-pw" not in proc_env.get("https_proxy", "")
     assert exec_args[0:2] == ("apt-get", "-c")
     assert not conf_path.exists()
     log_text = Path(outcome.log_path).read_text(encoding="utf-8")
     assert "dummy-pw" not in log_text
     assert "Acquire::http::Proxy=" not in log_text
+
+    # DIRECT / false proxy scrubs inherited http_proxy/https_proxy/HTTP_PROXY/HTTPS_PROXY
+    scrubbed = build_noninteractive_env(
+        {
+            "http_proxy": "http://inherited:3142",
+            "https_proxy": "http://inherited:3142",
+            "HTTP_PROXY": "http://inherited:3142",
+            "HTTPS_PROXY": "http://inherited:3142",
+        },
+        config=MyAptConfig(download=DownloadConfig(proxy="DIRECT")),
+    )
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        assert k not in scrubbed
+
+    # default_subprocess_runner survives non-UTF-8 bytes (errors='replace') without UnicodeDecodeError
+    raw_proc = default_subprocess_runner(
+        AptCommandSpec(
+            args=(
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'ok-\\xff-byte\\n')",
+            ),
+            timeout_sec=5,
+            env=build_noninteractive_env(),
+        )
+    )
+    assert raw_proc.returncode == 0
+    assert "ok-" in raw_proc.stdout
+    assert "\ufffd" in raw_proc.stdout
 
 
 def test_req014_req022_apt_runner_edge_cases(tmp_path: Path) -> None:

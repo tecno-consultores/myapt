@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import urllib.parse
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from myapt._net_policy import NetPolicy, validate_url
@@ -120,31 +121,49 @@ def _full_key_segments(
     return segs
 
 
-def _match_proxy_scheme(segs: list[str]) -> str | None:
-    if len(segs) == 3 and (segs[0], segs[2]) == ("acquire", "proxy"):
-        return segs[1] if segs[1] in {"http", "https"} else None
+@dataclass
+class _AptProxyState:
+    proxies: dict[str, str | None] = field(
+        default_factory=lambda: {"http": None, "https": None}
+    )
+    host_proxies: dict[tuple[str, str], str] = field(default_factory=dict)
+
+
+def _match_proxy_target(segs: list[str]) -> tuple[str, str | None] | None:
+    if (
+        len(segs) in {3, 4}
+        and (segs[0], segs[2]) == ("acquire", "proxy")
+        and segs[1] in {"http", "https"}
+    ):
+        return segs[1], (segs[3] if len(segs) == 4 else None)
     return None
 
 
 def _apply_apt_statement(
     scope_stack: list[list[str]],
     stmt: list[tuple[str, str]],
-    proxies: dict[str, str | None],
+    state: _AptProxyState,
 ) -> None:
     if len(stmt) != 2 or stmt[0][0] != "word":
         return
-    scheme = _match_proxy_scheme(_full_key_segments(scope_stack, stmt[0][1]))
-    if scheme is not None:
-        proxies[scheme] = _normalize_proxy_val(stmt[1][1])
+    target = _match_proxy_target(_full_key_segments(scope_stack, stmt[0][1]))
+    if target is None:
+        return
+    scheme, host = target
+    val = _normalize_proxy_val(stmt[1][1])
+    if host is None:
+        state.proxies[scheme] = val
+    else:
+        state.host_proxies[(scheme, host)] = val
 
 
 def _close_apt_stmt(
     scope_stack: list[list[str]],
     stmt: list[tuple[str, str]],
-    proxies: dict[str, str | None],
+    state: _AptProxyState,
 ) -> None:
     if stmt:
-        _apply_apt_statement(scope_stack, stmt, proxies)
+        _apply_apt_statement(scope_stack, stmt, state)
         stmt.clear()
 
 
@@ -152,26 +171,28 @@ def _handle_punct_token(
     punct: str,
     scope_stack: list[list[str]],
     stmt: list[tuple[str, str]],
-    proxies: dict[str, str | None],
+    state: _AptProxyState,
 ) -> None:
     if punct == "{":
+        if len(stmt) >= 2:
+            _apply_apt_statement(scope_stack, stmt[:2], state)
         scope_stack.append(_extract_scope_segments(stmt))
         stmt.clear()
         return
-    _close_apt_stmt(scope_stack, stmt, proxies)
+    _close_apt_stmt(scope_stack, stmt, state)
     if punct == "}" and scope_stack:
         scope_stack.pop()
 
 
 def _extract_apt_proxies_from_text(
     text: str,
-    proxies: dict[str, str | None],
+    state: _AptProxyState,
 ) -> None:
     scope_stack: list[list[str]] = []
     stmt: list[tuple[str, str]] = []
     for kind, val in _tokenize_apt_conf(text):
         if kind == "punct":
-            _handle_punct_token(val, scope_stack, stmt, proxies)
+            _handle_punct_token(val, scope_stack, stmt, state)
         else:
             stmt.append((kind, val))
 
@@ -198,19 +219,93 @@ def _finalize_proxies(raw: dict[str, str | None]) -> dict[str, str]:
     return {"http": http_proxy, "https": https_proxy}
 
 
+def resolve_apt_proxy_rules(
+    config: MyAptConfig,
+    apt_file: Path,
+    apt_dir: Path,
+) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    """Resolve scheme proxies and per-host `Acquire::http(s)::Proxy::<host>` overrides."""
+    explicit = config.download.proxy.strip()
+    if explicit:
+        norm = _normalize_proxy_val(explicit)
+        return {"http": norm, "https": norm}, {}
+    state = _AptProxyState()
+    for conf_file in _collect_apt_conf_files(apt_file, apt_dir):
+        _extract_apt_proxies_from_text(_read_text_safe(conf_file), state)
+    return _finalize_proxies(state.proxies), state.host_proxies
+
+
 def resolve_apt_proxies(
     config: MyAptConfig,
     apt_file: Path,
     apt_dir: Path,
 ) -> dict[str, str]:
     """Resolve effective HTTP and HTTPS proxies honoring `[download].proxy` then `apt.conf(5)`."""
-    explicit = config.download.proxy.strip()
-    if explicit:
-        return {"http": explicit, "https": explicit}
-    raw: dict[str, str | None] = {"http": None, "https": None}
-    for conf_file in _collect_apt_conf_files(apt_file, apt_dir):
-        _extract_apt_proxies_from_text(_read_text_safe(conf_file), raw)
-    return _finalize_proxies(raw)
+    proxies, _ = resolve_apt_proxy_rules(config, apt_file, apt_dir)
+    return proxies
+
+
+def _split_url_scheme_host(url: str) -> tuple[str, str] | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return parsed.scheme.lower(), (parsed.hostname or "").lower()
+    except ValueError:
+        return None
+
+
+def _lookup_host_proxy(
+    scheme: str,
+    host: str,
+    host_proxies: dict[tuple[str, str], str],
+) -> str | None:
+    if not host or not host_proxies:
+        return None
+    if (scheme, host) in host_proxies:
+        return host_proxies[(scheme, host)]
+    return host_proxies.get(("http", host)) if scheme == "https" else None
+
+
+def proxy_for_url(
+    url: str,
+    proxies: dict[str, str],
+    host_proxies: dict[tuple[str, str], str] | None = None,
+) -> str:
+    """Resolve effective proxy for a specific URL, honoring per-host overrides first."""
+    split = _split_url_scheme_host(url)
+    if split is None:
+        return ""
+    scheme, host = split
+    override = _lookup_host_proxy(scheme, host, host_proxies or {})
+    return proxies.get(scheme, "") if override is None else override
+
+
+def any_url_uses_proxy(
+    urls: list[str],
+    proxies: dict[str, str],
+    host_proxies: dict[tuple[str, str], str] | None = None,
+) -> bool:
+    """Return True if any URL in the batch (or empty batch config) routes via proxy."""
+    if not urls:
+        return bool(proxies.get("http") or proxies.get("https"))
+    return any(bool(proxy_for_url(url, proxies, host_proxies)) for url in urls)
+
+
+def effective_scheme_proxies(
+    url: str,
+    proxies: dict[str, str],
+    host_proxies: dict[tuple[str, str], str] | None = None,
+) -> dict[str, str]:
+    """Return per-scheme `{http, https}` effective proxy map for the URL's host."""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if not host:
+        return {"http": proxies.get("http", ""), "https": proxies.get("https", "")}
+    return {
+        "http": proxy_for_url(f"http://{host}/", proxies, host_proxies),
+        "https": proxy_for_url(f"https://{host}/", proxies, host_proxies),
+    }
 
 
 def resolve_apt_proxy(

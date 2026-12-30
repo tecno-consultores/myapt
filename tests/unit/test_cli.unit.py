@@ -947,6 +947,33 @@ def test_req015_req020_exit5_doctor_and_agent_init_diagnostics(
     assert json.loads(capsys.readouterr().out)["command"] == "agent-init"
 
 
+def test_req003_early_argv_scanning_and_bare_max_bytes_validation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """REQ-003: Early argv scanners honor --/value flags/nested commands; bare --max-bytes validates range."""
+    from myapt._cli_parser import early_json_options, guess_command
+
+    opts = early_json_options(["search", "--", "--json", "--max-bytes", "512"], {})
+    assert opts.json_output is False
+    assert opts.max_bytes == 4096
+
+    last_mb = early_json_options(
+        ["--max-bytes", "512", "--max-bytes", "1024", "context"], {}
+    )
+    assert last_mb.max_bytes == 1024
+    assert guess_command(["ppa", "add", "--bad", "--json"]) == "ppa add"
+    assert guess_command(["repo", "remove", "demo"]) == "repo remove"
+
+    rc_bad = main(
+        ["--max-bytes", "10", "--json"], env={}, probe=_probe_for_cli(tmp_path)
+    )
+    assert rc_bad == ExitCode.USAGE_ERROR
+    err_doc = json.loads(capsys.readouterr().out)
+    assert err_doc["ok"] is False
+    assert err_doc["exit_code"] == int(ExitCode.USAGE_ERROR)
+
+
 def test_req003_cli_broken_pipe_on_stdout_write_returns_ok(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

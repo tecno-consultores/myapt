@@ -6,8 +6,8 @@
 - **Spec-ID:** SPEC-MYAPT-V02-HOLD
 - **Status:** APPROVED
 - **Origin:** FORWARD
-- **Scope:** `src/myapt/{_cli_parser,_catalog,_queries,safety,ops,views,cli,repos}.py`, `debian/myapt.1`, `tests/unit/`, `tests/integration/`
-- **Updated:** 2026-12-28
+- **Scope:** `src/myapt/{_cli_parser,_catalog,_hold,_queries,models,reporting,safety,ops,views,cli,repos}.py`, `debian/myapt.1`, `tests/unit/`, `tests/integration/`
+- **Updated:** 2026-12-30
 
 > **Status:** `APPROVED` by human authorization on `2026-12-28` (`qa-11x-spec-driven`).
 
@@ -48,9 +48,9 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-023 | MUST | PASS | `src/myapt/_queries.py:L439` | `tests/unit/test_hold.unit.py` | Read-only `list --held` via `dpkg-query` + Multi-Arch sorting + `--limit`/`MYAPT_READ_ONLY=1` + unmocked E2E |
-| REQ-024 | MUST | PASS | `src/myapt/_hold.py:L90` | `tests/integration/test_real_world_e2e.int.py` | Non-interactive `apt-mark hold`/`unhold`, `--dry-run`, idempotent `already_in_state`, `--quiet-ok <= 512 B`, real upgrade `kept_back` E2E |
+| REQ-023 | MUST | PASS | `src/myapt/_queries.py:L447` | `tests/unit/test_hold.unit.py` | Read-only `list --held` via `dpkg-query` + Multi-Arch sorting + `--limit`/`MYAPT_READ_ONLY=1` + unmocked E2E |
+| REQ-024 | MUST | PASS | `src/myapt/_hold.py:L90` | `tests/integration/test_real_world_e2e.int.py` | Non-interactive `apt-mark hold`/`unhold` (`DPkg::Lock::Timeout`), `--dry-run`, idempotent `already_in_state`, `--quiet-ok <= 512 B`, real upgrade `kept_back` E2E |
 | REQ-025 | MUST | PASS | `src/myapt/safety.py:L196` | `tests/unit/test_hold.unit.py` | Fail-closed exit `6` under `MYAPT_READ_ONLY=1`, `[safety].read_only`, non-root, and HostGrid Day-2 without `--allow-managed-host` |
 | REQ-026 | MUST | PASS | `src/myapt/_hold.py:L79` | `tests/unit/test_hold.unit.py` | Fail-closed exit `2` with `data["missing"]` and `0` mutations on uninstalled/invalid/empty package specs |
-| REQ-027 | MUST | PASS | `src/myapt/views.py:L151` | `tests/unit/test_hold.unit.py` | `context.held_count` (`<= 4096 B`), `capabilities` (`hold`/`unhold`/`list --held`), `debian/myapt.1`, `dependencies = []` |
+| REQ-027 | MUST | PASS | `src/myapt/views.py:L153` | `tests/unit/test_hold.unit.py` | `context.held_count` (`<= 4096 B`), `capabilities` (`hold`/`unhold`/`list --held`), `debian/myapt.1`, `dependencies = []` |
 | REQ-028 | SHOULD | PASS | `src/myapt/repos.py:L107` | `tests/integration/test_real_world_e2e.int.py` | Automated unit + unmocked offline E2E matrix for Debian `13` (`trixie`) and Ubuntu `26.04` (`resolute`) `os-release`/`zstd`/PPA probe |

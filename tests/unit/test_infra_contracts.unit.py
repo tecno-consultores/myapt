@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import json
 import os
@@ -50,10 +51,26 @@ def test_infra_compose_hardening_and_live_offline_isolation() -> None:
     assert ".:/app:ro" in compose
 
     if os.environ.get("QA_OFFLINE") == "1":
-        for tool in ("apt-get", "dpkg", "dpkg-deb", "dpkg-query", "gpg", "openssl"):
+        for tool in (
+            "apt-get",
+            "apt-cache",
+            "apt-mark",
+            "dpkg",
+            "dpkg-deb",
+            "dpkg-query",
+            "gpg",
+            "openssl",
+        ):
             assert shutil.which(tool) is not None, f"Missing required QA binary: {tool}"
         with pytest.raises(OSError, match=r"Network is unreachable|Errno"):
             socket.create_connection(("1.1.1.1", 80), timeout=1)
+
+
+def _assert_no_banned_tokens(paths: list[Path], banned: tuple[str, ...]) -> None:
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        for tok in banned:
+            assert tok not in text, f"Banned Linux packaging token {tok!r} in {path}"
 
 
 def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
@@ -66,15 +83,27 @@ def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
     assert "qa-static-infra" in mk.split("qa-ci:", 1)[1].splitlines()[0]
     assert "qa-lab:" in mk
 
-    # Exclusive Linux packaging policy: zero local Makefile or CI .deb package build targets
+    banned_pkg_tokens = (
+        "dpkg-buildpackage",
+        "debuild",
+        "nfpm",
+        "rpmbuild",
+        "Dockerfile.packager",
+    )
     assert "qa-deb:" not in mk
     assert "QA_DEB_IMAGE" not in mk
-    assert "dpkg-buildpackage" not in mk
+    assert not list(Path(".").glob("Dockerfile.packager*"))
+    _assert_no_banned_tokens([Path("Makefile")], banned_pkg_tokens)
+    _assert_no_banned_tokens(
+        sorted(Path(".github/workflows").glob("*.yml")),
+        (*banned_pkg_tokens, "qa-deb-packaging:"),
+    )
+    _assert_no_banned_tokens(
+        sorted(Path("scripts").glob("*.sh")), (*banned_pkg_tokens, "dpkg-deb")
+    )
 
     wf = Path(".github/workflows/qa-11x-pr.yml").read_text(encoding="utf-8")
     assert "concurrency:" in wf
-    assert "qa-deb-packaging:" not in wf
-    assert "dpkg-buildpackage" not in wf
     assert "ubuntu-24.04" in wf
     assert "qa-trivy-audit:" in wf
 
@@ -82,6 +111,11 @@ def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
     assert "--tmpfs '/tmp:size=64M," not in auditar
     assert "--tmpfs '/tmp:size=512M," in auditar
     assert "--memory=2g" in auditar
+
+    sbom_sh = Path("scripts/generar-sbom-cyclonedx.sh").read_text(encoding="utf-8")
+    assert "--network none" in sbom_sh
+    assert "--memory=2g" in sbom_sh
+    assert "--tmpfs /tmp:size=512M," in sbom_sh
 
 
 def test_infra_version_single_source_parity() -> None:
@@ -307,7 +341,11 @@ def test_infra_mutmut_scope_and_also_copy_parity() -> None:
 
     mk = Path("Makefile").read_text(encoding="utf-8")
     qa_mut_section = mk.split("qa-mutation:", 1)[1].split("qa-lab:", 1)[0]
-    assert "/app/.agents" not in qa_mut_section
+    assert not re.search(r"/app/\.agents(?:\s|$)", qa_mut_section)
+    for entry in also_copy:
+        assert f"/app/{entry}" in qa_mut_section, (
+            f"also_copy entry '{entry}' missing from Makefile qa-mutation cp list"
+        )
 
 
 def test_infra_mutmut_run_strips_pythonpath_and_disables_core_dumps(
@@ -367,17 +405,78 @@ def _resolve_catalog_parser(
     return cmd_parser
 
 
+def _collect_parser_command_names(
+    root_choices: dict[str, argparse.ArgumentParser],
+) -> set[str]:
+    names: set[str] = set()
+    for root_name, root_parser in root_choices.items():
+        nested = _extract_subparser_choices(root_parser)
+        if nested:
+            names.update(f"{root_name} {sub_name}" for sub_name in nested)
+        else:
+            names.add(root_name)
+    return names
+
+
+def _assert_catalog_entry_flags(
+    entry: dict[str, Any],
+    root_choices: dict[str, argparse.ArgumentParser],
+    global_set: set[str],
+) -> None:
+    name = str(entry["name"])
+    cmd_parser = _resolve_catalog_parser(root_choices, name)
+    parser_local = _parser_option_strings(cmd_parser) - global_set
+    catalog_flags = set(entry["flags"])
+    missing = catalog_flags - _parser_option_strings(cmd_parser)
+    assert not missing, f"Missing parser flags for '{name}': {sorted(missing)}"
+    if not name.startswith("agent-init"):
+        extra = parser_local - catalog_flags
+        assert not extra, f"Undocumented parser flags for '{name}': {sorted(extra)}"
+
+
 def test_infra_catalog_subcommands_match_cli_parser() -> None:
-    """Every subcommand and flag in myapt._catalog is registered in build_parser()."""
+    """Bidirectional parity between _catalog, build_parser(), nested subcommands, and MUTATING_COMMANDS."""
+    from myapt.safety import MUTATING_COMMANDS
+
     parser = build_parser()
     root_choices = _extract_subparser_choices(parser)
+    global_set = set(GLOBAL_FLAGS) | {"-h", "--help"}
     assert set(GLOBAL_FLAGS) <= _parser_option_strings(parser)
 
-    catalog_roots: set[str] = set()
     for entry in SUBCOMMANDS:
-        name = str(entry["name"])
-        catalog_roots.add(name.split()[0])
-        cmd_parser = _resolve_catalog_parser(root_choices, name)
-        missing = set(entry["flags"]) - _parser_option_strings(cmd_parser)
-        assert not missing, f"Missing parser flags for '{name}': {sorted(missing)}"
-    assert catalog_roots == set(root_choices)
+        _assert_catalog_entry_flags(entry, root_choices, global_set)
+    catalog_names = {str(entry["name"]) for entry in SUBCOMMANDS}
+    catalog_mutating = {
+        str(entry["name"]) for entry in SUBCOMMANDS if entry["mutating"]
+    }
+    assert _collect_parser_command_names(root_choices) <= catalog_names
+    assert catalog_mutating == set(MUTATING_COMMANDS)
+
+
+def _imported_module_names(src: Path) -> set[str]:
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    return imported
+
+
+def test_infra_ast_boundaries_json_zero_violations() -> None:
+    """Verify every import in src/myapt/*.py complies with .agents/boundaries.json."""
+    cfg = json.loads(Path(".agents/boundaries.json").read_text(encoding="utf-8"))
+    rules = next(rs["rules"] for rs in cfg["rules_sets"] if rs["kind"] == "forbidden")
+    for rule in rules:
+        src = Path(rule["source"])
+        if not src.is_file():
+            continue
+        imported_mods = _imported_module_names(src)
+        forbidden_mods = {
+            "myapt." + Path(f).stem
+            for f in rule["forbidden"]
+            if f.startswith("src/myapt/")
+        }
+        overlap = imported_mods & forbidden_mods
+        assert not overlap, f"Boundary violation in {src}: {sorted(overlap)}"
