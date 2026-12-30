@@ -43,25 +43,45 @@ _SAMPLE_DPKG_STATES = (
 )
 
 
+def _dispatch_state_cmd(
+    spec: AptCommandSpec,
+    states_stdout: str,
+    native_arch: str,
+    apt_mark_rc: int,
+    apt_mark_stderr: str,
+) -> subprocess.CompletedProcess[str]:
+    if spec.args[0] == "dpkg" and "--print-architecture" in spec.args:
+        return subprocess.CompletedProcess(
+            list(spec.args), 0, stdout=f"{native_arch}\n", stderr=""
+        )
+    if spec.args[0] == "dpkg-query":
+        return subprocess.CompletedProcess(
+            list(spec.args), 0, stdout=states_stdout, stderr=""
+        )
+    if spec.args[0] == "apt-mark":
+        return subprocess.CompletedProcess(
+            list(spec.args), apt_mark_rc, stdout="", stderr=apt_mark_stderr
+        )
+    return subprocess.CompletedProcess(list(spec.args), 0, stdout="", stderr="")
+
+
 def _state_runner(
     states_stdout: str,
     *,
     apt_mark_rc: int = 0,
     apt_mark_stderr: str = "",
+    native_arch: str = "amd64",
     recorded: list[tuple[str, ...]] | None = None,
+    recorded_specs: list[AptCommandSpec] | None = None,
 ) -> Any:
     def _run(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
         if recorded is not None:
             recorded.append(spec.args)
-        if spec.args[0] == "dpkg-query":
-            return subprocess.CompletedProcess(
-                list(spec.args), 0, stdout=states_stdout, stderr=""
-            )
-        if spec.args[0] == "apt-mark":
-            return subprocess.CompletedProcess(
-                list(spec.args), apt_mark_rc, stdout="", stderr=apt_mark_stderr
-            )
-        return subprocess.CompletedProcess(list(spec.args), 0, stdout="", stderr="")
+        if recorded_specs is not None:
+            recorded_specs.append(spec)
+        return _dispatch_state_cmd(
+            spec, states_stdout, native_arch, apt_mark_rc, apt_mark_stderr
+        )
 
     return _run
 
@@ -90,10 +110,22 @@ def test_req023_held_packages_and_list_held_pagination(
     assert states["curl"] == "hold"
     assert states["curl:amd64"] == "hold"
     assert states["nginx"] == "install"
-    assert states["zlib1g"] == "hold"
+    # Multi-Arch: bare 'zlib1g' resolves to native amd64 ('install'), NOT foreign held i386
+    assert states["zlib1g"] == "install"
     assert states["zlib1g:amd64"] == "install"
     assert states["zlib1g:i386"] == "hold"
     assert "removed-pkg" not in states
+
+    # Package with arch=all or foreign-only arch resolves deterministically
+    arch_all_states = installed_package_states(
+        _state_runner(
+            "tzdata\tall\thold\tinstalled\t2025a\n"
+            "foreign-only\tarm64\thold\tinstalled\t1.0\n",
+            native_arch="amd64",
+        )
+    )
+    assert arch_all_states["tzdata"] == "hold"
+    assert arch_all_states["foreign-only"] == "hold"
 
     direct = run_list("held", runner, limit=1)
     assert direct["filter"] == "held"
@@ -137,9 +169,11 @@ def test_req023_held_packages_strict_and_non_strict_error() -> None:
 
 
 class _DynamicHoldRunner:
-    def __init__(self, initial_raw: str) -> None:
+    def __init__(self, initial_raw: str, *, native_arch: str = "amd64") -> None:
         self.raw = initial_raw
+        self.native_arch = native_arch
         self.recorded: list[tuple[str, ...]] = []
+        self.recorded_specs: list[AptCommandSpec] = []
 
     def _apply_apt_mark(self, args: tuple[str, ...]) -> None:
         if "hold" in args:
@@ -147,6 +181,11 @@ class _DynamicHoldRunner:
                 "nginx\tamd64\tinstall\tinstalled",
                 "nginx\tamd64\thold\tinstalled",
             )
+            if "zlib1g" in args:
+                self.raw = self.raw.replace(
+                    "zlib1g\tamd64\tinstall\tinstalled",
+                    "zlib1g\tamd64\thold\tinstalled",
+                )
         elif "unhold" in args:
             self.raw = self.raw.replace(
                 "curl\tamd64\thold\tinstalled",
@@ -155,6 +194,11 @@ class _DynamicHoldRunner:
 
     def __call__(self, spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
         self.recorded.append(spec.args)
+        self.recorded_specs.append(spec)
+        if spec.args[0] == "dpkg" and "--print-architecture" in spec.args:
+            return subprocess.CompletedProcess(
+                list(spec.args), 0, stdout=f"{self.native_arch}\n", stderr=""
+            )
         if spec.args[0] == "dpkg-query":
             return subprocess.CompletedProcess(
                 list(spec.args), 0, stdout=self.raw, stderr=""
@@ -170,11 +214,12 @@ class _DynamicHoldRunner:
 def test_req024_op_hold_unhold_dry_run_idempotent_and_failure(
     tmp_path: Path,
 ) -> None:
-    """REQ-024: op_hold/op_unhold mutate via apt-mark, honor dry-run & idempotency, and fail on apt-mark error."""
-    cfg = MyAptConfig(logging=LoggingConfig(dir=str(tmp_path / "logs")))
+    """REQ-024: op_hold/op_unhold mutate via apt-mark, honor dry-run, 0640 logs, Multi-Arch, and idempotency."""
+    log_dir = tmp_path / "logs"
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(log_dir)))
     runner = _DynamicHoldRunner(_SAMPLE_DPKG_STATES)
     env = OpsEnv(
-        runner_env=RunnerEnv(runner=runner),
+        runner_env=RunnerEnv(runner=runner, log_dir_override=log_dir),
         extra_apt_args=("-o", "Dir::State::status=/var/empty/s"),
     )
 
@@ -184,6 +229,8 @@ def test_req024_op_hold_unhold_dry_run_idempotent_and_failure(
     assert dry["already_in_state"] == ["curl"]
     assert dry["held_count"] == 3
     assert dry["dry_run"] is True
+    assert dry["log_path"] == ""
+    assert not log_dir.exists()
     assert not any(cmd[0] == "apt-mark" for cmd in runner.recorded)
 
     held = op_hold(HoldRequest(("nginx", "curl")), cfg, env=env)
@@ -191,22 +238,50 @@ def test_req024_op_hold_unhold_dry_run_idempotent_and_failure(
     assert held["already_in_state"] == ["curl"]
     assert held["held_count"] == 3
     assert held["dry_run"] is False
-    apt_calls = [cmd for cmd in runner.recorded if cmd[0] == "apt-mark"]
-    assert apt_calls == [
+    assert held["log_path"]
+    log_file = Path(held["log_path"])
+    assert log_file.is_file()
+    assert (log_file.stat().st_mode & 0o777) == 0o640
+    apt_specs = [sp for sp in runner.recorded_specs if sp.args[0] == "apt-mark"]
+    assert [sp.args for sp in apt_specs] == [
         ("apt-mark", "-o", "Dir::State::status=/var/empty/s", "hold", "--", "nginx")
     ]
+    assert apt_specs[0].timeout_sec == 120
 
     noop = op_hold(HoldRequest(("nginx",)), cfg, env=env)
     assert noop["changed"] == []
     assert noop["already_in_state"] == ["nginx"]
+    assert noop["log_path"] == ""
     assert len([cmd for cmd in runner.recorded if cmd[0] == "apt-mark"]) == 1
+
+    # Multi-Arch: bare zlib1g holds native amd64 even when zlib1g:i386 is held; zlib1g:i386 is already held
+    ma_held = op_hold(HoldRequest(("zlib1g", "zlib1g:i386")), cfg, env=env)
+    assert ma_held["changed"] == ["zlib1g"]
+    assert ma_held["already_in_state"] == ["zlib1g:i386"]
+    assert ma_held["held_count"] == 4
 
     dry_un = op_unhold(HoldRequest(("curl",), dry_run=True), cfg, env=env)
     assert dry_un["changed"] == ["curl"]
-    assert dry_un["held_count"] == 2
+    assert dry_un["held_count"] == 3
     unheld = op_unhold(HoldRequest(("curl",)), cfg, env=env)
     assert unheld["changed"] == ["curl"]
-    assert unheld["held_count"] == 2
+    assert unheld["held_count"] == 3
+    assert Path(unheld["log_path"]).is_file()
+
+    # Unhold idempotency: already unheld curl performs 0 apt-mark calls
+    prev_mark_count = len([cmd for cmd in runner.recorded if cmd[0] == "apt-mark"])
+    un_noop = op_unhold(HoldRequest(("curl",)), cfg, env=env)
+    assert un_noop["changed"] == []
+    assert un_noop["already_in_state"] == ["curl"]
+    assert un_noop["log_path"] == ""
+    assert (
+        len([cmd for cmd in runner.recorded if cmd[0] == "apt-mark"]) == prev_mark_count
+    )
+
+    # Zero floor on _projected_held_count during unhold dry-run when held_packages < delta
+    from myapt._hold import _projected_held_count
+
+    assert _projected_held_count("unhold", 0, 2) == 0
 
     fail_env = OpsEnv(
         runner_env=RunnerEnv(
@@ -214,12 +289,14 @@ def test_req024_op_hold_unhold_dry_run_idempotent_and_failure(
                 _SAMPLE_DPKG_STATES,
                 apt_mark_rc=1,
                 apt_mark_stderr="E: Unable to write",
-            )
+            ),
+            log_dir_override=log_dir,
         )
     )
     with pytest.raises(MyAptError) as exc_fail:
         op_hold(HoldRequest(("nginx",)), cfg, env=fail_env)
     assert exc_fail.value.exit_code == ExitCode.GENERIC_ERROR
+    assert exc_fail.value.data["stage"] == "apt"
 
 
 def test_req025_hold_unhold_guardrails_readonly_root_and_hostgrid(
@@ -346,7 +423,13 @@ def test_req024_req027_cli_hold_unhold_context_and_capabilities(
     assert rc_hold == 0
     raw_hold = capsys.readouterr().out.strip()
     assert len(raw_hold.encode("utf-8")) <= 512
-    assert json.loads(raw_hold)["command"] == "hold"
+    hold_doc = json.loads(raw_hold)
+    assert hold_doc["command"] == "hold"
+    assert hold_doc["data"]["changed"] == ["nginx"]
+    assert hold_doc["data"]["already_in_state"] == []
+    assert hold_doc["data"]["held_count"] == 1
+    assert hold_doc["data"]["dry_run"] is False
+    assert hold_doc["data"]["log_path"] == ""
 
     rc_unhold = main(["unhold", "nginx", "--dry-run", "--json"], env={}, probe=probe)
     assert rc_unhold == 0
@@ -410,3 +493,21 @@ def test_req028_debian_trixie_and_ubuntu_resolute_matrix(
         )
     assert exc_zstd.value.exit_code == ExitCode.USAGE_ERROR
     assert "zstd" in exc_zstd.value.message.lower()
+
+    # Debian 13 (trixie) falling back to noble/jammy also fails closed exit 2 without zstd
+    monkeypatch.setattr("myapt.repos._probe_ppa_suite", lambda *_a: "noble")
+    env_trixie_no_zstd = RepoEnv(
+        os_release_path=trixie_os,
+        sources_list_path=tmp_path / "t.list",
+        sources_dir=tmp_path / "t.d",
+        keyrings_dir=tmp_path / "tk.d",
+        runner=_old_dpkg,
+    )
+    with pytest.raises(MyAptError) as exc_trixie_zstd:
+        add_ppa(
+            PpaAddRequest("sinfallas/stuff", dry_run=True),
+            default_config(),
+            env=env_trixie_no_zstd,
+        )
+    assert exc_trixie_zstd.value.exit_code == ExitCode.USAGE_ERROR
+    assert "zstd" in exc_trixie_zstd.value.message.lower()

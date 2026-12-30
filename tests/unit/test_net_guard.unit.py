@@ -714,3 +714,27 @@ def test_req009_global_ip_literal_allowed_with_skip_dns_for_proxy() -> None:
     )
     assert host == "93.184.216.34"
     assert ips == ["93.184.216.34"]
+
+
+def test_req009_https_target_via_https_proxy_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-009: HTTPS target through https:// proxy fails closed without opening a raw TCP socket."""
+    dialed = False
+
+    def _forbid_connect(*_args: object, **_kwargs: object) -> None:
+        nonlocal dialed
+        dialed = True
+        raise AssertionError("Must not dial raw TCP socket for HTTPS-over-HTTPS proxy")
+
+    monkeypatch.setattr("myapt.net_guard._connect_pinned_socket", _forbid_connect)
+    opener = build_safe_opener(
+        NetPolicy(require_https=True, allow_private_lan=True),
+        proxy_url="https://user:secret@10.0.0.5:3142",
+        resolver=lambda _h, _p: ["10.0.0.5"],
+    )
+    with pytest.raises(MyAptError) as exc_tls:
+        opener.open("https://deb.debian.org/debian/Release", timeout=5)
+    assert exc_tls.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert "TLS-in-TLS" in exc_tls.value.message
+    assert dialed is False

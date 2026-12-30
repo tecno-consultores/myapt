@@ -559,3 +559,82 @@ def test_req003_truncated_count_unchanged_for_non_synced_keys() -> None:
     doc_pretty = json.loads(out_pretty)
     assert doc_pretty["data"]["truncated"] is True
     assert doc_pretty["data"]["count"] == 99
+
+
+@pytest.mark.parametrize(
+    ("envelope", "budget"),
+    [
+        (
+            CommandEnvelope(
+                "agent-init --write",
+                False,
+                ExitCode.GUARDRAIL_BLOCKED,
+                data={"guardrail": "read_only"},
+                errors=("\U0001f525" * 48,),
+            ),
+            256,
+        ),
+        (
+            CommandEnvelope(
+                "install",
+                True,
+                ExitCode.OK,
+                data={"detail": "\U0001f680" * 60},
+            ),
+            256,
+        ),
+    ],
+)
+def test_req003_utf8_multibyte_max_bytes_strictly_bounded(
+    envelope: CommandEnvelope,
+    budget: int,
+) -> None:
+    """REQ-003: serialize_json strictly respects --max-bytes even on 4-byte UTF-8 payloads."""
+    raw = serialize_json(envelope, GlobalOptions(json_output=True, max_bytes=budget))
+    assert len(raw.encode("utf-8")) <= budget
+    parsed = json.loads(raw)
+    assert parsed["schema_version"] == "1.0"
+
+
+def test_req024_quiet_ok_preserves_hold_changed_and_already_in_state() -> None:
+    """REQ-024: --quiet-ok preserves non-empty changed/already_in_state and trims within 512 B."""
+    env = CommandEnvelope(
+        "hold",
+        True,
+        ExitCode.OK,
+        data={
+            "action": "hold",
+            "changed": ["nginx", "curl"],
+            "already_in_state": ["openssl"],
+            "held_count": 3,
+            "dry_run": False,
+            "log_path": "/var/log/myapt/hold.log",
+        },
+    )
+    raw = serialize_json(env, GlobalOptions(json_output=True, quiet_ok=True))
+    assert len(raw.encode("utf-8")) <= QUIET_OK_MAX_BYTES
+    doc = json.loads(raw)
+    assert doc["data"]["changed"] == ["nginx", "curl"]
+    assert doc["data"]["already_in_state"] == ["openssl"]
+    assert doc["data"]["held_count"] == 3
+    assert doc["data"]["dry_run"] is False
+    assert doc["data"]["log_path"] == "/var/log/myapt/hold.log"
+
+    huge = CommandEnvelope(
+        "hold",
+        True,
+        ExitCode.OK,
+        data={
+            "action": "hold",
+            "changed": [f"pkg-long-name-{i:03d}" for i in range(60)],
+            "already_in_state": [],
+            "held_count": 60,
+            "dry_run": False,
+            "log_path": "/var/log/myapt/hold.log",
+        },
+    )
+    raw_huge = serialize_json(huge, GlobalOptions(json_output=True, quiet_ok=True))
+    assert len(raw_huge.encode("utf-8")) <= QUIET_OK_MAX_BYTES
+    doc_huge = json.loads(raw_huge)
+    assert doc_huge["data"]["truncated"] is True
+    assert doc_huge["data"]["held_count"] == 60

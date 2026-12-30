@@ -4,10 +4,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
+import tempfile
 import urllib.parse
 from pathlib import Path
 
+from myapt._net_policy import NetPolicy, validate_url
+from myapt.errors import ExitCode, MyAptError
 from myapt.models import MyAptConfig
 
 _APT_CONF_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
@@ -220,3 +225,75 @@ def resolve_apt_proxy(
     if scheme:
         return proxies.get(scheme.lower(), "")
     return proxies["http"] or proxies["https"]
+
+
+_APT_PROXY_POLICY = NetPolicy(
+    require_https=False,
+    allow_private_lan=True,
+    allow_loopback=True,
+)
+_PROXY_BYPASS: dict[str, str] = {"direct": "DIRECT", "false": "false"}
+
+
+def validate_apt_proxy(raw_proxy: str) -> str:
+    """Validate configured APT proxy against anti-SSRF and APT config syntax."""
+    proxy = raw_proxy.strip()
+    if not proxy:
+        return ""
+    bypass = _PROXY_BYPASS.get(proxy.lower())
+    if bypass is not None:
+        return bypass
+    if any(ch in proxy for ch in ('"', "\\")):
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "Invalid characters in configured APT proxy URL.",
+        )
+    validate_url(proxy, _APT_PROXY_POLICY, skip_dns_for_proxy=True)
+    return proxy
+
+
+def proxy_has_credentials(proxy: str) -> bool:
+    """Return True if proxy URL contains embedded userinfo credentials."""
+    parsed = urllib.parse.urlsplit(proxy)
+    return parsed.username is not None or parsed.password is not None
+
+
+def _write_ephemeral_proxy_conf(proxy: str) -> Path:
+    fd, raw_path = tempfile.mkstemp(prefix="myapt-proxy-", suffix=".conf")
+    path = Path(raw_path)
+    try:
+        os.fchmod(fd, 0o600)
+        body = (
+            f'Acquire::http::Proxy "{proxy}";\nAcquire::https::Proxy "{proxy}";\n'
+        ).encode()
+        os.write(fd, body)
+    except OSError as exc:
+        path.unlink(missing_ok=True)
+        raise MyAptError(
+            ExitCode.GENERIC_ERROR,
+            f"Unable to write ephemeral APT proxy config: {exc}",
+        ) from exc
+    finally:
+        os.close(fd)
+    return path
+
+
+def prepare_proxy_exec_args(
+    args: tuple[str, ...],
+    config: MyAptConfig,
+) -> tuple[tuple[str, ...], Path | None]:
+    """Isolate credentialed APT proxies into a temporary `0600` `-c` config file."""
+    proxy = validate_apt_proxy(config.download.proxy)
+    if not proxy or not args or args[0] != "apt-get":
+        return args, None
+    if not proxy_has_credentials(proxy):
+        return args, None
+    conf_path = _write_ephemeral_proxy_conf(proxy)
+    return ("apt-get", "-c", str(conf_path), *args[1:]), conf_path
+
+
+def cleanup_proxy_conf(proxy_conf: Path | None) -> None:
+    """Remove ephemeral proxy config file without masking primary errors."""
+    if proxy_conf is not None:
+        with contextlib.suppress(OSError):
+            proxy_conf.unlink(missing_ok=True)

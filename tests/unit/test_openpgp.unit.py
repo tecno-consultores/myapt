@@ -88,7 +88,7 @@ def test_req010_crc24_and_fingerprint_normalization() -> None:
     assert exc.value.exit_code == ExitCode.USAGE_ERROR
 
 
-@pytest.mark.parametrize("length_type", [0, 1, 2, 3])
+@pytest.mark.parametrize("length_type", [0, 1, 2])
 def test_req010_old_format_packets_and_multikey_primary_selection(
     length_type: int,
 ) -> None:
@@ -97,9 +97,7 @@ def test_req010_old_format_packets_and_multikey_primary_selection(
     subkey_body = _sample_v4_body(40, seed=0x22)
     uid_pkt = _encode_old_packet(13, b"Test Maintainer <test@example.com>", 0)
     primary_pkt = _encode_old_packet(6, primary_body, length_type)
-    raw = primary_pkt
-    if length_type != 3:
-        raw += uid_pkt + _encode_old_packet(14, subkey_body, 0)
+    raw = primary_pkt + uid_pkt + _encode_old_packet(14, subkey_body, 0)
     armored = _armor_packets(raw)
     expected = _expected_v4_fpr(primary_body)
     assert verify_armored_key_fingerprint(armored, expected) == expected
@@ -351,3 +349,63 @@ def test_req011_rejects_tag0_and_non_first_primary_key() -> None:
         exc_empty.value.message
         == "OpenPGP key block contains no primary Public-Key packet (Tag 6)."
     )
+
+
+def test_req011_rejects_secret_key_smuggling_indeterminate_len_and_ctrl_headers() -> (
+    None
+):
+    """REQ-010 / REQ-011: Reject Tag 5 smuggling, old-format length_type=3, and control chars in armor headers."""
+    body_a = _sample_v4_body(32, seed=0x51)
+    body_b = _sample_v4_body(32, seed=0x52)
+    fpr_a = _expected_v4_fpr(body_a)
+
+    # Tag 5 (Secret-Key) smuggled after valid Tag 6 + Tag 13 MUST fail closed
+    smuggled_tag5 = (
+        _encode_new_packet(6, body_a)
+        + _encode_new_packet(13, b"Legit <legit@example.com>")
+        + _encode_new_packet(5, body_b)
+        + _encode_new_packet(13, b"Attacker <evil@example.com>")
+    )
+    with pytest.raises(MyAptError) as exc_tag5:
+        verify_armored_key_fingerprint(_armor_packets(smuggled_tag5), fpr_a)
+    assert exc_tag5.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert "Disallowed OpenPGP packet tag 5" in exc_tag5.value.message
+
+    # Disallowed Tag 8 (Compressed Data) also rejected
+    smuggled_tag8 = _encode_new_packet(6, body_a) + _encode_new_packet(8, b"\x01data")
+    with pytest.raises(MyAptError) as exc_tag8:
+        extract_v4_fingerprint(_armor_packets(smuggled_tag8))
+    assert exc_tag8.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert "Disallowed OpenPGP packet tag 8" in exc_tag8.value.message
+
+    # Valid Transferable Public Key tags {2, 6, 13, 14, 17} pass cleanly
+    valid_tpk = (
+        _encode_new_packet(6, body_a)
+        + _encode_new_packet(13, b"User <u@example.com>")
+        + _encode_new_packet(2, b"\x04\x13" + b"\x00" * 10)
+        + _encode_new_packet(14, body_b)
+        + _encode_new_packet(17, b"\x01\x00")
+    )
+    assert verify_armored_key_fingerprint(_armor_packets(valid_tpk), fpr_a) == fpr_a
+
+    # Old-format indeterminate length (length_type == 3) MUST fail closed
+    indeterminate_pkt = bytes([0x80 | (6 << 2) | 3]) + body_a
+    with pytest.raises(MyAptError) as exc_indet:
+        extract_v4_fingerprint(_armor_packets(indeterminate_pkt))
+    assert exc_indet.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    assert "indeterminate" in exc_indet.value.message.lower()
+
+    # ASCII control characters (\x00, \x07, \x1b, \x7f) in armor headers MUST fail closed
+    valid_lines = _armor_packets(_encode_new_packet(6, body_a)).splitlines()
+    body_and_crc = "\n".join(valid_lines[2:-1])
+    for ctrl_val in ("abc\x00def", "abc\x07def", "abc\x1b[31mred", "abc\x7fdef"):
+        ctrl_armor = (
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+            f"Comment: {ctrl_val}\n\n"
+            f"{body_and_crc}\n"
+            "-----END PGP PUBLIC KEY BLOCK-----\n"
+        )
+        with pytest.raises(MyAptError) as exc_ctrl:
+            decode_ascii_armor(ctrl_armor)
+        assert exc_ctrl.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "armor header" in exc_ctrl.value.message

@@ -14,7 +14,7 @@ from myapt.models import CommandEnvelope, GlobalOptions
 
 QUIET_OK_MAX_BYTES = 512
 _QUIET_PRESERVED_LIST_KEYS: frozenset[str] = frozenset(
-    {"services_to_restart", "active_locks"}
+    {"services_to_restart", "active_locks", "changed", "already_in_state"}
 )
 _COUNT_SYNC_KEYS: frozenset[str] = frozenset({"items", "sources", "ppas"})
 _TRUNCATABLE_KEYS: tuple[str, ...] = (
@@ -131,9 +131,9 @@ def _trim_largest_list(data: dict[str, Any]) -> bool:
 
 def _find_largest_str_key(data: dict[str, Any]) -> tuple[str | None, int]:
     candidates = [
-        (len(val), key)
+        (len(val.encode("utf-8")), key)
         for key, val in data.items()
-        if isinstance(val, str) and len(val) > 64
+        if isinstance(val, str) and len(val.encode("utf-8")) > 64
     ]
     if not candidates:
         return None, 0
@@ -142,11 +142,11 @@ def _find_largest_str_key(data: dict[str, Any]) -> tuple[str | None, int]:
 
 
 def _trim_largest_string(data: dict[str, Any]) -> bool:
-    best_key, best_len = _find_largest_str_key(data)
+    best_key, _best_bytes = _find_largest_str_key(data)
     if best_key is None:
         return False
     text = str(data[best_key])
-    data[best_key] = text[: max(32, best_len // 2)] + "..."
+    data[best_key] = text[: max(8, len(text) // 2)] + "..."
     data["truncated"] = True
     return True
 
@@ -159,8 +159,8 @@ def _trim_error_list(payload: dict[str, Any]) -> bool:
         payload["errors"] = errors[:-1]
         return True
     first = str(errors[0])
-    if len(first) > 48:
-        payload["errors"] = [first[: max(24, len(first) // 2)] + "..."]
+    if len(first.encode("utf-8")) > 24:
+        payload["errors"] = [first[: max(3, len(first) // 2)] + "..."]
         return True
     return False
 

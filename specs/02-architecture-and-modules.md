@@ -3,7 +3,7 @@
 
 # Spec 02: Arquitectura Técnica, Módulos y Motores Internos (`myapt`)
 
-- **Relacionado con:** [myapt-v1-core.spec.md](myapt-v1-core.spec.md)
+- **Relacionado con:** [myapt-v1-core.spec.md](myapt-v1-core.spec.md) · [myapt-v0.2-hold.spec.md](myapt-v0.2-hold.spec.md)
 - **Runtime:** Python `3.11+` stdlib puro (`dependencies = []`) — sin `aria2`, sin `software-properties-common`, sin `gnupg`
 - **Reglas QA-11X de complejidad:** Ruff `C901 <= 5`, `PLR0913 <= 4` (usar dataclasses de opciones/contexto), `PLR0911 <= 4`, cobertura de ramas `>= 95%`.
 
@@ -19,7 +19,7 @@ flowchart TD
     CLI --> Report["reporting.py (Compact Human / Minified JSON / --quiet-ok)"]
 
     Safety --> Planner["planner.py (apt-get -s & --print-uris Parser)"]
-    Safety --> Ops["ops.py (update, install --update --clean, upgrade, remove, fix)"]
+    Safety --> Ops["ops.py / _hold.py (update, install --update --clean, upgrade, remove, autoremove, clean, fix, hold, unhold)"]
     Safety --> Repos["repos.py (ppa/repo DEB822 + Release Probe + zstd + OpenPGP v4)"]
     CLI --> Views["views.py (context, doctor, capabilities, search, policy, list)"]
 
@@ -49,6 +49,7 @@ myapt/
 ├── .agents/boundaries.json         # Reglas topológicas verificadas con Graphify AST
 ├── specs/
 │   ├── myapt-v1-core.spec.md       # Spec EARS aprobada (REQ-001..REQ-022)
+│   ├── myapt-v0.2-hold.spec.md     # Spec EARS aprobada (REQ-023..REQ-028: hold/unhold, list --held, trixie/resolute)
 │   ├── 02-architecture-and-modules.md
 │   ├── 03-cli-and-json-contracts.md
 │   ├── 04-security-hostgrid-and-packaging.md
@@ -60,8 +61,9 @@ myapt/
 │   ├── _catalog.py                 # Catálogo de subcomandos/flags para capabilities
 │   ├── _cli_parser.py              # Construcción de argparse + grupos Human / AI-Automation
 │   ├── _deb822_io.py               # Sanitización DEB822, escritura atómica + rollback y lectura O_NOFOLLOW
+│   ├── _hold.py                    # Ejecución hold/unhold sobre dpkg-query y apt-mark (helper L3 de ops.py)
 │   ├── _http_fetch.py              # Cliente HTTP(S) stdlib con deadline total, max_bytes, Retry-After
-│   ├── _queries.py                 # Consultas dpkg-query / apt-cache / apt-mark (helper L3 de views.py)
+│   ├── _queries.py                 # Consultas dpkg-query / apt-cache / apt-mark (helper L3 de views.py y _hold.py)
 │   ├── _net_policy.py              # Validación anti-SSRF IP/URL, DNS resolver y políticas NetPolicy
 │   ├── _range_fetch.py             # Motor HTTP Range multi-segmento y degradación transparente a flujo único
 │   ├── _sources.py                 # Parser de fuentes APT (.sources + .list)
@@ -78,8 +80,8 @@ myapt/
 │   ├── downloader.py               # Motor paralelo stdlib + HTTP Range + staging mismo FS + SHA-256/512
 │   ├── openpgp.py                  # Parser RFC 4880 ASCII Armor (bloque único) + CRC24 + Tag 6 único v4
 │   ├── repos.py                    # Launchpad API + HEAD Release probe + dpkg zstd + DEB822
-│   ├── ops.py                      # Orquestación: update, install (--update/--clean), upgrade, remove, autoremove, clean, fix
-│   ├── views.py                    # Solo lectura: context, doctor, capabilities, search, policy, list
+│   ├── ops.py                      # Orquestación: update, install (--update/--clean), upgrade, remove, autoremove, clean, fix, hold, unhold
+│   ├── views.py                    # Solo lectura: context (incl. held_count), doctor, capabilities, search, policy, list (--held)
 │   ├── locks.py                    # Inspección solo lectura de locks APT/dpkg y /proc/locks
 │   └── agent_init.py               # Generación/verificación de bloques AGENTS.md / CLAUDE.md / .cursorrules
 └── tests/
@@ -96,7 +98,7 @@ myapt/
 | **L0 Core / Seguridad base** | `errors`, `models`, `openpgp`, `_net_policy`, `net_guard` | Prohibido importar capas superiores (`cli`, `ops`, `repos`, `views`, `_queries`, `downloader`, `apt_runner`, `planner`, `safety`) |
 | **L1 Helpers (Transporte, I/O, Formato & Parser)** | `_sysinfo`, `_sources`, `_apt_conf`, `_deb822_io`, `_http_fetch`, `_range_fetch`, `_catalog`, `_cli_parser`, `reporting` | Prohibido importar motores L2 ni capas L3/L4 (`cli`, `ops`, `repos`, `views`, `_queries`, `downloader`, `apt_runner`, `planner`) |
 | **L2 Domain Engines & Services** | `safety`, `locks`, `config`, `planner`, `downloader`, `repos`, `apt_runner` | Lógica de dominio, guardrails y transporte; prohibido importar L3/L4 (`cli`, `ops`, `views`, `_queries`, `agent_init`) |
-| **L3 Orchestration & View Helpers** | `ops`, `views`, `_queries` (helper de `views`), `agent_init` | Composición de flujos mutantes y vistas de solo lectura (`_queries` no importa `cli`, `ops` ni `views`) |
+| **L3 Orchestration & View Helpers** | `ops`, `_hold` (helper de `ops`), `views`, `_queries` (helper de `views` y `_hold`), `agent_init` | Composición de flujos mutantes y vistas de solo lectura (`_queries` no importa `cli`, `ops`, `views` ni `_hold`; `_hold` no importa `cli`, `ops` ni `views`) |
 | **L4 Presentation** | `cli`, `__main__` (`__init__` para `__version__`) | Entry point argparse + despacho + formateo de salida |
 
 ---

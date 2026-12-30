@@ -17,6 +17,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from myapt._apt_conf import (
+    cleanup_proxy_conf,
+    prepare_proxy_exec_args,
+    proxy_has_credentials,
+    validate_apt_proxy,
+)
 from myapt.errors import ExitCode, MyAptError, redact_secrets
 from myapt.locks import (
     DEFAULT_LOCK_PATHS,
@@ -130,6 +136,8 @@ class RunnerEnv:
 
 def build_noninteractive_env(
     base_env: Mapping[str, str] | None = None,
+    *,
+    config: MyAptConfig | None = None,
 ) -> dict[str, str]:
     """Build deterministic LXC-safe non-interactive environment for APT/dpkg."""
     env = dict(os.environ if base_env is None else base_env)
@@ -138,6 +146,11 @@ def build_noninteractive_env(
     env["NEEDRESTART_MODE"] = "l"
     env["UCF_FORCE_CONFFOLD"] = "1"
     env["LC_ALL"] = "C"
+    if config is not None:
+        proxy = validate_apt_proxy(config.download.proxy)
+        if proxy and proxy.lower() not in {"direct", "false"}:
+            env["http_proxy"] = proxy
+            env["https_proxy"] = proxy
     return env
 
 
@@ -156,8 +169,8 @@ def build_apt_base_args(config: MyAptConfig) -> list[str]:
         "-o",
         "Acquire::Retries=3",
     ]
-    proxy = config.download.proxy.strip()
-    if proxy:
+    proxy = validate_apt_proxy(config.download.proxy)
+    if proxy and not proxy_has_credentials(proxy):
         args.extend(
             [
                 "-o",
@@ -444,10 +457,11 @@ def execute_apt(
 ) -> AptRunOutcome:
     """Execute a non-interactive APT/dpkg command and persist rotated `0640` log."""
     active = RunnerEnv() if env is None else env
+    exec_args, proxy_conf = prepare_proxy_exec_args(call.args, config)
     spec = AptCommandSpec(
-        args=call.args,
+        args=exec_args,
         timeout_sec=call.timeout_sec,
-        env=build_noninteractive_env(),
+        env=build_noninteractive_env(config=config),
     )
     started = time.monotonic()
     try:
@@ -459,6 +473,8 @@ def execute_apt(
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise _handle_timeout_exc(exc, call, config, active) from exc
+    finally:
+        cleanup_proxy_conf(proxy_conf)
     elapsed = int((time.monotonic() - started) * 1000)
     log_path = ""
     if call.write_log:

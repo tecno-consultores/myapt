@@ -57,30 +57,19 @@ def test_infra_compose_hardening_and_live_offline_isolation() -> None:
 
 
 def test_infra_makefile_never_silently_skips_integration_or_scripts() -> None:
-    """Makefile qa-integration, qa-scripts-test, and qa-deb enforce fail-closed Rule Zero."""
+    """Makefile enforces fail-closed Rule Zero and Launchpad-exclusive .deb policy (zero local/CI .deb builds)."""
     mk = Path("Makefile").read_text(encoding="utf-8")
     assert "SKIPPED: no tests/integration" not in mk
     assert "tests/integration/*.int.py suites are required" in mk
     assert "tests/scripts/*.bats suites are required" in mk
-    assert "QA_DEB_IMAGE ?= ubuntu:24.04" not in mk
     assert "qa-static-infra:" in mk
     assert "qa-static-infra" in mk.split("qa-ci:", 1)[1].splitlines()[0]
-    assert "qa-deb:" in mk
     assert "qa-lab:" in mk
 
-    qa_deb_section = mk.split("qa-deb:", 1)[1].split("qa-ci:", 1)[0]
-    assert "@sha256:" in qa_deb_section
-    assert "--read-only" in qa_deb_section
-    assert "--network none" in qa_deb_section
-    assert '-u "$(QA_UID):$(QA_GID)"' in qa_deb_section
-    assert "--exclude=.git" in qa_deb_section
-    assert "dpkg-shims" in qa_deb_section
-    assert "py3compile" in qa_deb_section
-    assert "if command -v lintian" not in qa_deb_section
-    assert "lintian --fail-on error" in qa_deb_section
-    assert "dpkg --root=/tmp/rootfs" in qa_deb_section
-    assert "--force-script-chrootless" in qa_deb_section
-    assert "--purge myapt" in qa_deb_section
+    # Exclusive Linux packaging policy: zero local Makefile or CI .deb package build targets
+    assert "qa-deb:" not in mk
+    assert "QA_DEB_IMAGE" not in mk
+    assert "dpkg-buildpackage" not in mk
 
     wf = Path(".github/workflows/qa-11x-pr.yml").read_text(encoding="utf-8")
     assert "concurrency:" in wf
@@ -289,13 +278,14 @@ def test_infra_mutmut_gate_counts_all_unkilled_statuses(
 
 
 def test_infra_mutmut_scope_and_also_copy_parity() -> None:
-    """[tool.mutmut].only_mutate (13 modules) agrees with CALM, TESTING.md, spec 05, and Makefile."""
+    """[tool.mutmut].only_mutate (14 modules) agrees with CALM, TESTING.md, spec 05, and Makefile."""
     pyproj = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     mutmut_cfg = pyproj["tool"]["mutmut"]
     only_mutate: list[str] = mutmut_cfg["only_mutate"]
     also_copy: list[str] = mutmut_cfg["also_copy"]
 
-    assert len(only_mutate) == 13
+    assert len(only_mutate) == 14
+    assert "src/myapt/_hold.py" in only_mutate
     assert ".agents" not in also_copy
     assert "omit" not in pyproj["tool"]["coverage"]["run"]
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
 
-.PHONY: qa-static-infra qa-lint qa-shell-lint qa-scripts-test qa-unit qa-integration qa-mutation qa-lab qa-deb qa-ci qa-all sbom graph clean-cache clean qa-clean
+.PHONY: qa-static-infra qa-lint qa-shell-lint qa-scripts-test qa-unit qa-integration qa-mutation qa-lab qa-ci qa-all sbom graph clean-cache clean qa-clean
 
 COMPOSE_FILE ?= docker-compose.qa.yml
 SERVICE_NAME ?= qa-backend
@@ -9,7 +9,6 @@ PROJECT_DIR ?= $(CURDIR)
 QA_UID ?= $(shell id -u)
 QA_GID ?= $(shell id -g)
 QA_BASH_IMAGE ?= sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d
-QA_DEB_IMAGE ?=
 export QA_UID QA_GID
 
 qa-static-infra:
@@ -71,19 +70,6 @@ qa-lab:
 	else \
 		echo "❌ [11X] ERROR: sibling ../myapt-lab/harness/run-lab.sh not found." >&2; exit 1; \
 	fi
-
-qa-deb:
-	@echo "📦 [11X] Running offline Debian .deb build + lintian + chrootless install smoke check..."
-	@case "$(QA_DEB_IMAGE)" in \
-		*@sha256:[0-9a-f]*) ;; \
-		*) echo "❌ [11X] QA_DEB_IMAGE must be a pre-built @sha256-pinned Debian packaging image (debhelper, dh-python, pybuild-plugin-pyproject, python3-wheel, lintian)." >&2; exit 2 ;; \
-	esac
-	@docker run --rm --restart=no --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
-		--memory=1g --pids-limit=256 --tmpfs /tmp:size=512M,exec,nosuid,nodev \
-		-u "$(QA_UID):$(QA_GID)" -e HOME=/tmp \
-		-v "$(PROJECT_DIR):/src:ro" -w /tmp \
-		"$(QA_DEB_IMAGE)" \
-		bash -euo pipefail -c 'for tool in dpkg-buildpackage dh lintian; do command -v "$$tool" >/dev/null || { echo "❌ QA_DEB_IMAGE missing required tool: $$tool" >&2; exit 1; }; done; mkdir -p /tmp/dpkg-shims /tmp/myapt-pkg /tmp/rootfs/var/lib/dpkg/{info,updates,triggers} && for shim in py3compile py3clean; do printf "#!/bin/sh\nif [ -n \"\$${DPKG_ROOT:-}\" ]; then exit 0; fi\nexec /usr/bin/%s \"\$$@\"\n" "$$shim" > "/tmp/dpkg-shims/$$shim" && chmod 0755 "/tmp/dpkg-shims/$$shim"; done && : >/tmp/rootfs/var/lib/dpkg/status && tar -C /src --exclude=.git -cf - . | tar -C /tmp/myapt-pkg -xf - && cd /tmp/myapt-pkg && dpkg-buildpackage -us -uc -b && shopt -s nullglob && deb_files=(../myapt_*_all.deb) && (( $${#deb_files[@]} == 1 )) && deb="$${deb_files[0]}" && lintian --fail-on error "$$deb" && PATH="/tmp/dpkg-shims:$$PATH" dpkg --root=/tmp/rootfs --admindir=/tmp/rootfs/var/lib/dpkg --force-not-root --force-depends --force-script-chrootless -i "$$deb" && [ "$$(stat -c %a /tmp/rootfs/var/log/myapt)" = "750" ] && [ -f /tmp/rootfs/etc/myapt/config.toml ] && PYTHONPATH=/tmp/rootfs/usr/lib/python3/dist-packages /tmp/rootfs/usr/bin/myapt --version && PYTHONPATH=/tmp/rootfs/usr/lib/python3/dist-packages /tmp/rootfs/usr/bin/myapt context --json >/dev/null && PATH="/tmp/dpkg-shims:$$PATH" dpkg --root=/tmp/rootfs --admindir=/tmp/rootfs/var/lib/dpkg --force-not-root --force-depends --force-script-chrootless --purge myapt && [ ! -e /tmp/rootfs/var/log/myapt ] && [ ! -e /tmp/rootfs/etc/myapt/config.toml ]'
 
 qa-ci: qa-static-infra qa-lint qa-scripts-test qa-unit qa-integration
 	@echo "✅ [11X] Local Pre-Commit QA Parity (static-infra + lint + scripts-test + unit + integration) passed."

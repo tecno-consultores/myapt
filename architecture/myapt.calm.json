@@ -31,7 +31,7 @@
       "unique-id": "myapt-safety-guard",
       "node-type": "service",
       "name": "Safety, Anti-SSRF, Config & Locks Guard (safety.py / net_guard.py / _net_policy.py / config.py / locks.py)",
-      "description": "Enforces MYAPT_READ_ONLY=1, euid==0 fail-fast, strict Debian package regex, unexpected-removal and protected-package blocks, config.toml O_NOFOLLOW|O_NONBLOCK 1 MiB root-owner validation, DNS-pinned anti-SSRF with TLS SNI (blocking metadata, NAT64, 6to4, Teredo, and reserved IPv6), read-only /proc/locks inspection, and OPS-DEPLOY-GATE-01 Day-2 enforcement on upgrade, remove, autoremove, and fix."
+      "description": "Enforces MYAPT_READ_ONLY=1, euid==0 fail-fast, strict Debian package regex, unexpected-removal and protected-package blocks, config.toml O_NOFOLLOW|O_NONBLOCK 1 MiB root-owner validation, DNS-pinned anti-SSRF with TLS SNI (blocking metadata, NAT64, 6to4, Teredo, and reserved IPv6), read-only /proc/locks inspection, and OPS-DEPLOY-GATE-01 Day-2 enforcement on upgrade, remove, autoremove, fix, hold, and unhold."
     },
     {
       "unique-id": "myapt-downloader",
@@ -49,7 +49,7 @@
       "unique-id": "myapt-apt-runner",
       "node-type": "service",
       "name": "Non-Interactive APT/dpkg Runner & Planner (apt_runner.py / planner.py)",
-      "description": "Executes apt-get/dpkg with shell=False, process-group timeout termination, DEBIAN_FRONTEND=noninteractive, NEEDRESTART_MODE=l (optional needrestart), deterministic apt-get -s + --print-uris planning, 0640 own-log scoped rotation, and Pass-Quiet/Fail-Verbose extraction."
+      "description": "Executes apt-get/dpkg/apt-mark with shell=False, process-group timeout termination, DEBIAN_FRONTEND=noninteractive, NEEDRESTART_MODE=l (optional needrestart), deterministic apt-get -s + --print-uris planning, 0640 own-log scoped rotation, ephemeral 0600 proxy config isolation, and Pass-Quiet/Fail-Verbose extraction."
     },
     {
       "unique-id": "local-apt-system",
@@ -127,7 +127,7 @@
     },
     {
       "unique-id": "rel-ops-views-to-apt-runner",
-      "description": "Ops, views, and _queries execute read-only simulations, dpkg/apt queries, and non-interactive apt-get/dpkg runs.",
+      "description": "Ops, _hold, views, and _queries execute read-only simulations, dpkg/apt queries, and non-interactive apt-get/dpkg/apt-mark runs.",
       "relationship-type": {
         "connects": {
           "source": { "node": "myapt-ops-views" },
@@ -248,7 +248,7 @@
   ],
   "controls": {
     "rule-zero-ephemeral-docker": {
-      "description": "All linters, BATS script tests, unit tests (>=95% branch), offline APT/TLS/CLI/.deb integration tests, mutmut gates (13 modules, >=85%), hardened @sha256-pinned qa-deb builds, offline Trivy IaC config scans (--network none), and myapt-lab runs execute in serialized non-root read-only ephemeral Docker containers; online Trivy fs CVE DB scans run in non-root read-only Docker (CI qa-trivy-audit) and CALM validation runs via MCP.",
+      "description": "All linters, BATS script tests, unit tests (>=95% branch), offline APT/TLS/CLI/.deb integration tests, mutmut gates (14 modules, >=85%), offline Trivy IaC config scans (--network none), and myapt-lab runs execute in serialized non-root read-only ephemeral Docker containers (zero local/CI dpkg-buildpackage .deb builds; Launchpad PPA only); online Trivy fs CVE DB scans run in non-root read-only Docker (CI qa-trivy-audit) and CALM validation runs via MCP.",
       "nodes": ["myapt-cli", "myapt-ops-views", "myapt-safety-guard", "myapt-downloader", "myapt-openpgp-repos", "myapt-apt-runner"],
       "relationships": ["rel-cli-to-safety", "rel-cli-to-ops-views", "rel-cli-to-apt-runner", "rel-ops-views-to-apt-runner", "rel-repos-to-apt-runner"],
       "requirements": [
@@ -278,7 +278,7 @@
       ]
     },
     "input-validation-guardrails-and-hostgrid-gate": {
-      "description": "Strict Debian package regex (shell=False), config.toml O_NOFOLLOW|O_NONBLOCK 1 MiB root-owner/permission validation, MYAPT_READ_ONLY=1, protected-package and unexpected-removal guards, secret/proxy/cookie/query-token redaction, own-log scoped rotation, and OPS-DEPLOY-GATE-01 Day-2 governance enforcement on upgrade, remove, autoremove, and fix on HostGrid-enrolled hosts.",
+      "description": "Strict Debian package regex (shell=False), config.toml O_NOFOLLOW|O_NONBLOCK 1 MiB root-owner/permission validation, MYAPT_READ_ONLY=1, protected-package and unexpected-removal guards, secret/proxy/cookie/query-token redaction, own-log scoped rotation, and OPS-DEPLOY-GATE-01 Day-2 governance enforcement on upgrade, remove, autoremove, fix, hold, and unhold on HostGrid-enrolled hosts.",
       "nodes": ["myapt-cli", "myapt-ops-views", "myapt-safety-guard", "myapt-apt-runner", "local-apt-system"],
       "relationships": ["rel-cli-to-safety", "rel-ops-views-to-safety", "rel-runner-to-safety", "rel-runner-to-local"],
       "requirements": [
@@ -287,7 +287,7 @@
           "config": {
             "control-id": "OPS-DEPLOY-GATE-01",
             "name": "AI Agent Safety Guardrails & Day-2 Governance Respect",
-            "description": "Prevent flag/DEB822 injection, symlink/FIFO config abuse, accidental removals, credential leaks, and ungoverned upgrade/remove/autoremove/fix operations on HostGrid-managed hosts."
+            "description": "Prevent flag/DEB822 injection, symlink/FIFO config abuse, accidental removals, credential leaks, and ungoverned upgrade/remove/autoremove/fix/hold/unhold operations on HostGrid-managed hosts."
           }
         }
       ]

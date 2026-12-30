@@ -68,6 +68,7 @@ def _build_deb_with_payload(
     payload_bytes: bytes = b"",
     depends: str = "",
     postinst: str = "",
+    compression: str = "none",
 ) -> Path:
     pkg_root = work_dir / f"{name}_{version}"
     (pkg_root / "DEBIAN").mkdir(parents=True, exist_ok=True)
@@ -98,7 +99,7 @@ def _build_deb_with_payload(
     cmd = [
         "dpkg-deb",
         "--root-owner-group",
-        "-Znone",
+        f"-Z{compression}",
         "--build",
         str(pkg_root),
         str(deb_path),
@@ -925,6 +926,26 @@ def test_e2e_real_cli_subprocess_and_system_queries(tmp_path: Path) -> None:
     assert bad_pkg.returncode == int(ExitCode.USAGE_ERROR)
     assert bad_pkg.stdout == ""
     assert "[FAIL]" in bad_pkg.stderr
+
+    # 7. Real subprocess verification for v0.2.0 list --held & hold/unhold guardrails (REQ-023..027)
+    held_ro = run_cli(["list", "--held", "--json"], {"MYAPT_READ_ONLY": "1"})
+    assert held_ro.returncode == 0
+    held_doc = json.loads(held_ro.stdout)
+    assert held_doc["data"]["filter"] == "held"
+    assert isinstance(held_doc["data"]["items"], list)
+
+    for hold_cmd in ("hold", "unhold"):
+        ro_blk = run_cli([hold_cmd, "dpkg", "--json"], {"MYAPT_READ_ONLY": "1"})
+        assert ro_blk.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+        assert json.loads(ro_blk.stdout)["data"]["guardrail"] == "read_only"
+
+        nonroot_blk = run_cli(["--config", str(plain_cfg), hold_cmd, "dpkg", "--json"])
+        assert nonroot_blk.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+        assert json.loads(nonroot_blk.stdout)["data"]["guardrail"] == "root_required"
+
+        hg_blk = run_cli(["--config", str(hg_cfg), hold_cmd, "dpkg", "--json"])
+        assert hg_blk.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+        assert json.loads(hg_blk.stdout)["data"]["guardrail"] == "hostgrid_managed_host"
 
 
 @pytest.mark.integration
@@ -1866,23 +1887,18 @@ def test_req023_req024_req026_req027_e2e_real_hold_unhold_lifecycle(
 
 @pytest.mark.integration
 def test_req028_e2e_trixie_and_resolute_ppa_matrix(tmp_path: Path) -> None:
-    """REQ-028: Offline E2E PPA Release probe + OpenPGP v4 + real dpkg zstd on trixie & resolute."""
+    """REQ-028: Offline E2E PPA Release probe + zstd .deb + real op_update/op_install on trixie & resolute."""
     repo_dir = tmp_path / "ppa-srv"
     build_dir = tmp_path / "build"
     gpg_home = tmp_path / "gnupg"
-    deb_pkg = _build_deb_with_payload(build_dir, name="pkg-matrix", version="1.0.0")
+    deb_pkg = _build_deb_with_payload(
+        build_dir, name="pkg-matrix", version="1.0.0", compression="zstd"
+    )
     ppa_root = repo_dir / "sinfallas" / "stuff" / "ubuntu"
     rel_noble = _write_apt_repo_dist(ppa_root, [deb_pkg], suite="noble")
     rel_resolute = _write_apt_repo_dist(ppa_root, [deb_pkg], suite="resolute")
     armored_pub, real_fpr = _generate_real_gpg_key_and_sign(gpg_home, rel_noble)
     _sign_release_with_existing_key(gpg_home, rel_resolute)
-    (repo_dir / "pks").mkdir(parents=True, exist_ok=True)
-    lp_dir = repo_dir / "1.0" / "~sinfallas" / "+archive" / "ubuntu"
-    lp_dir.mkdir(parents=True, exist_ok=True)
-    (lp_dir / "stuff").write_text(
-        json.dumps({"signing_key_fingerprint": real_fpr}), encoding="utf-8"
-    )
-    (repo_dir / "pks" / "lookup").write_text(armored_pub, encoding="utf-8")
 
     trixie_os = tmp_path / "os-trixie"
     trixie_os.write_text(
@@ -1894,39 +1910,49 @@ def test_req028_e2e_trixie_and_resolute_ppa_matrix(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    with _serve_dir(repo_dir) as (base_url, _srv):
-        trixie_env = RepoEnv(
-            os_release_path=trixie_os,
-            sources_list_path=tmp_path / "trixie.list",
-            sources_dir=tmp_path / "trixie-sources.d",
-            keyrings_dir=tmp_path / "trixie-keyrings",
-            policy=NetPolicy(require_https=False, allow_loopback=True),
-            launchpad_api_base=base_url,
-            ppa_archive_base=base_url,
-            keyserver_base=base_url,
-            sleep_fn=lambda _s: None,
-        )
-        trixie_res = add_ppa(
-            PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=trixie_env
-        )
-        assert trixie_res["suite"] == "noble"
-        assert trixie_res["suite_source"] == "non_ubuntu_probe"
-        assert trixie_res["fingerprint"] == real_fpr
+    with _serve_launchpad_stub(
+        repo_dir,
+        api_path="/1.0/~sinfallas/+archive/ubuntu/stuff",
+        expected_fpr=real_fpr,
+        armored_key=armored_pub,
+    ) as base_url:
+        for label, os_file, expected_suite, expected_source in (
+            ("trixie", trixie_os, "noble", "non_ubuntu_probe"),
+            ("resolute", resolute_os, "resolute", "ubuntu_autodetect"),
+        ):
+            ops_env, rootfs, sources_dir, keyrings_dir, cfg = (
+                _create_strict_signed_apt_env(
+                    tmp_path / f"sys-{label}", allow_insecure=False
+                )
+            )
+            repo_env = RepoEnv(
+                os_release_path=os_file,
+                sources_list_path=tmp_path
+                / f"sys-{label}"
+                / "apt-etc"
+                / "sources.list",
+                sources_dir=sources_dir,
+                keyrings_dir=keyrings_dir,
+                policy=NetPolicy(require_https=False, allow_loopback=True),
+                launchpad_api_base=base_url,
+                ppa_archive_base=base_url,
+                keyserver_base=base_url,
+                sleep_fn=lambda _s: None,
+            )
+            res = add_ppa(PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=repo_env)
+            assert res["suite"] == expected_suite
+            assert res["suite_source"] == expected_source
+            assert res["fingerprint"] == real_fpr
+            src_path = Path(res["sources_file"])
+            key_path = Path(res["keyring_file"])
+            assert (src_path.stat().st_mode & 0o777) == 0o644
+            assert (key_path.stat().st_mode & 0o777) == 0o644
+            assert "Trusted:" not in src_path.read_text(encoding="utf-8")
 
-        resolute_env = RepoEnv(
-            os_release_path=resolute_os,
-            sources_list_path=tmp_path / "resolute.list",
-            sources_dir=tmp_path / "resolute-sources.d",
-            keyrings_dir=tmp_path / "resolute-keyrings",
-            policy=NetPolicy(require_https=False, allow_loopback=True),
-            launchpad_api_base=base_url,
-            ppa_archive_base=base_url,
-            keyserver_base=base_url,
-            sleep_fn=lambda _s: None,
-        )
-        resolute_res = add_ppa(
-            PpaAddRequest("sinfallas/stuff"), MyAptConfig(), env=resolute_env
-        )
-        assert resolute_res["suite"] == "resolute"
-        assert resolute_res["suite_source"] == "ubuntu_autodetect"
-        assert resolute_res["fingerprint"] == real_fpr
+            upd = op_update(cfg, env=ops_env)
+            assert upd["updated"] is True
+            inst = op_install(InstallRequest(("pkg-matrix",)), cfg, env=ops_env)
+            assert inst["installed"] == 1
+            assert (
+                rootfs / "usr" / "share" / "myapt-e2e" / "pkg-matrix.txt"
+            ).read_text(encoding="utf-8") == "pkg-matrix=1.0.0\n"

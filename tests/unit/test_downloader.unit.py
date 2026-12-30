@@ -1159,3 +1159,58 @@ def test_req006_req008_downloader_url_creds_staging_and_dedup(tmp_path: Path) ->
                 env=_dl_env(tmp_path / "c2"),
             )
         assert exc_h.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+
+def test_req008_req009_apt_native_fallback_cannot_bypass_https_or_ssrf(
+    tmp_path: Path,
+) -> None:
+    """REQ-008 / REQ-009: require_https and anti-SSRF metadata checks run BEFORE apt-native fallback."""
+    env = _dl_env(tmp_path / "fb-guard")
+    https_cfg = MyAptConfig(download=DownloadConfig(require_https=True))
+
+    # Metadata SSRF with missing checksum MUST fail exit 4 (not fall back to apt-native)
+    imds_weak = DownloadItem(
+        "http://169.254.169.254/latest/meta-data/foo.deb", "foo.deb", 10, "", ""
+    )
+    with pytest.raises(MyAptError) as exc_imds:
+        fetch_all([imds_weak], MyAptConfig(), env=env)
+    assert exc_imds.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # Plaintext http:// with missing checksum or credentials under require_https=True MUST fail exit 4
+    http_weak = DownloadItem("http://mirror.example.com/a.deb", "a.deb", 10, "", "")
+    with pytest.raises(MyAptError) as exc_http:
+        fetch_all([http_weak], https_cfg, env=env)
+    assert exc_http.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    http_cred = DownloadItem(
+        "http://user:pw@mirror.example.com/a.deb", "a.deb", 10, "SHA256", "a" * 64
+    )
+    with pytest.raises(MyAptError) as exc_cred_http:
+        fetch_all([http_cred], https_cfg, env=env)
+    assert exc_cred_http.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    https_imds_cred = DownloadItem(
+        "https://user:pw@169.254.169.254/a.deb", "a.deb", 10, "SHA256", "a" * 64
+    )
+    with pytest.raises(MyAptError) as exc_imds_cred:
+        fetch_all([https_imds_cred], https_cfg, env=env)
+    assert exc_imds_cred.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # DNS-resolved metadata IP on apt-native fallback also blocked when resolver is supplied
+    env_dns_imds = DownloadEnv(
+        cache_dir=tmp_path / "fb-dns",
+        auth_conf_file=tmp_path / "no-auth",
+        auth_conf_dir=tmp_path / "no-auth.d",
+        apt_conf_file=tmp_path / "no-apt",
+        apt_conf_dir=tmp_path / "no-apt.d",
+        resolver=lambda _h, _p: ["169.254.169.254"],
+    )
+    with pytest.raises(MyAptError) as exc_dns:
+        fetch_all([http_weak], MyAptConfig(), env=env_dns_imds)
+    assert exc_dns.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # Non-HTTP(S) file:// still falls back to apt-native even when require_https=True (REQ-006)
+    file_item = DownloadItem("file:///var/repo/a.deb", "a.deb", 10, "SHA256", "a" * 64)
+    rep_file = fetch_all([file_item], https_cfg, env=env)
+    assert rep_file.download_engine == "apt-native"
+    assert rep_file.fallback_reason == "unsupported_scheme:file"

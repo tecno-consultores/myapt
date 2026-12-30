@@ -3,7 +3,7 @@
 
 # Spec 03: Contratos CLI, Sobres JSON y Playbook para Agentes IA (`myapt`)
 
-- **Relacionado con:** [myapt-v1-core.spec.md](myapt-v1-core.spec.md)
+- **Relacionado con:** [myapt-v1-core.spec.md](myapt-v1-core.spec.md) · [myapt-v0.2-hold.spec.md](myapt-v0.2-hold.spec.md)
 - **Paridad de contrato:** Alineado 1:1 con el sobre JSON y códigos semánticos de `mygit` (`schema_version: "1.0"`).
 
 ---
@@ -23,12 +23,12 @@
 | Subcomando | Flags principales | Propósito y Límite de Bytes |
 | :--- | :--- | :--- |
 | `myapt capabilities` | `[--command PREFIX]` | Descubrimiento máquina de subcomandos, flags, exit codes y políticas `[safety]`/`[ppa]`/`[hostgrid]`. |
-| `myapt context` | `[--max-bytes 4096]` | Fotografía única del nodo (`distro`, `codename`, `arch`, `dpkg_healthy`, `dpkg_zstd_supported`, `active_locks`, `repos_count`, `upgradable_count`, `security_upgradable_count`, `reboot_required`, `hostgrid_enrolled`, `hostgrid_governance_enforced`, `disk_free_mb`, y `degraded: true` si falla la sonda de simulación). |
+| `myapt context` | `[--max-bytes 4096]` | Fotografía única del nodo (`distro`, `codename`, `arch`, `dpkg_healthy`, `dpkg_zstd_supported`, `active_locks`, `repos_count`, `held_count`, `upgradable_count`, `security_upgradable_count`, `reboot_required`, `hostgrid_enrolled`, `hostgrid_governance_enforced`, `disk_free_mb`, y `degraded: true` si falla la sonda de simulación). |
 | `myapt doctor` | — | Diagnóstico de salud (`apt-get`, `dpkg --audit`, soporte `zstd`, locks, keyrings, repos sin firma `Trusted: yes` o sin `Signed-By`, disco `>= 256 MiB`, HostGrid, proxy en config o `apt.conf(.d)`) con `PASS`/`WARN`/`FAIL`/`SKIPPED`. |
 | `myapt plan <op> [pkgs...]` | `<install\|upgrade\|remove\|purge>`, `[--security-only]`, `[--full]`, `[--no-recommends]` | Simulación `apt-get -s` estructurada con enriquecimiento `--print-uris` (`to_install`, `to_upgrade`, `to_remove`, `kept_back`, `download_bytes`, `disk_delta_bytes`, `guarded_removals`, `conflicts`). |
 | `myapt search <query>` | `[--limit 20]`, `[--installed-only]` | Búsqueda compacta de paquetes (`name`, `version`, `installed`, `summary`). |
 | `myapt policy <pkg...>` | `[--limit 50]` | Versiones `installed` vs `candidate`, origen/repositorio y lista `missing` de paquetes inexistentes. |
-| `myapt list` | `[--upgradable\|--installed\|--manual\|--security]`, `[--limit 50]` | Listado filtrado y acotado a `--max-bytes`. |
+| `myapt list` | `[--upgradable\|--installed\|--manual\|--security\|--held]`, `[--limit 50]` | Listado filtrado (incluye paquetes en estado `hold` vía `dpkg-query`) y acotado a `--max-bytes`. |
 | `myapt ppa list` | — | Lista PPAs DEB822 configurados (`owner/ppa`, `suite`, `key_file`, `managed_by_myapt`, `enabled`). |
 | `myapt repo list` | — | Lista fuentes APT (`.sources` + `.list`) con URI, suite, estado de firma y `signed_by`. |
 | `myapt agent-init` / `myapt agent-init --check` | `[--format agents-md\|claude\|cursor]`, `[--check]`, `[--check --write PATH]` | Emite en `stdout` o verifica (sin modificar archivos) el bloque compacto de instrucciones para agentes IA (`<= 2048 bytes`; `--check` devuelve `0` presente o `5` ausente). |
@@ -44,9 +44,11 @@
 | `myapt autoremove` | `[--purge]`, `[--yes]`, `[--allow-protected]`, `[--allow-managed-host]`, `[--quiet-ok]` | Limpia dependencias huérfanas bajo los mismos guardrails. |
 | `myapt clean` | `[--autoclean]`, `[--quiet-ok]` | Libera `/var/cache/apt/archives/` reportando `freed_bytes`. |
 | `myapt fix` | `[--allow-removals]`, `[--allow-protected]`, `[--allow-managed-host]`, `[--quiet-ok]` | Recupera estado interrumpido (`dpkg --configure -a` + simulación `apt-get -s -f install` con guardrails + `apt-get -f install`) con diagnóstico acotado (bloqueado en hosts HostGrid salvo `--allow-managed-host`). |
+| `myapt hold <pkgs...>` | `[--allow-managed-host]`, `[--quiet-ok]` | Marca paquetes instalados en estado `hold` vía `apt-mark hold` con validación `REQ-005`, chequeo fail-closed de instalados (`exit 2`, `data.missing`) y bloqueo HostGrid Día 2 (`exit 6` salvo `--allow-managed-host`). |
+| `myapt unhold <pkgs...>` | `[--allow-managed-host]`, `[--quiet-ok]` | Libera paquetes instalados del estado `hold` vía `apt-mark unhold` bajo las mismas garantías idempotentes y guardrails HostGrid Día 2. |
 | `myapt ppa add <owner/ppa>` | `[--suite CODENAME]`, `[--no-update]`, `[--quiet-ok]` | Añade PPAs terceros (PHP, Python, etc.) en DEB822 + keyring `/etc/apt/keyrings/*.asc` con sonda `Release`, chequeo `zstd` y verificación OpenPGP v4. |
 | `myapt ppa remove <owner/ppa>` | `[--keep-key]`, `[--quiet-ok]` | Elimina `.sources` (y `.asc`) gestionados por `myapt`. |
-| `myapt repo add <name>` | `--uri`, `--suite`, `--components`, `--key-url` + `--key-fingerprint` (o `--key-file`), `[--arch]`, `[--no-update]`, `[--quiet-ok]` | Añade repositorios terceros firmados (Docker, Postgres, NodeSource) en DEB822. |
+| `myapt repo add <name>` | `--uri`, `--suite`, `--components`, `--key-url` + `--key-fingerprint` (o `--key-file` con `--key-fingerprint` opcional), `[--arch]`, `[--no-update]`, `[--quiet-ok]` | Añade repositorios terceros firmados (Docker, Postgres, NodeSource) en DEB822. |
 | `myapt repo remove <name>` | `[--keep-key]`, `[--quiet-ok]` | Elimina repositorio personalizado gestionado por `myapt`. |
 | `myapt init` | `[--force]` | Genera `/etc/myapt/config.toml` (`0644`) sin sobrescribir salvo `--force`. |
 | `myapt agent-init --write PATH` | `[--format agents-md\|claude\|cursor]`, `--write PATH` | Inserta o actualiza idempotentemente el bloque delimitado de instrucciones para agentes IA (`<= 2048 bytes`) preservando permisos del archivo destino. |
@@ -70,7 +72,7 @@
 
 ### 4.1 `myapt context --json` (1 llamada, ~380 bytes)
 ```json
-{"schema_version":"1.0","command":"context","ok":true,"exit_code":0,"data":{"distro":"ubuntu","codename":"noble","arch":"amd64","dpkg_healthy":true,"dpkg_zstd_supported":true,"active_locks":[],"repos_count":4,"upgradable_count":3,"security_upgradable_count":1,"reboot_required":false,"hostgrid_enrolled":false,"hostgrid_governance_enforced":false,"disk_free_mb":{"root":14820,"apt_cache":14820}}}
+{"schema_version":"1.0","command":"context","ok":true,"exit_code":0,"data":{"distro":"ubuntu","codename":"noble","arch":"amd64","dpkg_healthy":true,"dpkg_zstd_supported":true,"active_locks":[],"repos_count":4,"held_count":0,"upgradable_count":3,"security_upgradable_count":1,"reboot_required":false,"hostgrid_enrolled":false,"hostgrid_governance_enforced":false,"disk_free_mb":{"root":14820,"apt_cache":14820}}}
 ```
 
 ### 4.2 `myapt install --update --clean nginx ops-11x-target-host --quiet-ok --json` (Pass-Quiet, ~260 bytes)

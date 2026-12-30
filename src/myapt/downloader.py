@@ -415,6 +415,25 @@ def _batch_uses_proxy(
     return any(bool(_scheme_proxy(item.url, proxies)) for item in items)
 
 
+def _validate_fallback_http_items(
+    items: Sequence[DownloadItem],
+    policy: NetPolicy,
+    proxies: dict[str, str],
+    env: DownloadEnv,
+) -> None:
+    for item in items:
+        scheme = _parse_download_url(item.url).scheme.lower()
+        if scheme not in {"http", "https"}:
+            continue
+        skip_dns = env.resolver is None or bool(_scheme_proxy(item.url, proxies))
+        validate_url(
+            item.url,
+            policy,
+            resolver=env.resolver,
+            skip_dns_for_proxy=skip_dns,
+        )
+
+
 def fetch_all(
     items: Sequence[DownloadItem],
     config: MyAptConfig,
@@ -428,9 +447,15 @@ def fetch_all(
         config, active_env.apt_conf_file, active_env.apt_conf_dir
     )
     proxy_used = _batch_uses_proxy(items, proxies)
+    policy = NetPolicy(
+        require_https=config.download.require_https,
+        allow_private_lan=True,
+        allow_loopback=active_env.allow_loopback,
+    )
     auth_hosts = detect_auth_conf_hosts(active_env)
     fallback = check_apt_native_fallback(items, auth_hosts)
     if fallback:
+        _validate_fallback_http_items(items, policy, proxies, active_env)
         return DownloadReport(
             download_engine="apt-native",
             proxy_used=proxy_used,
@@ -448,11 +473,6 @@ def fetch_all(
             proxy_used=proxy_used,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
-    policy = NetPolicy(
-        require_https=config.download.require_https,
-        allow_private_lan=True,
-        allow_loopback=active_env.allow_loopback,
-    )
     for item in pending:
         validate_url(
             item.url,

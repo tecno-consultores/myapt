@@ -111,6 +111,7 @@ only_mutate = [
     "src/myapt/planner.py",
     "src/myapt/config.py",
     "src/myapt/reporting.py",
+    "src/myapt/_hold.py",
 ]
 also_copy = [
     "pyproject.toml",

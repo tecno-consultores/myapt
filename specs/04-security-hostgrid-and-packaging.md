@@ -3,7 +3,7 @@
 
 # Spec 04: Seguridad, Contrato HostGrid, Empaquetado PPA y Arranque LXC (`myapt`)
 
-- **Relacionado con:** [myapt-v1-core.spec.md](myapt-v1-core.spec.md) · [02-architecture-and-modules.md](02-architecture-and-modules.md)
+- **Relacionado con:** [myapt-v1-core.spec.md](myapt-v1-core.spec.md) · [myapt-v0.2-hold.spec.md](myapt-v0.2-hold.spec.md) · [02-architecture-and-modules.md](02-architecture-and-modules.md)
 
 ---
 
@@ -18,7 +18,7 @@
 | **`.deb` manipulado o `EXDEV` en descarga paralela** | Staging en `/tmp` (`tmpfs`) falla al mover a `/var/cache/apt/archives/`; escritura en `partial/` choca con `_apt`. | Staging `0700` en `/var/cache/apt/archives/.myapt-staging-<pid>/` (mismo filesystem) + verificación tamaño y `SHA-256` + `chmod 0644` + `os.replace()` atómico (`REQ-008`). |
 | **Path traversal en nombres de archivo / config / suite** | Mirror malicioso devuelve `../../etc/cron.d/pwn`, `--suite` incluye `..`, o symlink/FIFO en `/etc/myapt/config.toml`. | Validación `os.path.basename(fn) == fn` sin `/` ni `..` y anti-traversal `SUITE_RE` (`repos.py`); apertura de `config.toml` con `O_NOFOLLOW | O_NONBLOCK`, tope de lectura de `1 MiB`, verificación de archivo regular, propietario `root`/sin escritura de grupo bajo `root` y rechazo si `mode & 0o002 != 0` (`REQ-002`, `REQ-008`, `REQ-011`). |
 | **Remoción accidental de servicios críticos** | Resolver dependencias elimina `openssh-server`, `systemd`, `hostgrid-agent` o `gitlab-runner`. | Simulación previa obligatoria + bloqueo `exit 6` ante `len(to_remove) > 0` o coincidencia con `protected_packages` (`REQ-017`). |
-| **Bypass de gobernanza Día 2 (`OPS-DEPLOY-GATE-01`)** | Un agente corre `upgrade`/`remove`/`autoremove`/`fix` en un servidor enrolado en HostGrid saltándose Maker-Checker + MFA. | Detección fail-closed de `/etc/hostgrid/agent.json` bloqueando `upgrade`/`remove`/`autoremove`/`fix` con `exit 6` y hint hacia `propose_patch_plan`, manteniendo permitido `install` (`REQ-018`). |
+| **Bypass de gobernanza Día 2 (`OPS-DEPLOY-GATE-01`)** | Un agente corre `upgrade`/`remove`/`autoremove`/`fix`/`hold`/`unhold` en un servidor enrolado en HostGrid saltándose Maker-Checker + MFA. | Detección fail-closed de `/etc/hostgrid/agent.json` bloqueando `upgrade`/`remove`/`autoremove`/`fix`/`hold`/`unhold` con `exit 6` y hint hacia `propose_patch_plan`, manteniendo permitido `install` (`REQ-018`, `REQ-025`). |
 | **Fuga de credenciales de proxy** | `http://user:pass@proxy:3142` aparece en logs o JSON enviado al LLM. | Redacción de credenciales en URLs y cabeceras en `stdout`, `stderr`, JSON y logs `0640` (`REQ-022`). |
 | **Bloqueo / Hang en sesión no interactiva** | Prompts de `debconf`, `tzdata`, `needrestart`, `ucf`, `sudo` o locks de `unattended-upgrades`. | `DEBIAN_FRONTEND=noninteractive`, `NEEDRESTART_MODE=l`, `DPkg::Lock::Timeout=60`, chequeo `euid == 0` fail-fast (`REQ-004`, `REQ-016`, `REQ-019`). |
 
@@ -32,7 +32,7 @@ Cumpliendo la frontera de licencias de `ops-11x-ecosystem/CONTRACTS.md` (`MIT` �
 | :--- | :--- | :--- |
 | **Repositorios DEB822** | Escribe `/etc/apt/sources.list.d/myapt-*.sources` con `Signed-By: /etc/apt/keyrings/myapt-*.asc` (`0644`), nunca `Trusted: yes`. | `hostgrid-agent` recolecta `.sources` y valida `deb822SignedByRe` (`HasTrustedKeyring == true`, `HasUnsignedRepoDirective == false`). |
 | **Enrolamiento del host** | Puede instalar `hostgrid-agent` con `myapt install --update` antes de existir `/etc/hostgrid/agent.json`. | Al enrolarse crea `/etc/hostgrid/agent.json` (`0600`) y asume gobierno de parches. |
-| **Operación post-enrolamiento** | Detecta `/etc/hostgrid/agent.json` (fail-closed) → reporta `"hostgrid_enrolled": true`, bloquea `upgrade`/`remove`/`autoremove`/`fix` salvo `--allow-managed-host`, y permite `install` de paquetes nuevos + lecturas. | Ejecuta `REPO_PRECHECK` → `DRY_RUN` + prefetch rollback → aprobación `Maker-Checker` + MFA → canary waves → `Safe Mode` rollback. |
+| **Operación post-enrolamiento** | Detecta `/etc/hostgrid/agent.json` (fail-closed) → reporta `"hostgrid_enrolled": true`, bloquea `upgrade`/`remove`/`autoremove`/`fix`/`hold`/`unhold` salvo `--allow-managed-host`, y permite `install` de paquetes nuevos + lecturas. | Ejecuta `REPO_PRECHECK` → `DRY_RUN` + prefetch rollback → aprobación `Maker-Checker` + MFA → canary waves → `Safe Mode` rollback. |
 
 ---
 

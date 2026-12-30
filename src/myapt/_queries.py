@@ -373,21 +373,45 @@ def _query_dpkg_state_rows(
     return _parse_dpkg_state_rows(proc.stdout)
 
 
+def _native_dpkg_arch(
+    runner: ProbeRunner,
+    extra_dpkg_args: Sequence[str] = (),
+) -> str:
+    cmd = ["dpkg", *_dpkg_admindir_args(extra_dpkg_args), "--print-architecture"]
+    proc = run_probe_cmd(runner, cmd, 10)
+    if proc is None or proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _resolve_bare_pkg_state(
+    entries: list[tuple[str, str]],
+    native_arch: str,
+) -> str:
+    by_arch = dict(entries)
+    if native_arch and native_arch in by_arch:
+        return by_arch[native_arch]
+    if "all" in by_arch:
+        return by_arch["all"]
+    return sorted(entries)[0][1]
+
+
 def installed_package_states(
     runner: ProbeRunner,
     *,
     extra_dpkg_args: Sequence[str] = (),
 ) -> dict[str, str]:
     """Return installed package selection want states (`install`/`hold`) by name and `name:arch`."""
+    rows = _query_dpkg_state_rows(runner, strict=True, extra_dpkg_args=extra_dpkg_args)
+    native_arch = _native_dpkg_arch(runner, extra_dpkg_args=extra_dpkg_args)
+    by_pkg: dict[str, list[tuple[str, str]]] = {}
     states: dict[str, str] = {}
-    for pkg, arch, want, _ver in _query_dpkg_state_rows(
-        runner, strict=True, extra_dpkg_args=extra_dpkg_args
-    ):
+    for pkg, arch, want, _ver in rows:
         if arch:
             states[f"{pkg}:{arch}"] = want
-        prev = states.get(pkg)
-        if prev != "hold":
-            states[pkg] = want
+        by_pkg.setdefault(pkg, []).append((arch, want))
+    for pkg, entries in by_pkg.items():
+        states[pkg] = _resolve_bare_pkg_state(entries, native_arch)
     return states
 
 

@@ -14,11 +14,14 @@ from myapt.errors import ExitCode, MyAptError
 
 _BEGIN_MARKER = "-----BEGIN PGP PUBLIC KEY BLOCK-----"
 _END_MARKER = "-----END PGP PUBLIC KEY BLOCK-----"
-_ARMOR_HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:[ \t]+\S.*\Z")
+_ARMOR_HEADER_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9-]*:[ \t]+[^\x00-\x20\x7f][^\x00-\x1f\x7f]*\Z"
+)
 _FPR_RE = re.compile(r"^[0-9A-F]{40}\Z")
 _CRC24_INIT = 0xB704CE
 _CRC24_POLY = 0x1864CFB
 _TAG_PUBLIC_KEY = 6
+_ALLOWED_TPK_TAGS: frozenset[int] = frozenset({2, 6, 13, 14, 17})
 _V4_VERSION = 4
 _MIN_V4_BODY_LEN = 6
 _MAX_V4_BODY_LEN = 65535
@@ -196,7 +199,10 @@ def _read_old_format_length(
 ) -> tuple[int, int]:
     sizes = {0: 1, 1: 2, 2: 4}
     if length_type == 3:
-        return len(data) - offset, offset
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "Unsupported OpenPGP old-format indeterminate packet length.",
+        )
     width = sizes[length_type]
     if offset + width > len(data):
         raise MyAptError(
@@ -238,16 +244,25 @@ def _parse_next_packet(data: bytes, offset: int) -> tuple[int, bytes, int]:
     return tag, data[body_start:body_end], body_end
 
 
+def _validate_tpk_packet_tag(offset: int, tag: int) -> None:
+    if offset == 0 and tag != _TAG_PUBLIC_KEY:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            "OpenPGP key block must start with a primary Public-Key packet (Tag 6).",
+        )
+    if tag not in _ALLOWED_TPK_TAGS:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Disallowed OpenPGP packet tag {tag} in transferable public key block.",
+        )
+
+
 def _collect_primary_public_keys(raw_packets: bytes) -> list[bytes]:
     offset = 0
     primaries: list[bytes] = []
     while offset < len(raw_packets):
         tag, body, next_offset = _parse_next_packet(raw_packets, offset)
-        if offset == 0 and tag != _TAG_PUBLIC_KEY:
-            raise MyAptError(
-                ExitCode.NETWORK_INTEGRITY_ERROR,
-                "OpenPGP key block must start with a primary Public-Key packet (Tag 6).",
-            )
+        _validate_tpk_packet_tag(offset, tag)
         if tag == _TAG_PUBLIC_KEY:
             primaries.append(body)
         offset = next_offset

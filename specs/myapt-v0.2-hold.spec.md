@@ -48,7 +48,7 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-023 | MUST | PASS | `src/myapt/_queries.py:L413` | `tests/unit/test_hold.unit.py` | Read-only `list --held` via `dpkg-query` + Multi-Arch sorting + `--limit`/`MYAPT_READ_ONLY=1` + unmocked E2E |
+| REQ-023 | MUST | PASS | `src/myapt/_queries.py:L439` | `tests/unit/test_hold.unit.py` | Read-only `list --held` via `dpkg-query` + Multi-Arch sorting + `--limit`/`MYAPT_READ_ONLY=1` + unmocked E2E |
 | REQ-024 | MUST | PASS | `src/myapt/_hold.py:L90` | `tests/integration/test_real_world_e2e.int.py` | Non-interactive `apt-mark hold`/`unhold`, `--dry-run`, idempotent `already_in_state`, `--quiet-ok <= 512 B`, real upgrade `kept_back` E2E |
 | REQ-025 | MUST | PASS | `src/myapt/safety.py:L196` | `tests/unit/test_hold.unit.py` | Fail-closed exit `6` under `MYAPT_READ_ONLY=1`, `[safety].read_only`, non-root, and HostGrid Day-2 without `--allow-managed-host` |
 | REQ-026 | MUST | PASS | `src/myapt/_hold.py:L79` | `tests/unit/test_hold.unit.py` | Fail-closed exit `2` with `data["missing"]` and `0` mutations on uninstalled/invalid/empty package specs |

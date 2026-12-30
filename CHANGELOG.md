@@ -4,10 +4,22 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 
 ## [Unreleased]
 
+### Security
+- **Convergence Round 1 (`CRITICAL_HIGH`) Hardening:**
+  - Enforced RFC 4880 §11.1 Transferable Public Key tag allowlist (`{2, 6, 13, 14, 17}`, blocking Tag 5 Secret-Key smuggling), rejected old-format indeterminate packet length (`length_type == 3`), and forbade ASCII control characters in armor headers (`openpgp.py`).
+  - Validated HTTP(S) `require_https` and anti-SSRF metadata/IP rules BEFORE delegating to `apt-native` fallback (`downloader.py`).
+  - Failed closed on `https://` proxy tunneling for `https://` targets (`TLS-in-TLS`) to prevent cleartext `CONNECT` / `Proxy-Authorization` leaks over raw TCP (`net_guard.py`).
+  - Validated `[download].proxy` against anti-SSRF and isolated credentialed APT proxies into ephemeral `0600` `-c` config files cleaned up in `finally` (plus `http_proxy`/`https_proxy` env) so proxy credentials never appear in `/proc/<pid>/cmdline` (`_apt_conf.py`, `apt_runner.py`).
+
 ### Changed
+- Removed local `qa-deb` target and `QA_DEB_IMAGE` from `Makefile` (with negative regression guard in `tests/unit/test_infra_contracts.unit.py`) so `.deb` packages are constructed exclusively on Launchpad.net (`ppa:sinfallas/stuff`).
+- Expanded `[tool.mutmut].only_mutate` to `14` security-core modules by adding `src/myapt/_hold.py`, and synced `AGENTS.md`, `architecture/myapt.calm.json`, `TESTING.md`, and `specs/*` (`SPEC-MYAPT-V1-CORE` / `SPEC-MYAPT-V02-HOLD`) with `v0.2.0` (`hold`/`unhold`, `list --held`, `context.held_count`, 6-command HostGrid Day-2 gate, and exact Conformance Matrix anchors).
 - Synced `myapt-lab` Ground-Truth harness references across `AGENTS.md`, `README.md`, `TESTING.md`, `specs/05-qa-11x-test-pyramid-and-lab.md`, and `Makefile` from `32/32` to `35/35` (`myapt-lab` `v0.2.0@4edacf2`).
 
 ### Fixed
+- Preserved `changed` and `already_in_state` in `--quiet-ok` envelopes (`REQ-024`) and enforced UTF-8 byte-length trimming under `--max-bytes` (`REQ-003`) in `reporting.py`.
+- Resolved bare package names in `installed_package_states()` (`_queries.py`) against native `dpkg --print-architecture` (or `all`) so a held foreign Multi-Arch package no longer shadows an unheld native package during `myapt hold`/`unhold`.
+- Upgraded `REQ-028` offline E2E (`test_real_world_e2e.int.py`) to build real `zstd`-compressed `.deb` packages served via `_LaunchpadStubServer` and execute real `op_update()`/`op_install()` on both Debian `13` (`trixie`) and Ubuntu `26.04` (`resolute`) fixtures, plus real `python3 -m myapt` subprocess guardrail tests for `hold`/`unhold`/`list --held`.
 - Increased ephemeral Trivy container limits in `scripts/auditar-infra.sh` (`--tmpfs '/tmp:size=512M,...'` and `--memory=2g`, up from `64M`/`1g`) so cold GitHub Actions runners can download and unpack `trivy-db:2` (~150 MiB tarball) without hitting `ENOSPC` or OOM (`exit 137`), with a regression guard in `tests/unit/test_infra_contracts.unit.py`.
 
 ## [0.2.0] - 2026-12-28

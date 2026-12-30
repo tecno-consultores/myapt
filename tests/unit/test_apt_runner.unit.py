@@ -438,7 +438,7 @@ def test_req004_terminate_process_group_post_sigkill_timeout_and_fallbacks(
 def test_req009_req022_build_apt_base_args_proxy_and_log_redaction(
     tmp_path: Path,
 ) -> None:
-    """REQ-009 / REQ-022: Configured proxy is forwarded via Acquire::http(s)::Proxy and redacted in logs."""
+    """REQ-009 / REQ-022: Safe proxy forwarded via argv; credentialed proxy isolated to 0600 -c conf; SSRF rejected."""
     plain = build_apt_base_args(MyAptConfig())
     assert not any("Acquire::http::Proxy=" in arg for arg in plain)
     assert not any("Acquire::https::Proxy=" in arg for arg in plain)
@@ -446,39 +446,94 @@ def test_req009_req022_build_apt_base_args_proxy_and_log_redaction(
     blank_proxy = build_apt_base_args(MyAptConfig(download=DownloadConfig(proxy="   ")))
     assert blank_proxy == plain
 
+    # Non-credentialed LAN proxy is validated and forwarded in argv
+    lan_proxy = "http://10.0.0.5:3142"
+    cfg_lan = MyAptConfig(download=DownloadConfig(proxy=lan_proxy))
+    with_lan = build_apt_base_args(cfg_lan)
+    assert with_lan[-4:] == [
+        "-o",
+        f"Acquire::http::Proxy={lan_proxy}",
+        "-o",
+        f"Acquire::https::Proxy={lan_proxy}",
+    ]
+
+    # DIRECT / false APT proxy literals accepted cleanly
+    direct_args = build_apt_base_args(
+        MyAptConfig(download=DownloadConfig(proxy="direct"))
+    )
+    assert "Acquire::http::Proxy=DIRECT" in direct_args
+    false_args = build_apt_base_args(
+        MyAptConfig(download=DownloadConfig(proxy="false"))
+    )
+    assert "Acquire::http::Proxy=false" in false_args
+
+    # Anti-SSRF metadata proxy and APT config quote injection fail closed exit 4
+    for bad_proxy in (
+        "http://169.254.169.254:80",
+        "http://[fe80::1]:3142",
+        'http://10.0.0.5:3142";',
+        "ftp://10.0.0.5:21",
+    ):
+        with pytest.raises(MyAptError) as exc_bad:
+            build_apt_base_args(MyAptConfig(download=DownloadConfig(proxy=bad_proxy)))
+        assert exc_bad.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # Credentialed proxy MUST NOT appear in argv; execute_apt writes ephemeral 0600 -c conf and cleans up
     proxy_url = "http://user:dummy-pw@10.0.0.5:3142"
     cfg = MyAptConfig(
         download=DownloadConfig(proxy=proxy_url),
         logging=LoggingConfig(dir=str(tmp_path / "logs")),
     )
-    with_proxy = build_apt_base_args(cfg)
-    assert f"Acquire::http::Proxy={proxy_url}" in with_proxy
-    assert f"Acquire::https::Proxy={proxy_url}" in with_proxy
-    assert with_proxy[-4:] == [
-        "-o",
-        f"Acquire::http::Proxy={proxy_url}",
-        "-o",
-        f"Acquire::https::Proxy={proxy_url}",
-    ]
+    with_cred_base = build_apt_base_args(cfg)
+    assert not any("dummy-pw" in arg for arg in with_cred_base)
+    assert not any("Acquire::http::Proxy=" in arg for arg in with_cred_base)
 
-    formatted = _format_log_content(with_proxy, 0, "ok", "")
+    # _format_log_content still redacts any manually constructed credentialed args
+    formatted = _format_log_content(
+        ["apt-get", "-o", f"Acquire::http::Proxy={proxy_url}"], 0, "ok", ""
+    )
     assert "dummy-pw" not in formatted
     assert "Acquire::http::Proxy=http://***:***@10.0.0.5:3142" in formatted
-    assert "Acquire::https::Proxy=http://***:***@10.0.0.5:3142" in formatted
+
+    seen_conf: list[tuple[Path, int, str, dict[str, str], tuple[str, ...]]] = []
+
+    def _inspect_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        assert not any("dummy-pw" in arg for arg in spec.args)
+        c_idx = spec.args.index("-c")
+        conf_path = Path(spec.args[c_idx + 1])
+        mode = conf_path.stat().st_mode & 0o777
+        seen_conf.append(
+            (
+                conf_path,
+                mode,
+                conf_path.read_text(encoding="utf-8"),
+                spec.env,
+                spec.args,
+            )
+        )
+        return subprocess.CompletedProcess(list(spec.args), 0, "done\n", "")
 
     ok_env = RunnerEnv(
-        runner=lambda s: subprocess.CompletedProcess(list(s.args), 0, "done\n", ""),
+        runner=_inspect_runner,
         log_dir_override=tmp_path / "logs",
     )
     outcome = execute_apt(
-        AptExecCall((*with_proxy, "update"), "update", 30),
+        AptExecCall((*with_cred_base, "update"), "update", 30),
         cfg,
         env=ok_env,
     )
+    assert len(seen_conf) == 1
+    conf_path, conf_mode, conf_body, proc_env, exec_args = seen_conf[0]
+    assert conf_mode == 0o600
+    assert f'Acquire::http::Proxy "{proxy_url}";' in conf_body
+    assert f'Acquire::https::Proxy "{proxy_url}";' in conf_body
+    assert proc_env["http_proxy"] == proxy_url
+    assert proc_env["https_proxy"] == proxy_url
+    assert exec_args[0:2] == ("apt-get", "-c")
+    assert not conf_path.exists()
     log_text = Path(outcome.log_path).read_text(encoding="utf-8")
     assert "dummy-pw" not in log_text
-    assert "Acquire::http::Proxy=http://***:***@10.0.0.5:3142" in log_text
-    assert "Acquire::https::Proxy=http://***:***@10.0.0.5:3142" in log_text
+    assert "Acquire::http::Proxy=" not in log_text
 
 
 def test_req014_req022_apt_runner_edge_cases(tmp_path: Path) -> None:

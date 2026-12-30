@@ -358,6 +358,8 @@ def test_req016_init_blocked_by_config_read_only(
         (("autoremove", "--yes", "--json"), "autoremove"),
         (("clean", "--json"), "clean"),
         (("fix", "--json"), "fix"),
+        (("hold", "curl", "--json"), "hold"),
+        (("unhold", "curl", "--json"), "unhold"),
         (("ppa", "add", "sinfallas/stuff", "--json"), "ppa add"),
         (("ppa", "remove", "sinfallas/stuff", "--json"), "ppa remove"),
         (
@@ -645,18 +647,46 @@ def test_req018_hostgrid_blocks_day2_and_allows_override_and_install(
     monkeypatch.setattr("myapt.cli.op_upgrade", lambda *_a, **_k: {"upgraded": 1})
     monkeypatch.setattr("myapt.cli.op_remove", lambda *_a, **_k: {"removed": 1})
     monkeypatch.setattr("myapt.cli.op_install", lambda *_a, **_k: {"installed": 1})
+    monkeypatch.setattr("myapt.cli.op_hold", lambda *_a, **_k: {"changed": ["curl"]})
+    monkeypatch.setattr("myapt.cli.op_unhold", lambda *_a, **_k: {"changed": ["curl"]})
 
     for blocked_argv, expected_cmd in (
         (["upgrade", "--json"], "upgrade"),
         (["remove", "curl", "--yes", "--json"], "remove"),
         (["autoremove", "--yes", "--json"], "autoremove"),
         (["fix", "--json"], "fix"),
+        (["hold", "curl", "--json"], "hold"),
+        (["unhold", "curl", "--json"], "unhold"),
     ):
         rc = main(["--config", str(cfg), *blocked_argv], env={}, probe=probe)
         assert rc == ExitCode.GUARDRAIL_BLOCKED
         doc = json.loads(capsys.readouterr().out)
         assert doc["command"] == expected_cmd
         assert doc["data"]["guardrail"] == "hostgrid_managed_host"
+
+    for allowed_argv, expected_cmd in (
+        (["hold", "curl", "--allow-managed-host", "--json"], "hold"),
+        (["unhold", "curl", "--allow-managed-host", "--json"], "unhold"),
+    ):
+        rc_allow = main(["--config", str(cfg), *allowed_argv], env={}, probe=probe)
+        assert rc_allow == 0
+        assert json.loads(capsys.readouterr().out)["command"] == expected_cmd
+
+    rc_bad_hold = main(
+        [
+            "--config",
+            str(cfg),
+            "hold",
+            "--allow-managed-host",
+            "--",
+            "-oBad=1",
+            "--json",
+        ],
+        env={},
+        probe=probe,
+    )
+    assert rc_bad_hold == ExitCode.USAGE_ERROR
+    capsys.readouterr()
 
     rc_upg_ok = main(
         ["--config", str(cfg), "upgrade", "--allow-managed-host", "--json"],
