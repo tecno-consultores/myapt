@@ -1,3 +1,27 @@
+myapt (0.2.1-1) unstable; urgency=medium
+
+  * Security hardening & QA-11X convergence release v0.2.1:
+    - Enforce RFC 4880 §11.1 Transferable Public Key tag allowlist ({2, 6, 13,
+      14, 17}, blocking Tag 5 Secret-Key smuggling), reject old-format
+      indeterminate packet lengths, and reject ASCII control chars in armor
+      headers (openpgp.py).
+    - Enforce pre-fallback HTTPS/anti-SSRF (including production DNS resolution
+      and active apt.conf/[download].proxy URL validation), block IPv6
+      site-local (fec0::/10) and zone-scoped addresses, restrict require_https
+      exemptions to local schemes (file/copy/cdrom), and fail closed on
+      HTTPS-over-HTTPS TLS-in-TLS proxies (downloader.py, net_guard.py,
+      _net_policy.py, _apt_conf.py).
+    - Isolate credentialed APT proxies into ephemeral 0600 -c config files
+      cleaned in finally, remove credentialed proxy env injection from
+      build_noninteractive_env(), and scrub inherited proxy env vars under
+      DIRECT/false (apt_runner.py, _apt_conf.py).
+    - Fix Multi-Arch bare package state resolution in myapt hold/unhold,
+      preserve changed/already_in_state in --quiet-ok, enforce UTF-8 byte
+      trimming under --max-bytes, and harden Range 200/416 fallback, apt.conf
+      parsing, planner security-origin matching, and CLI/config edge cases.
+
+ -- Jesus Palencia <sinfallas@gmail.com>  Thu, 31 Dec 2026 16:00:00 +0000
+
 myapt (0.2.0-1) unstable; urgency=medium
 
   * New feature release v0.2.0 (SPEC-MYAPT-V02-HOLD, REQ-023..REQ-028):

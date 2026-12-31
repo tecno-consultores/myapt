@@ -4,6 +4,8 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
 ### Security
 - **Convergence Round 1 (`CRITICAL_HIGH`) Hardening:**
   - Enforced RFC 4880 §11.1 Transferable Public Key tag allowlist (`{2, 6, 13, 14, 17}`, blocking Tag 5 Secret-Key smuggling), rejected old-format indeterminate packet length (`length_type == 3`), and forbade ASCII control characters in armor headers (`openpgp.py`).

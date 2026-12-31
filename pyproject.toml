@@ -1,6 +1,6 @@
 [project]
 name = "myapt"
-version = "0.2.0"
+version = "0.2.1"
 description = "Token-efficient parallel APT CLI (pure Python stdlib, zero external deps) for AI agents and Ops-11X LXC provisioning"
 readme = "README.md"
 license = { text = "MIT" }

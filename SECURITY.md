@@ -4,7 +4,8 @@
 
 | Version | Status |
 | :--- | :--- |
-| `0.2.0` (Certified Release + Hold/Unhold & `trixie`/`resolute` Matrix) | ✅ Supported |
+| `0.2.1` (Certified Security Hardening Release) | ✅ Supported |
+| `0.2.0` | ⚠️ Upgrade to `0.2.1` |
 
 ## Security Architecture & Active Controls (QA-11X / DISA STIG V6R5 / OWASP ASVS 5.0)
 
