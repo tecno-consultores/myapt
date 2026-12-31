@@ -9,6 +9,7 @@ import hmac
 import os
 import shutil
 import ssl
+import stat
 import tempfile
 import threading
 import time
@@ -20,6 +21,7 @@ from pathlib import Path
 
 from myapt._apt_conf import (
     any_url_uses_proxy,
+    collect_active_proxies,
     effective_scheme_proxies,
     proxy_for_url,
     resolve_apt_proxy,
@@ -35,13 +37,15 @@ from myapt._http_fetch import (
 )
 from myapt._range_fetch import (
     RangeWorkerPort,
-    compute_byte_ranges,
+    compute_byte_ranges,  # noqa: F401
     download_with_ranges,
 )
-from myapt._range_fetch import content_range_matches as _content_range_matches
+from myapt._range_fetch import (
+    content_range_matches as _content_range_matches,  # noqa: F401
+)
 from myapt.errors import ExitCode, MyAptError, redact_secrets
 from myapt.models import DownloadConfig, DownloadItem, DownloadReport, MyAptConfig
-from myapt.net_guard import DnsResolver, NetPolicy, validate_url
+from myapt.net_guard import DnsResolver, NetPolicy, validate_proxy_urls, validate_url
 
 CONSERVATIVE_HOSTS: frozenset[str] = frozenset({"ppa.launchpadcontent.net"})
 STRONG_DIGEST_ALGOS: frozenset[str] = frozenset({"SHA256", "SHA512"})
@@ -194,20 +198,8 @@ def _download_single(
     ctx: RangeWorkerPort,
 ) -> None:
     opts = ctx.opts_for(item.url, max_bytes=item.size)
-    sem = ctx.host_semaphore(item.url)
-    with sem:
+    with ctx.host_semaphore(item.url):
         stream_to_file(item.url, staged_path, opts)
-
-
-def _download_with_ranges(
-    item: DownloadItem,
-    staged_path: Path,
-    ctx: RangeWorkerPort,
-) -> bool:
-    return download_with_ranges(item, staged_path, ctx, _download_single)
-
-
-_REEXPORTS = (compute_byte_ranges, _content_range_matches)
 
 
 class _WorkerContext:
@@ -276,8 +268,7 @@ class _WorkerContext:
 
 
 def _probe_range_within_sem(item: DownloadItem, ctx: _WorkerContext) -> bool:
-    sem = ctx.host_semaphore(item.url)
-    with sem:
+    with ctx.host_semaphore(item.url):
         return probe_range_support(item.url, item.size, ctx.opts_for(item.url))
 
 
@@ -302,11 +293,10 @@ def _fetch_verify_and_promote(
     staged = staging_dir / item.filename
     used_range = False
     proxy_used = bool(ctx.proxy_for(item.url))
-    if should_use_range(item, ctx.dl_cfg, proxy_used=proxy_used):
-        if _probe_range_within_sem(item, ctx):
-            used_range = _download_with_ranges(item, staged, ctx)
-        else:
-            _download_single(item, staged, ctx)
+    if should_use_range(item, ctx.dl_cfg, proxy_used=proxy_used) and (
+        _probe_range_within_sem(item, ctx)
+    ):
+        used_range = download_with_ranges(item, staged, ctx, _download_single)
     else:
         _download_single(item, staged, ctx)
     if not verify_file_integrity(staged, item):
@@ -432,12 +422,16 @@ def _validate_single_fallback_item(
     validate_url(item.url, policy, resolver=resolver, skip_dns_for_proxy=skip_dns)
 
 
+def _elapsed_ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
 def _is_cached_size_match(path: Path, expected_size: int) -> bool:
-    return (
-        path.is_file()
-        and not path.is_symlink()
-        and path.stat().st_size == expected_size
-    )
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size == expected_size
 
 
 def _estimate_native_transfer_metrics(
@@ -461,7 +455,13 @@ def _build_native_fallback_report(
 ) -> DownloadReport:
     proxies, host_proxies, proxy_used = proxy_state
     active_env, started, fallback = env_and_meta
-    for item in items:
+    unique_items = _deduplicate_items(items)
+    validate_proxy_urls(
+        collect_active_proxies([it.url for it in unique_items], proxies, host_proxies),
+        policy,
+        resolver=active_env.resolver,
+    )
+    for item in unique_items:
         _validate_single_fallback_item(
             item,
             policy,
@@ -469,7 +469,7 @@ def _build_native_fallback_report(
             active_env.resolver,
         )
     dl_cnt, dl_b, c_cnt, c_b = _estimate_native_transfer_metrics(
-        items, active_env.cache_dir
+        unique_items, active_env.cache_dir
     )
     return DownloadReport(
         download_engine="apt-native",
@@ -478,7 +478,7 @@ def _build_native_fallback_report(
         download_bytes=dl_b,
         cached_bytes=c_b,
         proxy_used=proxy_used,
-        duration_ms=int((time.monotonic() - started) * 1000),
+        duration_ms=_elapsed_ms(started),
         fallback_reason=fallback,
     )
 
@@ -534,7 +534,7 @@ def fetch_all(
             cached_count=cached_count,
             cached_bytes=cached_bytes,
             proxy_used=proxy_used,
-            duration_ms=int((time.monotonic() - started) * 1000),
+            duration_ms=_elapsed_ms(started),
         )
     _validate_pending_urls(
         pending, policy, (proxies, host_proxies), active_env.resolver
@@ -565,5 +565,5 @@ def fetch_all(
         cached_bytes=cached_bytes,
         range_used_count=range_used,
         proxy_used=proxy_used,
-        duration_ms=int((time.monotonic() - started) * 1000),
+        duration_ms=_elapsed_ms(started),
     )

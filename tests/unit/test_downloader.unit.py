@@ -1539,3 +1539,81 @@ def test_req006_worker_context_and_native_fallback_cache_accounting(
     assert rep.download_bytes == 600
     assert rep.proxy_used is False
     assert rep.duration_ms >= 0
+
+
+def test_req008_req009_native_fallback_validates_proxy_ssrf_filenames_and_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-008 / REQ-009: apt-native fallback validates active proxy URLs, rejects unsafe filenames, and deduplicates."""
+    from myapt.downloader import _is_cached_size_match
+
+    weak_item = DownloadItem("http://mirror.example.com/a.deb", "a.deb", 100, "", "")
+
+    # 1. apt.conf.d proxy pointing to cloud metadata MUST fail exit 4 even on apt-native fallback
+    env_imds_conf = _dl_env(tmp_path / "fb-imds-conf")
+    env_imds_conf.apt_conf_dir.mkdir(parents=True)
+    (env_imds_conf.apt_conf_dir / "10-proxy.conf").write_text(
+        'Acquire::http::Proxy "http://169.254.169.254:80";\n', encoding="utf-8"
+    )
+    with pytest.raises(MyAptError) as exc_conf_proxy:
+        fetch_all([weak_item], MyAptConfig(), env=env_imds_conf)
+    assert exc_conf_proxy.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # 2. [download].proxy hostname resolving to metadata IP MUST fail exit 4 on apt-native fallback
+    env_imds_dns = DownloadEnv(
+        cache_dir=tmp_path / "fb-imds-dns" / "archives",
+        auth_conf_file=tmp_path / "no-auth",
+        auth_conf_dir=tmp_path / "no-auth.d",
+        apt_conf_file=tmp_path / "no-apt",
+        apt_conf_dir=tmp_path / "no-apt.d",
+        resolver=lambda _h, _p: ["169.254.169.254"],
+    )
+    cfg_host_proxy = MyAptConfig(
+        download=DownloadConfig(proxy="http://evil-proxy.example:3142")
+    )
+    with pytest.raises(MyAptError) as exc_dns_proxy:
+        fetch_all([weak_item], cfg_host_proxy, env=env_imds_dns)
+    assert exc_dns_proxy.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # 3. Traversal and absolute filenames MUST fail exit 4 before cache accounting on apt-native fallback
+    env_safe = DownloadEnv(
+        cache_dir=tmp_path / "fb-safe" / "archives",
+        auth_conf_file=tmp_path / "no-auth",
+        auth_conf_dir=tmp_path / "no-auth.d",
+        apt_conf_file=tmp_path / "no-apt",
+        apt_conf_dir=tmp_path / "no-apt.d",
+        resolver=lambda _h, _p: ["93.184.216.34"],
+    )
+    for bad_name in ("../../etc/passwd", "/etc/passwd", ".hidden.deb"):
+        bad_item = DownloadItem(
+            "https://mirror.example.com/pkg.deb", bad_name, 50, "", ""
+        )
+        with pytest.raises(MyAptError) as exc_bad_name:
+            fetch_all([bad_item], MyAptConfig(), env=env_safe)
+        assert exc_bad_name.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # 4. Duplicate items are deduplicated without double-counting and conflicting duplicates fail exit 4
+    dup_a = DownloadItem("https://mirror.example.com/d.deb", "d.deb", 75, "", "")
+    dup_b = DownloadItem("https://mirror.example.com/d.deb", "d.deb", 75, "", "")
+    rep_dup = fetch_all([dup_a, dup_b], MyAptConfig(), env=env_safe)
+    assert rep_dup.downloaded_count == 1
+    assert rep_dup.download_bytes == 75
+
+    dup_conflict = DownloadItem("https://mirror.example.com/d.deb", "d.deb", 99, "", "")
+    with pytest.raises(MyAptError) as exc_conf:
+        fetch_all([dup_a, dup_conflict], MyAptConfig(), env=env_safe)
+    assert exc_conf.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+
+    # 5. _is_cached_size_match returns False cleanly if lstat() raises OSError
+    probe_file = tmp_path / "vanished.deb"
+    probe_file.write_bytes(b"1234")
+    orig_lstat = Path.lstat
+
+    def _boom_lstat(self: Path) -> object:
+        if self == probe_file:
+            raise OSError("race deleted")
+        return orig_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", _boom_lstat)
+    assert _is_cached_size_match(probe_file, 4) is False

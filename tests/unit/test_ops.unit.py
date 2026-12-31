@@ -19,6 +19,7 @@ from myapt.errors import ExitCode, MyAptError
 from myapt.models import (
     AptCommandSpec,
     AutoremoveRequest,
+    DownloadConfig,
     FixRequest,
     InstallRequest,
     LoggingConfig,
@@ -921,3 +922,70 @@ def test_req014_op_fix_dry_run_interrupted_and_zero_op_log_path(
     )
     assert dl_res["download_only"] is True
     assert dl_res["log_path"] == ""
+
+
+def test_req014_op_fix_fetches_missing_deps_via_stdlib_and_enforces_https(
+    tmp_path: Path,
+) -> None:
+    """REQ-014 / REQ-009: op_fix with missing deps fetches via stdlib, uses fix-apt label, and enforces require_https."""
+    blob = b"missing-dep-deb-bytes" * 8
+    digest = hashlib.sha256(blob).hexdigest()
+    cache_dir = tmp_path / "fix-cache"
+    cache_dir.mkdir()
+    (cache_dir / "missing-dep_1.0_all.deb").write_bytes(blob)
+    recorded: list[tuple[str, ...]] = []
+
+    def _fix_runner(spec: AptCommandSpec) -> subprocess.CompletedProcess[str]:
+        recorded.append(spec.args)
+        joined = " ".join(spec.args)
+        if spec.args[0] == "dpkg":
+            return subprocess.CompletedProcess(list(spec.args), 0, "", "")
+        if "-s" in spec.args and "-f" in spec.args:
+            return subprocess.CompletedProcess(
+                list(spec.args),
+                0,
+                "Inst missing-dep (1.0 Debian:13/trixie [amd64])\n",
+                "",
+            )
+        if "--print-uris" in spec.args:
+            uri = f"'http://mirror.example.com/missing-dep_1.0_all.deb' missing-dep_1.0_all.deb {len(blob)} SHA256:{digest}\n"
+            return subprocess.CompletedProcess(list(spec.args), 0, uri, "")
+        assert "--no-download" in joined
+        return subprocess.CompletedProcess(list(spec.args), 0, "fixed\n", "")
+
+    log_dir = tmp_path / "fix-logs"
+    env = OpsEnv(
+        runner_env=RunnerEnv(
+            runner=_fix_runner,
+            which=lambda _c: None,
+            reboot_required_path=tmp_path / "no-reboot",
+            log_dir_override=log_dir,
+        ),
+        download_env=DownloadEnv(
+            cache_dir=cache_dir,
+            auth_conf_file=tmp_path / "no-auth",
+            auth_conf_dir=tmp_path / "no-auth.d",
+            apt_conf_file=tmp_path / "no-apt",
+            apt_conf_dir=tmp_path / "no-apt.d",
+            resolver=lambda _h, _p: ["93.184.216.34"],
+        ),
+    )
+    cfg = MyAptConfig(logging=LoggingConfig(dir=str(log_dir)))
+    res = op_fix(cfg, env=env)
+    assert res["fixed"] is True
+    assert res["installed"] == 1
+    assert res["download_engine"] == "stdlib"
+    assert res["cached_bytes"] == len(blob)
+    assert "fix-apt" in Path(res["log_path"]).name
+    assert any("--print-uris" in cmd for cmd in recorded)
+    assert any("--no-download" in cmd and "-f" in cmd for cmd in recorded)
+
+    # Uncached plaintext HTTP dep under require_https=True MUST fail closed with exit 4
+    (cache_dir / "missing-dep_1.0_all.deb").unlink()
+    https_cfg = MyAptConfig(
+        download=DownloadConfig(require_https=True),
+        logging=LoggingConfig(dir=str(log_dir)),
+    )
+    with pytest.raises(MyAptError) as exc_https:
+        op_fix(https_cfg, env=env)
+    assert exc_https.value.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR

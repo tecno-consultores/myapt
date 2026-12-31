@@ -202,7 +202,7 @@ AWK
 
   mapfile -d '' -t sh_files < <(find "${REPO_ROOT}" -maxdepth 4 \
     \( -name node_modules -o -name .git -o -name dist -o -name .venv -o -name vendor -o -name target -o -name graphify-out -o -name tests -o -name test -o -name __tests__ \) -prune \
-    -o -type f \( -name 'deploy*.sh' -o -name 'ci*.sh' -o -name 'probar-*.sh' -o -name 'release*.sh' -o -name 'Makefile' -o -name 'Makefile.example' -o -path '*/.github/workflows/*.yml' -o -path '*/.github/workflows/*.yaml' \) -print0 2>/dev/null)
+    -o -type f \( -name 'deploy*.sh' -o -name 'ci*.sh' -o -name 'probar-*.sh' -o -name 'release*.sh' -o -path '*/scripts/*.sh' -o -name 'lefthook.yml' -o -name 'Makefile' -o -name 'Makefile.example' -o -path '*/.github/workflows/*.yml' -o -path '*/.github/workflows/*.yaml' \) -print0 2>/dev/null)
   for sh_file in "${sh_files[@]}"; do
     rel="${sh_file#"${REPO_ROOT}/"}"
     if ! out="$(awk -v file="${rel}" "${awk_loop_script}" "${sh_file}")"; then

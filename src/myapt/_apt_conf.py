@@ -290,6 +290,17 @@ def any_url_uses_proxy(
     return any(bool(proxy_for_url(url, proxies, host_proxies)) for url in urls)
 
 
+def collect_active_proxies(
+    urls: list[str],
+    proxies: dict[str, str],
+    host_proxies: dict[tuple[str, str], str] | None = None,
+) -> set[str]:
+    """Return unique non-empty proxy URLs selected for the given target URLs."""
+    return {
+        proxy for url in urls if (proxy := proxy_for_url(url, proxies, host_proxies))
+    }
+
+
 def effective_scheme_proxies(
     url: str,
     proxies: dict[str, str],

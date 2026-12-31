@@ -453,30 +453,58 @@ def test_infra_catalog_subcommands_match_cli_parser() -> None:
     assert catalog_mutating == set(MUTATING_COMMANDS)
 
 
+def _resolve_import_from(node: ast.ImportFrom) -> set[str]:
+    base = (
+        f"myapt.{node.module}"
+        if node.level > 0 and node.module
+        else ("myapt" if node.level > 0 else (node.module or ""))
+    )
+    if not base:
+        return set()
+    mods = {base}
+    mods.update(f"{base}.{alias.name}" for alias in node.names if alias.name != "*")
+    return mods
+
+
 def _imported_module_names(src: Path) -> set[str]:
     tree = ast.parse(src.read_text(encoding="utf-8"))
     imported: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imported.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            imported.update(_resolve_import_from(node))
     return imported
 
 
+def _forbidden_targets(entries: list[str]) -> set[str]:
+    targets: set[str] = set()
+    for entry in entries:
+        if entry.startswith("src/myapt/"):
+            targets.add("myapt." + Path(entry).stem)
+        else:
+            targets.add(entry.strip("/").replace("/", "."))
+    return targets
+
+
+def _expand_rule_sources(source: str) -> list[Path]:
+    src_path = Path(source)
+    if src_path.is_file():
+        return [src_path]
+    return sorted(src_path.glob("*.py")) if src_path.is_dir() else []
+
+
 def test_infra_ast_boundaries_json_zero_violations() -> None:
-    """Verify every import in src/myapt/*.py complies with .agents/boundaries.json."""
+    """Verify every import (absolute, from-import, relative, and directory rules) complies with .agents/boundaries.json."""
     cfg = json.loads(Path(".agents/boundaries.json").read_text(encoding="utf-8"))
     rules = next(rs["rules"] for rs in cfg["rules_sets"] if rs["kind"] == "forbidden")
     for rule in rules:
-        src = Path(rule["source"])
-        if not src.is_file():
-            continue
-        imported_mods = _imported_module_names(src)
-        forbidden_mods = {
-            "myapt." + Path(f).stem
-            for f in rule["forbidden"]
-            if f.startswith("src/myapt/")
-        }
-        overlap = imported_mods & forbidden_mods
-        assert not overlap, f"Boundary violation in {src}: {sorted(overlap)}"
+        forbidden = _forbidden_targets(rule["forbidden"])
+        for src in _expand_rule_sources(rule["source"]):
+            imported = _imported_module_names(src)
+            hits = {
+                mod
+                for mod in imported
+                if mod in forbidden or any(mod.startswith(f"{f}.") for f in forbidden)
+            }
+            assert not hits, f"Boundary violation in {src}: {sorted(hits)}"

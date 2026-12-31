@@ -224,6 +224,12 @@ def _build_install_metrics(
     }
 
 
+def _downloaded_apt_label(tail: Sequence[str]) -> str:
+    if not tail:
+        return "apt"
+    return "fix-apt" if tail[0] == "-f" else tail[0]
+
+
 def _execute_downloaded_apt(
     tail: Sequence[str],
     dl_report: DownloadReport,
@@ -233,7 +239,7 @@ def _execute_downloaded_apt(
     flags = ["-y", "--no-download"] if dl_report.download_engine == "stdlib" else ["-y"]
     call = AptExecCall(
         _apt_args(config, env, [*flags, *tail]),
-        tail[0],
+        _downloaded_apt_label(tail),
         config.defaults.apt_timeout_sec,
     )
     outcome = execute_apt(call, config, env=env.runner_env)

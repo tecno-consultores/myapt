@@ -4,7 +4,7 @@
 
 | Milestone | Scope | Priority | Status | Progress |
 | :--- | :--- | :---: | :---: | :---: |
-| **v0.2.1 Low-Severity Polish** | Optional bounded pass over the `13` deferred `LOW` convergence findings (empty `--config ""`, bare `--max-bytes`, `agent_init` marker order, `errors.py` regex boundaries, read-only `write_log=False`, unused `AptRunOutcome.timed_out`, `.trivy.yaml`/Trove polish) | Low | ⏳ Planned | `0%` |
+| **v0.2.1 Low-Severity Polish** | Bounded single pass over remaining `LOW` convergence findings (`agent_init` marker order, `_queries` 7-space pin regex, `op_remove`/`op_autoremove` dry-run enrichment, `_net_policy` port `:0`, `config._path_present` `os.lstat`, per-request redirect hops, `_proxy_check` SSRF validation, `BrokenPipeError` exit code, `ADR-0002`, CI/manpage/scripts polish) | Low | 🚧 In Progress | `0%` |
 
 ## ⏳ Post-Release Follow-Up
 - [x] Certified `v0.2.0` (`0.2.0-1`) release cut on `origin/main` + tag `v0.2.0` and Launchpad PPA `ppa:sinfallas/stuff` (`bzr/myapt`).

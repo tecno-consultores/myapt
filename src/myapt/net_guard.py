@@ -145,28 +145,40 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _SafeHTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, pin: _PinConfig) -> None:
+    def __init__(
+        self,
+        direct_pin: _PinConfig,
+        proxy_pin: _PinConfig | None = None,
+    ) -> None:
         super().__init__()
-        self._pin = pin
+        self._direct_pin = direct_pin
+        self._proxy_pin = direct_pin if proxy_pin is None else proxy_pin
 
     def http_open(self, req: urllib.request.Request) -> Any:
+        pin = self._proxy_pin if _is_already_proxied(req) else self._direct_pin
         return self.do_open(
             lambda host, timeout=None, **_kw: _PinnedHTTPConnection(
-                host, self._pin, timeout=timeout
+                host, pin, timeout=timeout
             ),
             req,
         )
 
 
 class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, pin: _PinConfig) -> None:
-        super().__init__(context=pin.ssl_context)
-        self._pin = pin
+    def __init__(
+        self,
+        direct_pin: _PinConfig,
+        proxy_pin: _PinConfig | None = None,
+    ) -> None:
+        super().__init__(context=direct_pin.ssl_context)
+        self._direct_pin = direct_pin
+        self._proxy_pin = direct_pin if proxy_pin is None else proxy_pin
 
     def https_open(self, req: urllib.request.Request) -> Any:
+        pin = self._proxy_pin if _is_already_proxied(req) else self._direct_pin
         return self.do_open(
             lambda host, timeout=None, **_kw: _PinnedHTTPSConnection(
-                host, self._pin, timeout=timeout
+                host, pin, timeout=timeout
             ),
             req,
         )
@@ -334,6 +346,18 @@ def _normalize_proxy_input(proxy_url: str | Mapping[str, str]) -> dict[str, str]
     return {"http": proxy_url, "https": proxy_url} if proxy_url else {}
 
 
+def validate_proxy_urls(
+    proxies: set[str],
+    policy: NetPolicy,
+    *,
+    resolver: DnsResolver | None = None,
+) -> None:
+    """Validate active proxy URLs under `_proxy_policy_for(policy)` (anti-SSRF)."""
+    proxy_policy = _proxy_policy_for(policy)
+    for target in proxies:
+        validate_url(target, proxy_policy, resolver=resolver)
+
+
 def _resolve_proxy_map(
     proxy_url: str | Mapping[str, str],
     proxy_policy: NetPolicy,
@@ -356,19 +380,11 @@ def build_safe_opener(
     context = ssl.create_default_context() if ssl_context is None else ssl_context
     proxy_policy = _proxy_policy_for(policy)
     proxy_map = _resolve_proxy_map(proxy_url, proxy_policy, resolver)
-    http_pin = _PinConfig(
-        policy=proxy_policy if "http" in proxy_map else policy,
-        resolver=resolver,
-        ssl_context=context,
-    )
-    https_pin = _PinConfig(
-        policy=proxy_policy if "https" in proxy_map else policy,
-        resolver=resolver,
-        ssl_context=context,
-    )
+    direct_pin = _PinConfig(policy=policy, resolver=resolver, ssl_context=context)
+    proxy_pin = _PinConfig(policy=proxy_policy, resolver=resolver, ssl_context=context)
     handlers: list[urllib.request.BaseHandler] = [
-        _SafeHTTPHandler(http_pin),
-        _SafeHTTPSHandler(https_pin),
+        _SafeHTTPHandler(direct_pin, proxy_pin),
+        _SafeHTTPSHandler(direct_pin, proxy_pin),
         SafeRedirectHandler(
             policy,
             resolver=resolver,

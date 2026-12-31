@@ -10,6 +10,7 @@ import threading
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import pytest
 
@@ -845,7 +846,7 @@ def test_req009_url_origin_redirect_headers_proxy_map_and_dial_edges(
         }
     ) == {"http": "http://10.0.0.5:3142"}
 
-    # build_safe_opener splits pin policies per scheme when only HTTP is proxied
+    # build_safe_opener binds separate direct_pin & proxy_pin per request (handles http via https loopback proxy)
     opener = build_safe_opener(
         NetPolicy(require_https=False, allow_private_lan=False, allow_loopback=False),
         proxy_url={"http": "http://93.184.216.34:3142", "https": ""},
@@ -854,10 +855,42 @@ def test_req009_url_origin_redirect_headers_proxy_map_and_dial_edges(
     http_h = next(h for h in opener.handlers if isinstance(h, _SafeHTTPHandler))
     https_h = next(h for h in opener.handlers if isinstance(h, _SafeHTTPSHandler))
     redir_h = next(h for h in opener.handlers if isinstance(h, SafeRedirectHandler))
-    assert http_h._pin.policy.require_https is False
-    assert https_h._pin.policy.allow_loopback is False
+    assert http_h._proxy_pin.policy.require_https is False
+    assert https_h._direct_pin.policy.allow_loopback is False
     assert redir_h._should_skip_dns("http://deb.debian.org/a") is True
     assert redir_h._should_skip_dns("https://deb.debian.org/a") is False
+
+    # HTTP request routed through loopback HTTPS proxy while HTTPS stays direct MUST use proxy_pin (allow_loopback=True)
+    used_policies: list[bool] = []
+    opener_cross = build_safe_opener(
+        NetPolicy(require_https=False, allow_private_lan=True, allow_loopback=False),
+        proxy_url={"http": "https://127.0.0.1:8443", "https": ""},
+        resolver=lambda _h, _p: ["127.0.0.1"],
+    )
+    https_cross = next(
+        h for h in opener_cross.handlers if isinstance(h, _SafeHTTPSHandler)
+    )
+
+    def _capture_do_open(
+        self: _SafeHTTPSHandler,
+        http_class: Any,
+        req: urllib.request.Request,
+        **_kw: Any,
+    ) -> _StubResp:
+        conn = http_class(req.host, timeout=5)
+        used_policies.append(conn._pin.policy.allow_loopback)
+        return _StubResp(b"proxied-ok")
+
+    monkeypatch.setattr(_SafeHTTPSHandler, "do_open", _capture_do_open)
+    with opener_cross.open("http://deb.debian.org/a.deb", timeout=5) as resp:
+        assert resp.read() == b"proxied-ok"
+    assert used_policies == [True]
+    # Direct https:// request to same handler MUST still receive direct_pin (allow_loopback=False)
+    used_policies.clear()
+    with opener_cross.open("https://deb.debian.org/direct.deb", timeout=5) as resp2:
+        assert resp2.read() == b"proxied-ok"
+    assert used_policies == [False]
+    _ = https_cross
 
     # _dial_candidates with empty list and with timeout=None
     with pytest.raises(OSError, match="No candidate IPs to dial"):

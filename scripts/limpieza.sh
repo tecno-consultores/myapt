@@ -239,9 +239,9 @@ find . \
 CURRENT_UID="$(id -u)"
 CURRENT_GID="$(id -g)"
 if command -v docker >/dev/null 2>&1; then
-  docker run --rm --network none --restart=no --security-opt=no-new-privileges:true \
+  docker run --rm --network none --restart=no --read-only --security-opt=no-new-privileges:true \
     --cap-drop=ALL --cap-add=CHOWN --cap-add=FOWNER --cap-add=DAC_OVERRIDE \
-    --cpus=1.0 --memory=256m --pids-limit=64 \
+    --cpus=1.0 --memory=256m --pids-limit=64 --tmpfs /tmp:size=16M,noexec,nosuid,nodev \
     -v "${REPO_ROOT}:/workspace" alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab sh -c '
     rm -rf /workspace/.coverage /workspace/.coverage.* /workspace/.pnpm-store /workspace/.turbo \
            /workspace/*/.pnpm-store /workspace/*/.turbo /workspace/mcp-server/example/.pnpm-store \
@@ -305,10 +305,10 @@ if command -v docker >/dev/null 2>&1; then
              /workspace/frontend/dist /workspace/vue3/dist /workspace/react-frontend/dist \
              /workspace/node-backend/dist /workspace/python/dist 2>/dev/null || true
     fi
-    find /workspace \( -name ".git" -o -name "node_modules" \) -prune -o -type d \( -name "__pycache__" -o -name "*.egg-info" \) -prune -exec rm -rf {} + 2>/dev/null || true
-    find /workspace \( -name ".git" -o -name "node_modules" \) -prune -o -type f \( -name "*.py[cod]" -o -name ".DS_Store" -o -name "Thumbs.db" -o -name "*.swp" -o -name "*.swo" -o -name "*~" -o -name "*.orig" -o -name "*.rej" \) -exec rm -f {} + 2>/dev/null || true
+    find /workspace \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "vendor" \) -prune -o -type d \( -name "__pycache__" -o -name "*.egg-info" \) -prune -exec rm -rf {} + 2>/dev/null || true
+    find /workspace \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "vendor" \) -prune -o -type f \( -name "*.py[cod]" -o -name ".DS_Store" -o -name "Thumbs.db" -o -name "*.swp" -o -name "*.swo" -o -name "*~" -o -name "*.orig" -o -name "*.rej" \) -exec rm -f {} + 2>/dev/null || true
     chown -hR "$1:$2" /workspace/src /workspace/tests /workspace/test /workspace/scripts /workspace/docs /workspace/mcp-server /workspace/.agents /workspace/graphify-out /workspace/*/graphify-out 2>/dev/null || true
-    find /workspace \( -name ".git" -o -name "node_modules" \) -prune -o \( -user 0 -o -user 10001 \) -exec chown -h "$1:$2" {} + 2>/dev/null || true
+    find /workspace \( -name ".git" -o -name "node_modules" -o -name ".venv" -o -name "venv" -o -name "vendor" \) -prune -o \( -user 0 -o -user 10001 \) -exec chown -h "$1:$2" {} + 2>/dev/null || true
   ' _ "${CURRENT_UID}" "${CURRENT_GID}" "${INCLUDE_REPORTS}" "${DEEP_CLEAN}" >/dev/null 2>&1 || true
 fi
 

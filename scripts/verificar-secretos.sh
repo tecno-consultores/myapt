@@ -51,16 +51,23 @@ relativize_repo_targets() {
   for arg in "$@"; do
     [ -n "${arg}" ] || continue
     if [[ "${arg}" == /* ]]; then
-      dir_part="$(dirname "${arg}")"
-      base_part="$(basename "${arg}")"
-      if [ -d "${dir_part}" ]; then
-        abs_dir="$(cd "${dir_part}" 2>/dev/null && pwd -P)" || {
+      if [ -d "${arg}" ]; then
+        abs_arg="$(cd "${arg}" 2>/dev/null && pwd -P)" || {
           echo "🚨 ERROR CRÍTICO: No se pudo resolver la ruta (${arg})." >&2
           exit 1
         }
-        abs_arg="${abs_dir%/}/${base_part}"
       else
-        abs_arg="${arg}"
+        dir_part="$(dirname "${arg}")"
+        base_part="$(basename "${arg}")"
+        if [ -d "${dir_part}" ]; then
+          abs_dir="$(cd "${dir_part}" 2>/dev/null && pwd -P)" || {
+            echo "🚨 ERROR CRÍTICO: No se pudo resolver la ruta (${arg})." >&2
+            exit 1
+          }
+          abs_arg="${abs_dir%/}/${base_part}"
+        else
+          abs_arg="${arg}"
+        fi
       fi
       if [ "${abs_arg}" = "${WORK_ROOT}" ]; then
         rel_arg="."
@@ -71,18 +78,18 @@ relativize_repo_targets() {
         exit 1
       fi
     else
-      case "${arg}" in
-        .. | ../* | */../* | */..)
-          echo "🚨 ERROR CRÍTICO: Path traversal bloqueado (${arg})." >&2
-          exit 1
-          ;;
-      esac
       rel_arg="${arg#./}"
       if [ "${CUR_DIR}" != "${WORK_ROOT}" ] && [[ "${CUR_DIR}" == "${WORK_ROOT}/"* ]]; then
         sub_prefix="${CUR_DIR#"${WORK_ROOT}/"}"
         rel_arg="${sub_prefix}/${rel_arg}"
       fi
     fi
+    case "${rel_arg}" in
+      .. | ../* | */../* | */..)
+        echo "🚨 ERROR CRÍTICO: Path traversal bloqueado (${arg})." >&2
+        exit 1
+        ;;
+    esac
     REL_TARGETS+=("${rel_arg}")
   done
 }

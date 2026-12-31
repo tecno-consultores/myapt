@@ -76,6 +76,12 @@ teardown() {
 
   run bash -c "cd '${TEST_WORK}' && ./scripts/verificar-secretos.sh ../etc/passwd"
   [ "${status}" -ne 0 ]
+
+  run bash -c "cd '${TEST_WORK}' && ./scripts/verificar-secretos.sh '${TEST_WORK}/..'"
+  [ "${status}" -ne 0 ]
+
+  run bash -c "cd '${TEST_WORK}' && ./scripts/verificar-secretos.sh '${TEST_WORK}/nonexistent/../../etc/passwd'"
+  [ "${status}" -ne 0 ]
 }
 
 @test "auditar-infra.sh --static-only passes on repository and --help exits 0" {
@@ -346,7 +352,40 @@ EOF
   grep -q -- "--tmpfs /tmp:size=512M," "${log_file}"
   grep -q -- "--read-only" "${log_file}"
 
-  # Verify auditar-infra.sh allows bounded docker compose --wait --wait-timeout 60 (no false positive)
+  # Verify actualizar-grafos-graphify.sh invokes Docker with full Rule Zero isolation
+  local graph_log="${TEST_WORK}/graphify-docker.log"
+  mkdir -p "${TEST_WORK}/src/myapt"
+  printf 'x = 1\n' > "${TEST_WORK}/src/myapt/sample.py"
+  run env PATH="${fake_bin}:${PATH}" DOCKER_STUB_LOG="${graph_log}" \
+    "${TEST_WORK}/scripts/actualizar-grafos-graphify.sh" --all
+  [ "${status}" -eq 0 ]
+  grep -q -- "--network none" "${graph_log}"
+  grep -q -- "--read-only" "${graph_log}"
+  grep -q -- "--cap-drop=ALL" "${graph_log}"
+  grep -q -- "--security-opt=no-new-privileges:true" "${graph_log}"
+  grep -q -- "--memory=1g" "${graph_log}"
+  grep -q -- "--pids-limit=256" "${graph_log}"
+  grep -q -- "graphify extract" "${graph_log}"
+
+  # Verify scripts/limpieza.sh Alpine fallback passes --read-only and prunes .venv/venv/vendor
+  local clean_log="${TEST_WORK}/clean-docker.log"
+  run env PATH="${fake_bin}:${PATH}" DOCKER_STUB_LOG="${clean_log}" \
+    bash -c "cd '${TEST_WORK}' && ./scripts/limpieza.sh"
+  [ "${status}" -eq 0 ]
+  grep -q -- "--read-only" "${clean_log}"
+  grep -q -- '-name ".venv"' "${clean_log}"
+
+  # Verify auditar-infra.sh detects unbounded --wait in scripts/*.sh and allows bounded --wait-timeout 60
+  cat <<'EOF' > "${TEST_WORK}/scripts/bad-wait.sh"
+#!/usr/bin/env bash
+docker compose up -d --wait
+EOF
+  chmod 0755 "${TEST_WORK}/scripts/bad-wait.sh"
+  run "${TEST_WORK}/scripts/auditar-infra.sh" --static-only
+  [ "${status}" -ne 0 ]
+  [[ "${output}" == *"QA-DOCKER-LOOP-01"* ]]
+  rm -f "${TEST_WORK}/scripts/bad-wait.sh"
+
   cat <<'EOF' > "${TEST_WORK}/scripts/ok-wait.sh"
 #!/usr/bin/env bash
 docker compose up -d --wait --wait-timeout 60
