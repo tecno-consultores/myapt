@@ -1,3 +1,18 @@
+myapt (0.2.2-1) unstable; urgency=low
+
+  * Low-severity polish & edge-case hardening release v0.2.2:
+    - Enforce marker order in agent_init, reject empty --write and directory
+      targets in write_default_config, use atomic os.lstat in _path_present.
+    - Reject explicit port :0 in _net_policy, track HTTP redirect hops per
+      request in SafeRedirectHandler, validate doctor proxy URLs against
+      anti-SSRF, and forward extra_dpkg_args to dpkg --audit.
+    - Fix 7-space apt-cache policy regex, indented os-release comments,
+      dpkg-deb --help returncode check, dotfile skipping in sources.list.d,
+      case-insensitive PPA conflict matching, BrokenPipeError exit-code
+      preservation, and manpage/ADR-0002/CI/lefthook polish.
+
+ -- Jesus Palencia <sinfallas@gmail.com>  Thu, 31 Dec 2026 21:05:00 +0000
+
 myapt (0.2.1-1) unstable; urgency=medium
 
   * Security hardening & QA-11X convergence release v0.2.1:

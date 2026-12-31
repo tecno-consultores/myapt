@@ -1000,7 +1000,7 @@ def test_req003_cli_broken_pipe_on_stdout_write_returns_ok(
         env={},
         probe=probe,
     )
-    assert rc_err == int(ExitCode.OK)
+    assert rc_err == int(ExitCode.USAGE_ERROR)
 
 
 def test_req001_python_module_entrypoint(monkeypatch: pytest.MonkeyPatch) -> None:

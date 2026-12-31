@@ -1,4 +1,4 @@
-.TH MYAPT 1 "December 2026" "myapt 0.2.1" "User Commands"
+.TH MYAPT 1 "December 2026" "myapt 0.2.2" "User Commands"
 .SH NAME
 myapt \- token-efficient parallel APT CLI for AI agents and Ops-11X
 .SH SYNOPSIS
@@ -154,7 +154,7 @@ Success.
 Generic, APT/dpkg execution failure, or APT/dpkg lock timeout.
 .TP
 .B 2
-CLI usage, configuration validation, package specifier, or incompatible PPA suite error.
+CLI usage, configuration validation, package specifier, uninstalled \fBhold\fR/\fBunhold\fR target, or incompatible PPA suite error.
 .TP
 .B 4
 Network, TLS, anti-SSRF, upstream API, SHA-256/SHA-512, or OpenPGP integrity error.
@@ -166,6 +166,7 @@ Partial failure (e.g., repo added but update failed), existing config without \f
 Blocked by safety guardrail (\fBMYAPT_READ_ONLY\fR, non-root, non-TTY without \fB\-\-yes\fR, unexpected/protected removals, or HostGrid Day-2 gate).
 .SH SEE ALSO
 .BR apt\-get (8),
+.BR apt\-mark (8),
 .BR dpkg (1),
 .BR apt_auth.conf (5),
 .BR sources.list (5)

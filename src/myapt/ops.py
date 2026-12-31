@@ -491,7 +491,8 @@ def op_remove(
         SafetyContext(command="remove", allow_protected=req.allow_protected),
     )
     if req.dry_run:
-        return {"dry_run": True, **plan.to_dict()}
+        enriched = _enrich_dry_run_plan(plan, tail, config, active)
+        return {"dry_run": True, **enriched.to_dict()}
     call = AptExecCall(
         _apt_args(config, active, ["-y", *tail]), verb, config.defaults.apt_timeout_sec
     )
@@ -530,7 +531,8 @@ def op_autoremove(
         SafetyContext(command="autoremove", allow_protected=req.allow_protected),
     )
     if req.dry_run:
-        return {"dry_run": True, **plan.to_dict()}
+        enriched = _enrich_dry_run_plan(plan, tail, config, active)
+        return {"dry_run": True, **enriched.to_dict()}
     call = AptExecCall(
         _apt_args(config, active, ["-y", *tail]),
         "autoremove",

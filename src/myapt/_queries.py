@@ -17,7 +17,7 @@ from myapt.planner import PlanRequest, parse_simulation_output
 from myapt.safety import validate_package_specs
 
 ProbeRunner = Callable[[AptCommandSpec], subprocess.CompletedProcess[str]]
-_PRIORITY_LINE_RE = re.compile(r"^ {8,}-?\d+\s+\S+")
+_PRIORITY_LINE_RE = re.compile(r"^ {7,}-?\d+\s+\S+")
 _MAX_QUERY_LIMIT = 10000
 
 

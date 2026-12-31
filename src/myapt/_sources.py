@@ -154,7 +154,7 @@ def parse_legacy_file(file_path: Path) -> list[RepoEntry]:
 
 
 def _parse_sources_child(child: Path) -> list[RepoEntry]:
-    if not child.is_file():
+    if child.name.startswith(".") or not child.is_file():
         return []
     if child.suffix == ".sources":
         return parse_deb822_file(child)

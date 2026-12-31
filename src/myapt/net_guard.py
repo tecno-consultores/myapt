@@ -11,6 +11,7 @@ import ssl
 import time
 import urllib.parse
 import urllib.request
+import weakref
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from typing import Any
@@ -289,7 +290,9 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._resolver = resolver
         self._skip_dns = skip_dns_for_proxy
         self._proxy_schemes = proxy_schemes
-        self._hops = 0
+        self._hops: weakref.WeakKeyDictionary[urllib.request.Request, int] = (
+            weakref.WeakKeyDictionary()
+        )
 
     def _should_skip_dns(self, newurl: str) -> bool:
         if self._proxy_schemes:
@@ -305,8 +308,8 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        self._hops += 1
-        if self._hops > MAX_REDIRECTS:
+        hops = self._hops.get(req, 0) + 1
+        if hops > MAX_REDIRECTS:
             raise MyAptError(
                 ExitCode.NETWORK_INTEGRITY_ERROR,
                 f"Too many HTTP redirects (>{MAX_REDIRECTS}).",
@@ -319,6 +322,7 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
+            self._hops[new_req] = hops
             _strip_sensitive_redirect_headers(new_req, req.full_url, newurl)
         return new_req
 

@@ -25,8 +25,9 @@ def read_os_release_fields(path: Path) -> dict[str, str]:
         return {}
     values: dict[str, str] = {}
     for line in text.splitlines():
-        if "=" in line and not line.startswith("#"):
-            key, val = line.split("=", 1)
+        stripped = line.strip()
+        if "=" in stripped and not stripped.startswith("#"):
+            key, val = stripped.split("=", 1)
             values[key.strip()] = val.strip().strip('"').strip("'")
     return values
 
@@ -58,11 +59,16 @@ def _run_sys_cmd(
         return None
 
 
+def _ok_stdout(proc: subprocess.CompletedProcess[str] | None) -> str | None:
+    if proc is None or proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
 def probe_dpkg_zstd(runner: SysRunner, env: dict[str, str]) -> bool:
     """Return True if local dpkg supports zstd compression."""
-    ver_proc = _run_sys_cmd(runner, ["dpkg", "--version"], env)
-    if ver_proc and ver_proc.returncode == 0:
-        if dpkg_version_supports_zstd(ver_proc.stdout):
-            return True
-    help_proc = _run_sys_cmd(runner, ["dpkg-deb", "--help"], env)
-    return bool(help_proc and "zstd" in help_proc.stdout.lower())
+    ver_out = _ok_stdout(_run_sys_cmd(runner, ["dpkg", "--version"], env))
+    if ver_out is not None and dpkg_version_supports_zstd(ver_out):
+        return True
+    help_out = _ok_stdout(_run_sys_cmd(runner, ["dpkg-deb", "--help"], env))
+    return help_out is not None and "zstd" in help_out.lower()

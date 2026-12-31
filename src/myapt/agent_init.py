@@ -73,7 +73,9 @@ def check_agent_file(path: Path) -> bool:
         content = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return MARKER_START in content and MARKER_END in content
+    start_idx = content.find(MARKER_START)
+    end_idx = content.find(MARKER_END)
+    return start_idx != -1 and end_idx > start_idx
 
 
 def _merge_snippet(existing: str, snippet: str) -> str:
@@ -151,6 +153,16 @@ def write_agent_snippet(
     }
 
 
+def _resolve_write_path(write_path: str) -> Path:
+    stripped = write_path.strip()
+    if not stripped:
+        raise MyAptError(
+            ExitCode.USAGE_ERROR,
+            "Target --write path must not be empty.",
+        )
+    return Path(stripped)
+
+
 def run_agent_init(
     fmt: str = "agents-md",
     *,
@@ -167,9 +179,9 @@ def run_agent_init(
             {"format": fmt, "path": str(target), "present": present},
             ExitCode.OK if present else ExitCode.PARTIAL_OR_MISSING,
         )
-    if write_path:
+    if write_path is not None:
         return (
-            write_agent_snippet(Path(write_path), fmt, dry_run=dry_run),
+            write_agent_snippet(_resolve_write_path(write_path), fmt, dry_run=dry_run),
             ExitCode.OK,
         )
     return (

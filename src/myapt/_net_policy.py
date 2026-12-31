@@ -212,12 +212,20 @@ def _extract_valid_port(
     safe_url: str,
 ) -> int:
     try:
-        return parsed.port or default_port
+        port = parsed.port
     except ValueError as exc:
         raise MyAptError(
             ExitCode.NETWORK_INTEGRITY_ERROR,
             f"Invalid URL port: {safe_url}",
         ) from exc
+    if port is None:
+        return default_port
+    if port == 0:
+        raise MyAptError(
+            ExitCode.NETWORK_INTEGRITY_ERROR,
+            f"Invalid URL port 0: {safe_url}",
+        )
+    return port
 
 
 def _split_url_host(

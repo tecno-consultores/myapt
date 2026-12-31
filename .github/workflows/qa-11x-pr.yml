@@ -13,11 +13,11 @@ permissions:
 
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   qa-11x-gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Static IaC & CI guardrails (QA-CI-ESCAPE-01 / QA-MAKE-CURDIR-01)
+      - name: Static IaC & CI guardrails (QA-CI-ESCAPE-01 / QA-MAKE-CURDIR-01 / QA-DOCKER-LOOP-01)
         run: ./scripts/auditar-infra.sh --static-only
 
       - name: Lint, secrets, typecheck, complexity, Bandit SAST & ShellCheck (Rule Zero)
@@ -41,7 +41,7 @@ jobs:
         run: make qa-integration
 
   qa-11x-mutation:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: qa-11x-gate
     timeout-minutes: 20
     steps:
@@ -56,8 +56,6 @@ jobs:
   qa-trivy-audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
-      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

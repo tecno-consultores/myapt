@@ -30,9 +30,10 @@ from myapt.apt_runner import (
     default_subprocess_runner,
 )
 from myapt.downloader import DownloadEnv, detect_active_proxy
-from myapt.errors import ExitCode, redact_secrets
+from myapt.errors import ExitCode, MyAptError, redact_secrets
 from myapt.locks import DEFAULT_LOCK_PATHS, DEFAULT_PROC_ROOT, inspect_active_locks
 from myapt.models import AptCommandSpec, DoctorCheck, MyAptConfig, RepoEntry
+from myapt.net_guard import NetPolicy, validate_url
 from myapt.planner import PlanRequest, parse_simulation_output
 from myapt.safety import is_hostgrid_enrolled, is_read_only_active
 
@@ -114,7 +115,7 @@ def detect_dpkg_zstd_support(probe: SystemProbe) -> bool:
 
 
 def _check_dpkg_healthy(probe: SystemProbe) -> bool | None:
-    proc = run_probe_cmd(probe.runner, ["dpkg", "--audit"], 15)
+    proc = run_probe_cmd(probe.runner, ["dpkg", *probe.extra_dpkg_args, "--audit"], 15)
     if proc is None:
         return None
     return proc.returncode == 0 and not proc.stdout.strip()
@@ -233,6 +234,17 @@ def _proxy_check(config: MyAptConfig, probe: SystemProbe) -> DoctorCheck:
     if not active_proxy:
         return DoctorCheck("proxy", "SKIPPED", "No custom download proxy configured")
     safe_proxy = redact_secrets(active_proxy)
+    proxy_policy = NetPolicy(
+        require_https=False,
+        allow_private_lan=True,
+        allow_loopback=True,
+    )
+    try:
+        validate_url(active_proxy, proxy_policy, skip_dns_for_proxy=True)
+    except MyAptError as exc:
+        return DoctorCheck(
+            "proxy", "FAIL", f"Unsafe proxy URL ({safe_proxy}): {exc.message}"
+        )
     return DoctorCheck("proxy", "PASS", f"Configured LAN/HTTP proxy: {safe_proxy}")
 
 

@@ -295,7 +295,11 @@ def _is_conflicting_ppa_entry(
     if entry.managed_by_myapt or not entry.enabled:
         return False
     parsed = repo_to_ppa(entry)
-    return bool(parsed and parsed.ppa == slug and entry.signed_by != str(keyring_path))
+    return bool(
+        parsed
+        and parsed.ppa.lower() == slug.lower()
+        and entry.signed_by != str(keyring_path)
+    )
 
 
 def _check_foreign_ppa_conflict(

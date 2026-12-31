@@ -463,8 +463,7 @@ def _output_stream(envelope: CommandEnvelope, options: GlobalOptions) -> TextIO:
 
 def _emit_envelope(envelope: CommandEnvelope, options: GlobalOptions) -> int:
     stream = _output_stream(envelope, options)
-    if not _safe_print(format_output(envelope, options), file=stream):
-        return int(ExitCode.OK)
+    _safe_print(format_output(envelope, options), file=stream)
     return int(envelope.exit_code)
 
 

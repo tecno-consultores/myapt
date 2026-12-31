@@ -18,13 +18,13 @@ pre-commit:
     secret-scan:
       glob: "**/*"
       run: |-
-        bash -euo pipefail -c 'existing=(); for f in "$@"; do case "$f" in .env|*/.env|.env.*|*/.env.*) case "$f" in *.example|*.sample|*.template) ;; *) echo "🚨 ERROR CRÍTICO: Archivo sensible .env bloqueado ($f)." >&2; exit 1 ;; esac ;; esac; if [ -f "$f" ]; then existing+=("$f"); fi; done; if [ "${#existing[@]}" -eq 0 ]; then exit 0; fi; ./scripts/verificar-secretos.sh -- "${existing[@]}"' _ {staged_files}
+        bash -euo pipefail -c 'existing=(); for f in "$@"; do if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi; case "$f" in .env|*/.env|.env.*|*/.env.*) case "$f" in *.example|*.sample|*.template) ;; *) echo "ERROR: Sensitive .env file blocked ($f)." >&2; exit 1 ;; esac ;; esac; if [ -f "$f" ]; then existing+=("$f"); fi; done; if [ "${#existing[@]}" -eq 0 ]; then exit 0; fi; ./scripts/verificar-secretos.sh -- "${existing[@]}"' _ {staged_files}
 
 commit-msg:
   commands:
     conventional-commits:
       run: |-
-        bash -c 'first_line=$(head -n 1 "$1"); [ "${#first_line}" -le 100 ] && { printf "%s\n" "$first_line" | grep -Eq "^(Merge |Revert \")" || printf "%s\n" "$first_line" | grep -Eq "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|security)(\([a-z0-9._/-]+\))?!?: .{1,100}$"; } || { echo "❌ [Conventional Commits] Required format (<= 100 chars)." >&2; exit 1; }' _ {1}
+        bash -c 'first_line=$(head -n 1 "$1"); [ "${#first_line}" -le 100 ] && { printf "%s\n" "$first_line" | grep -Eq "^(Merge |Revert \")" || printf "%s\n" "$first_line" | grep -Eq "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|security)(\([a-z0-9._/,-]+\))?!?: .{1,100}$"; } || { echo "❌ [Conventional Commits] Required format (<= 100 chars)." >&2; exit 1; }' _ {1}
 
 pre-push:
   parallel: false

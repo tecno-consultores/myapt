@@ -329,7 +329,6 @@ class AptRunOutcome:
     stderr: str
     log_path: str
     duration_ms: int
-    timed_out: bool = False
 
 
 @dataclass(frozen=True)

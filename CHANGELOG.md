@@ -4,6 +4,16 @@ All notable changes to **myapt** are documented in this file (Keep a Changelog /
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
+### Fixed
+- **Low-Severity Polish & Edge-Case Hardening (`v0.2.2`):**
+  - Enforced strict marker ordering (`MARKER_START` before `MARKER_END`) in `check_agent_file()` and rejected empty/whitespace `--write` paths in `run_agent_init()` (`agent_init.py`).
+  - Replaced `exists() or is_symlink()` with atomic `os.lstat()` in `_path_present()` and failed early with exit `2` when `write_default_config()` targets a directory (`config.py`).
+  - Rejected explicit port `:0` in `_extract_valid_port()` (`_net_policy.py`) and switched `SafeRedirectHandler` to per-request redirect hop counting instead of a shared opener-wide counter (`net_guard.py`).
+  - Extended `_PRIORITY_LINE_RE` to match 7-space `apt-cache policy` lines (`_queries.py`), ignored indented `#` comments and required `returncode == 0` in `probe_dpkg_zstd()` (`_sysinfo.py`), ignored hidden dotfiles in `_parse_sources_child()` (`_sources.py`), made `_is_conflicting_ppa_entry()` case-insensitive (`repos.py`), removed unused `AptRunOutcome.timed_out` field (`models.py`), enriched `op_remove`/`op_autoremove` dry-run plans via `_enrich_dry_run_plan()` (`ops.py`), preserved non-zero exit codes on `BrokenPipeError` in `_emit_envelope()` (`cli.py`), and wired `extra_dpkg_args` + anti-SSRF proxy validation in `_check_dpkg_healthy()` / `_proxy_check()` (`views.py`).
+  - Added [ADR-0002](docs/adr/0002-security-packaging-and-hostgrid-decisions.md), updated `debian/myapt.1` (`EXIT STATUS` and `SEE ALSO apt-mark(8)`), allowed `git rm .env` and comma-separated Conventional Commit scopes in `lefthook.yml`, and standardized `.github/workflows/qa-11x-pr.yml` on `ubuntu-24.04` with PR-only concurrency cancellation.
+
 ## [0.2.1] - 2026-12-31
 
 ### Security

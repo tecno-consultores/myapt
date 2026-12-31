@@ -350,7 +350,11 @@ def parse_config_toml(content: str, source_path: str | None = None) -> MyAptConf
 
 
 def _path_present(path: Path) -> bool:
-    return path.exists() or path.is_symlink()
+    try:
+        os.lstat(path)
+    except OSError:
+        return False
+    return True
 
 
 def _safe_home_dir(
@@ -496,6 +500,8 @@ def write_default_config(target: Path, *, force: bool = False) -> Path:
     """Atomically write default `config.toml` (`0644`) without following symlinks."""
     if target.is_symlink():
         raise _config_error(f"Refusing to overwrite symlink config path: {target}")
+    if target.is_dir():
+        raise _config_error(f"Refusing to overwrite directory config path: {target}")
     if target.exists() and not force:
         raise MyAptError(
             ExitCode.PARTIAL_OR_MISSING,
