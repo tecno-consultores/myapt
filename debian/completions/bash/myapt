@@ -1,0 +1,14 @@
+# Bash completion for myapt
+_myapt_completions() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    if [[ "${COMP_CWORD}" -eq 1 && "${cur}" != -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "capabilities context doctor plan search policy list update install upgrade remove autoremove clean fix hold unhold ppa repo init agent-init" -- "${cur}")
+        return 0
+    fi
+    if [[ "${cur}" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "--help --version --config --no-color --json --pretty --quiet-ok --max-bytes --dry-run --full --security-only --no-recommends --yes --purge --allow-managed-host" -- "${cur}")
+        return 0
+    fi
+    mapfile -t COMPREPLY < <(compgen -W "capabilities context doctor plan search policy list update install upgrade remove autoremove clean fix hold unhold ppa repo init agent-init --help --version --config --no-color --json --pretty --quiet-ok --max-bytes --dry-run --full --security-only --no-recommends --yes --purge --allow-managed-host" -f -- "${cur}")
+}
+complete -F _myapt_completions myapt

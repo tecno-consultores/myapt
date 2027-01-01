@@ -1,3 +1,22 @@
+myapt (0.2.2-3) unstable; urgency=low
+
+  * Add Debian watch v4 tracking upstream tecno-consultores/myapt GitHub tags.
+  * Install bash, zsh, and fish vendor shell completions.
+  * Add DEP-8 autopkgtest superficial smoke suite (debian/tests/control).
+
+ -- Jesus Palencia <sinfallas@gmail.com>  Fri, 01 Jan 2027 19:00:00 -0400
+
+myapt (0.2.2-2) unstable; urgency=medium
+
+  * Harden Launchpad Debian packaging for myapt (Ola 3):
+    - Pass --root="${DPKG_ROOT}" to dpkg-statoverride in debian/postinst
+      and add explicit abort-*/unknown-arg arms in postinst and postrm.
+    - Add Multi-Arch: foreign in debian/control and debian/docs (README.md).
+    - Update Development Status classifier to Beta in pyproject.toml and fix
+      broken relative specs/*.md links in README.md.
+
+ -- Jesus Palencia <sinfallas@gmail.com>  Fri, 01 Jan 2027 18:05:00 -0400
+
 myapt (0.2.2-1) unstable; urgency=low
 
   * Low-severity polish & edge-case hardening release v0.2.2:

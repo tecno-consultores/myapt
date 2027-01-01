@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+status="$(dpkg-query -W -f='${Status}\n' myapt)"
+test "$status" = "install ok installed"
+command -v myapt >/dev/null
+myapt --version | grep -q "myapt"
+myapt --help >/dev/null
+test -f /etc/myapt/config.toml
+test -d /var/log/myapt
+dpkg -L myapt | grep -q "man1/myapt.1.gz"
+dpkg -L myapt | grep -q "bash-completion/completions/myapt"
+echo "AUTOPKGTEST_SMOKE_PASS: myapt"

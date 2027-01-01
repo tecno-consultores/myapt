@@ -1,1 +1,4 @@
 config/config.toml etc/myapt
+debian/completions/bash/myapt usr/share/bash-completion/completions/
+debian/completions/zsh/_myapt usr/share/zsh/vendor-completions/
+debian/completions/fish/myapt.fish usr/share/fish/vendor_completions.d/

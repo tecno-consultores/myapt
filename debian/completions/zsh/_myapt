@@ -1,0 +1,15 @@
+#compdef myapt
+
+_myapt() {
+  local -a subcommands=('capabilities' 'context' 'doctor' 'plan' 'search' 'policy' 'list' 'update' 'install' 'upgrade' 'remove' 'autoremove' 'clean' 'fix' 'hold' 'unhold' 'ppa' 'repo' 'init' 'agent-init')
+  local -a options=('--help' '--version' '--config' '--no-color' '--json' '--pretty' '--quiet-ok' '--max-bytes' '--dry-run' '--full' '--security-only' '--no-recommends' '--yes' '--purge' '--allow-managed-host')
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'command' subcommands
+    _describe -t options 'option' options
+  else
+    _describe -t options 'option' options
+    _files
+  fi
+}
+
+_myapt "$@"
