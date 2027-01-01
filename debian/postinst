@@ -3,14 +3,28 @@ set -e
 
 LOG_DIR="${DPKG_ROOT:-}/var/log/myapt"
 
-case "$1" in
+has_statoverride() {
+    command -v dpkg-statoverride >/dev/null 2>&1 || return 1
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        dpkg-statoverride --root="${DPKG_ROOT}" --list /var/log/myapt >/dev/null 2>&1
+    else
+        dpkg-statoverride --list /var/log/myapt >/dev/null 2>&1
+    fi
+}
+
+case "${1:-}" in
     configure)
         if [ -d "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
-            if ! command -v dpkg-statoverride >/dev/null 2>&1 ||
-                ! dpkg-statoverride --list /var/log/myapt >/dev/null 2>&1; then
+            if ! has_statoverride; then
                 chmod 0750 "$LOG_DIR"
             fi
         fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '${1:-}'" >&2
+        exit 1
         ;;
 esac
 

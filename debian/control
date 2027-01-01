@@ -17,6 +17,7 @@ Vcs-Browser: https://github.com/tecno-consultores/myapt
 
 Package: myapt
 Architecture: all
+Multi-Arch: foreign
 Depends:
  apt,
  ca-certificates,
